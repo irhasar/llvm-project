@@ -125,6 +125,27 @@ fn has_sha_ni() -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
+static BMI2: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+fn has_bmi2() -> bool {
+    use core::sync::atomic::Ordering;
+    match BMI2.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let ok = {
+                use core::arch::x86_64::{__cpuid, __cpuid_count};
+                let max_leaf = __cpuid(0).eax;
+                max_leaf >= 7 && __cpuid_count(7, 0).ebx & (1 << 8) != 0
+            };
+            BMI2.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 mod ni {
     use core::arch::x86_64::*;
 
@@ -230,103 +251,120 @@ fn compress(state: &mut [u32; 5], block: &[u32; 16]) {
             return;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if has_bmi2() {
+        unsafe { compress_scalar_bmi2(state, block) };
+        return;
+    }
     compress_scalar(state, block);
 }
 
+macro_rules! compress_scalar_body {
+    ($state:ident, $block:expr) => {{
+        let mut w = *$block;
+        let mut a = $state[0];
+        let mut b = $state[1];
+        let mut c = $state[2];
+        let mut d = $state[3];
+        let mut e = $state[4];
+
+        r0!(a, b, c, d, e, w, 0);
+        r0!(e, a, b, c, d, w, 1);
+        r0!(d, e, a, b, c, w, 2);
+        r0!(c, d, e, a, b, w, 3);
+        r0!(b, c, d, e, a, w, 4);
+        r0!(a, b, c, d, e, w, 5);
+        r0!(e, a, b, c, d, w, 6);
+        r0!(d, e, a, b, c, w, 7);
+        r0!(c, d, e, a, b, w, 8);
+        r0!(b, c, d, e, a, w, 9);
+        r0!(a, b, c, d, e, w, 10);
+        r0!(e, a, b, c, d, w, 11);
+        r0!(d, e, a, b, c, w, 12);
+        r0!(c, d, e, a, b, w, 13);
+        r0!(b, c, d, e, a, w, 14);
+        r0!(a, b, c, d, e, w, 15);
+        r1!(e, a, b, c, d, w, 16);
+        r1!(d, e, a, b, c, w, 17);
+        r1!(c, d, e, a, b, w, 18);
+        r1!(b, c, d, e, a, w, 19);
+        r2!(a, b, c, d, e, w, 20);
+        r2!(e, a, b, c, d, w, 21);
+        r2!(d, e, a, b, c, w, 22);
+        r2!(c, d, e, a, b, w, 23);
+        r2!(b, c, d, e, a, w, 24);
+        r2!(a, b, c, d, e, w, 25);
+        r2!(e, a, b, c, d, w, 26);
+        r2!(d, e, a, b, c, w, 27);
+        r2!(c, d, e, a, b, w, 28);
+        r2!(b, c, d, e, a, w, 29);
+        r2!(a, b, c, d, e, w, 30);
+        r2!(e, a, b, c, d, w, 31);
+        r2!(d, e, a, b, c, w, 32);
+        r2!(c, d, e, a, b, w, 33);
+        r2!(b, c, d, e, a, w, 34);
+        r2!(a, b, c, d, e, w, 35);
+        r2!(e, a, b, c, d, w, 36);
+        r2!(d, e, a, b, c, w, 37);
+        r2!(c, d, e, a, b, w, 38);
+        r2!(b, c, d, e, a, w, 39);
+        r3!(a, b, c, d, e, w, 40);
+        r3!(e, a, b, c, d, w, 41);
+        r3!(d, e, a, b, c, w, 42);
+        r3!(c, d, e, a, b, w, 43);
+        r3!(b, c, d, e, a, w, 44);
+        r3!(a, b, c, d, e, w, 45);
+        r3!(e, a, b, c, d, w, 46);
+        r3!(d, e, a, b, c, w, 47);
+        r3!(c, d, e, a, b, w, 48);
+        r3!(b, c, d, e, a, w, 49);
+        r3!(a, b, c, d, e, w, 50);
+        r3!(e, a, b, c, d, w, 51);
+        r3!(d, e, a, b, c, w, 52);
+        r3!(c, d, e, a, b, w, 53);
+        r3!(b, c, d, e, a, w, 54);
+        r3!(a, b, c, d, e, w, 55);
+        r3!(e, a, b, c, d, w, 56);
+        r3!(d, e, a, b, c, w, 57);
+        r3!(c, d, e, a, b, w, 58);
+        r3!(b, c, d, e, a, w, 59);
+        r4!(a, b, c, d, e, w, 60);
+        r4!(e, a, b, c, d, w, 61);
+        r4!(d, e, a, b, c, w, 62);
+        r4!(c, d, e, a, b, w, 63);
+        r4!(b, c, d, e, a, w, 64);
+        r4!(a, b, c, d, e, w, 65);
+        r4!(e, a, b, c, d, w, 66);
+        r4!(d, e, a, b, c, w, 67);
+        r4!(c, d, e, a, b, w, 68);
+        r4!(b, c, d, e, a, w, 69);
+        r4!(a, b, c, d, e, w, 70);
+        r4!(e, a, b, c, d, w, 71);
+        r4!(d, e, a, b, c, w, 72);
+        r4!(c, d, e, a, b, w, 73);
+        r4!(b, c, d, e, a, w, 74);
+        r4!(a, b, c, d, e, w, 75);
+        r4!(e, a, b, c, d, w, 76);
+        r4!(d, e, a, b, c, w, 77);
+        r4!(c, d, e, a, b, w, 78);
+        r4!(b, c, d, e, a, w, 79);
+
+        $state[0] = $state[0].wrapping_add(a);
+        $state[1] = $state[1].wrapping_add(b);
+        $state[2] = $state[2].wrapping_add(c);
+        $state[3] = $state[3].wrapping_add(d);
+        $state[4] = $state[4].wrapping_add(e);
+    }};
+}
+
 fn compress_scalar(state: &mut [u32; 5], block: &[u32; 16]) {
-    let mut w = *block;
-    let mut a = state[0];
-    let mut b = state[1];
-    let mut c = state[2];
-    let mut d = state[3];
-    let mut e = state[4];
+    compress_scalar_body!(state, block);
+}
 
-    r0!(a, b, c, d, e, w, 0);
-    r0!(e, a, b, c, d, w, 1);
-    r0!(d, e, a, b, c, w, 2);
-    r0!(c, d, e, a, b, w, 3);
-    r0!(b, c, d, e, a, w, 4);
-    r0!(a, b, c, d, e, w, 5);
-    r0!(e, a, b, c, d, w, 6);
-    r0!(d, e, a, b, c, w, 7);
-    r0!(c, d, e, a, b, w, 8);
-    r0!(b, c, d, e, a, w, 9);
-    r0!(a, b, c, d, e, w, 10);
-    r0!(e, a, b, c, d, w, 11);
-    r0!(d, e, a, b, c, w, 12);
-    r0!(c, d, e, a, b, w, 13);
-    r0!(b, c, d, e, a, w, 14);
-    r0!(a, b, c, d, e, w, 15);
-    r1!(e, a, b, c, d, w, 16);
-    r1!(d, e, a, b, c, w, 17);
-    r1!(c, d, e, a, b, w, 18);
-    r1!(b, c, d, e, a, w, 19);
-    r2!(a, b, c, d, e, w, 20);
-    r2!(e, a, b, c, d, w, 21);
-    r2!(d, e, a, b, c, w, 22);
-    r2!(c, d, e, a, b, w, 23);
-    r2!(b, c, d, e, a, w, 24);
-    r2!(a, b, c, d, e, w, 25);
-    r2!(e, a, b, c, d, w, 26);
-    r2!(d, e, a, b, c, w, 27);
-    r2!(c, d, e, a, b, w, 28);
-    r2!(b, c, d, e, a, w, 29);
-    r2!(a, b, c, d, e, w, 30);
-    r2!(e, a, b, c, d, w, 31);
-    r2!(d, e, a, b, c, w, 32);
-    r2!(c, d, e, a, b, w, 33);
-    r2!(b, c, d, e, a, w, 34);
-    r2!(a, b, c, d, e, w, 35);
-    r2!(e, a, b, c, d, w, 36);
-    r2!(d, e, a, b, c, w, 37);
-    r2!(c, d, e, a, b, w, 38);
-    r2!(b, c, d, e, a, w, 39);
-    r3!(a, b, c, d, e, w, 40);
-    r3!(e, a, b, c, d, w, 41);
-    r3!(d, e, a, b, c, w, 42);
-    r3!(c, d, e, a, b, w, 43);
-    r3!(b, c, d, e, a, w, 44);
-    r3!(a, b, c, d, e, w, 45);
-    r3!(e, a, b, c, d, w, 46);
-    r3!(d, e, a, b, c, w, 47);
-    r3!(c, d, e, a, b, w, 48);
-    r3!(b, c, d, e, a, w, 49);
-    r3!(a, b, c, d, e, w, 50);
-    r3!(e, a, b, c, d, w, 51);
-    r3!(d, e, a, b, c, w, 52);
-    r3!(c, d, e, a, b, w, 53);
-    r3!(b, c, d, e, a, w, 54);
-    r3!(a, b, c, d, e, w, 55);
-    r3!(e, a, b, c, d, w, 56);
-    r3!(d, e, a, b, c, w, 57);
-    r3!(c, d, e, a, b, w, 58);
-    r3!(b, c, d, e, a, w, 59);
-    r4!(a, b, c, d, e, w, 60);
-    r4!(e, a, b, c, d, w, 61);
-    r4!(d, e, a, b, c, w, 62);
-    r4!(c, d, e, a, b, w, 63);
-    r4!(b, c, d, e, a, w, 64);
-    r4!(a, b, c, d, e, w, 65);
-    r4!(e, a, b, c, d, w, 66);
-    r4!(d, e, a, b, c, w, 67);
-    r4!(c, d, e, a, b, w, 68);
-    r4!(b, c, d, e, a, w, 69);
-    r4!(a, b, c, d, e, w, 70);
-    r4!(e, a, b, c, d, w, 71);
-    r4!(d, e, a, b, c, w, 72);
-    r4!(c, d, e, a, b, w, 73);
-    r4!(b, c, d, e, a, w, 74);
-    r4!(a, b, c, d, e, w, 75);
-    r4!(e, a, b, c, d, w, 76);
-    r4!(d, e, a, b, c, w, 77);
-    r4!(c, d, e, a, b, w, 78);
-    r4!(b, c, d, e, a, w, 79);
-
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn compress_scalar_bmi2(state: &mut [u32; 5], block: &[u32; 16]) {
+    compress_scalar_body!(state, block);
 }
 
 #[inline(always)]
@@ -350,7 +388,29 @@ unsafe fn blocks_raw(state: &mut [u32; 5], data: *const u8, blocks: usize) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn blocks_raw_scalar_bmi2(state: &mut [u32; 5], data: *const u8, blocks: usize) {
+    let mut w = [0u32; 16];
+    let mut i = 0;
+    while i < blocks {
+        let p = unsafe { data.add(i * 64) };
+        let mut k = 0;
+        while k < 16 {
+            w[k] = unsafe { load_be32(p.add(k * 4)) };
+            k += 1;
+        }
+        compress_scalar_body!(state, &w);
+        i += 1;
+    }
+}
+
 unsafe fn blocks_raw_scalar(state: &mut [u32; 5], data: *const u8, blocks: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if has_bmi2() {
+        unsafe { blocks_raw_scalar_bmi2(state, data, blocks) };
+        return;
+    }
     let mut w = [0u32; 16];
     let mut i = 0;
     while i < blocks {
@@ -565,6 +625,23 @@ mod tests {
                 compress_scalar(&mut b, &block);
                 assert_eq!(a, b);
             }
+        }
+    }
+
+    #[test]
+    fn scalar_lengths_match_reference() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let data: Vec<u8> = (0..2048).map(|_| next() as u8).collect();
+        for len in 0..data.len() {
+            let mut out = [0u8; 20];
+            unsafe { hash_raw_impl(data.as_ptr(), len, out.as_mut_ptr(), true) };
+            assert_eq!(out, reference(&data[..len]), "len {len}");
         }
     }
 

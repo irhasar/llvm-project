@@ -384,7 +384,7 @@ generic x86-64 target unless noted:
 | Component       | Rust vs C++                                   |
 |-----------------|-----------------------------------------------|
 | CRC-32          | 103.7x vs the byte loop, 21.3x vs slicing-by-8 |
-| SHA-1           | 1.9x (SHA-NI path)                            |
+| SHA-1           | 1.9x (SHA-NI), 1.04-1.09x (scalar BMI2)       |
 | SHA-256         | 4.1x (SHA-NI path)                            |
 | Base64 encode   | 1.0x-1.1x at 12 B, 1.5x at 48 B, 6.0x at 1 MiB |
 | Base64 decode   | 3.0x at 12 B, 3.8x at 1 MiB                   |
@@ -408,12 +408,12 @@ generic body is 0.99x to 1.07x (parity to slightly faster). The `asm!` path is
 x86-64 only; other targets use the pure-Rust grouping. The crate tests
 compare the generic and BMI bodies bit for bit.
 
-The only sub-1.0 rows are SHA-1's scalar fallback on long inputs
-(0.96x-0.97x, within the 5% gate), xxHash 64-bit at 12 bytes (0.99x, parity),
-UTF-16 -> UTF-8 mixed at 16 units (0.99x), and the exact-size UTF-32 -> UTF-16
-path at 16-64 units (0.94x-0.98x); the last three are small-input overhead. The default SHA-NI path is 1.8x faster, so
-the shipped configuration still wins. SipHash is at parity under generic
-codegen (0.99x-1.03x) and 5-9% faster with `-C target-cpu=native`.
+The only remaining sub-1.0 rows are xxHash 64-bit at 12 bytes (0.99x-1.03x,
+parity), UTF-16 -> UTF-8 mixed at 16-64 units (0.96x-1.01x), and the exact-size
+UTF-32 -> UTF-16 path at 16 units (0.98x); these are small-input overhead. The
+default SHA-NI path is 1.9x faster and the scalar SHA-1 path is now 1.04-1.09x.
+SipHash is at parity under generic codegen (0.99x-1.03x) and 5-9% faster with
+`-C target-cpu=native`.
 
 The point of this phase is volume: prove that the plumbing works for many small
 crates, and settle conventions (error reporting via return codes, output buffer
@@ -765,16 +765,16 @@ Performance, ns per call, generic codegen (`g++ -O3` vs `-C opt-level=3`, no
 
 | bytes | C++ | Rust scalar | Rust auto | scalar vs C++ | auto vs C++ |
 | ----- | --- | ----------- | --------- | ------------- | ----------- |
-| 16    | 104.5 | 99.9      | 59.6      | 1.05x         | 1.75x       |
-| 64    | 190.8 | 190.4     | 104.7     | 1.00x         | 1.82x       |
-| 256   | 440.2 | 452.4     | 238.6     | 0.97x         | 1.84x       |
-| 1024  | 1437.4 | 1502.2   | 774.9     | 0.96x         | 1.86x       |
-| 4096  | 5438.9 | 5669.4   | 2919.5    | 0.96x         | 1.86x       |
-| 65536 | 85607.0 | 88710.2 | 45774.1   | 0.97x         | 1.87x       |
+| 16    | 106.3 | 97.5      | 59.6      | 1.09x         | 1.78x       |
+| 64    | 190.1 | 175.9     | 104.7     | 1.08x         | 1.82x       |
+| 256   | 439.1 | 415.6     | 238.5     | 1.06x         | 1.84x       |
+| 1024  | 1446.3 | 1375.3   | 774.4     | 1.05x         | 1.87x       |
+| 4096  | 5461.4 | 5223.8   | 2917.6    | 1.05x         | 1.87x       |
+| 65536 | 86000.5 | 82520.6 | 45777.4   | 1.04x         | 1.88x       |
 
-The scalar port is at parity up to 64 bytes and about 4% behind on long inputs,
-inside the 5% gate. The default (auto) path is 1.75-1.87x faster because it
-dispatches at runtime to the x86 SHA extensions.
+The scalar port uses a BMI2-dispatched block loop when available; it is now
+1.04-1.09x faster than the C++ reference on this host. The default (auto) path
+is 1.77-1.87x faster because it dispatches at runtime to the x86 SHA extensions.
 
 ## Fifth port: SHA-256
 
