@@ -147,6 +147,17 @@ const K384_HI: u64 = 0x0000_0000_64bf_7a9b; // x^448 mod P
 const K256_LO: u64 = 0x0000_0000_75be_46b7; // x^256 mod P
 const K256_HI: u64 = 0x0000_0000_5697_00e5; // x^320 mod P
 
+const K_FOLD8: u64 = 0x0000_0000_567f_ddeb; // x^1024 mod P
+const K_FOLD8_HI: u64 = 0x0000_0000_10bd_4d7c; // x^1088 mod P
+const K_INIT8: u32 = 0x19f5_4cc8; // x^-928 mod P
+
+const K896_LO: u64 = 0x0000_0000_3a06_a4c6; // x^896 mod P
+const K896_HI: u64 = 0x0000_0000_2ecc_3300; // x^960 mod P
+const K768_LO: u64 = 0x0000_0000_1d49_ada7; // x^768 mod P
+const K768_HI: u64 = 0x0000_0000_7606_eeeb; // x^832 mod P
+const K640_LO: u64 = 0x0000_0000_f91a_84e2; // x^640 mod P
+const K640_HI: u64 = 0x0000_0000_e2ca_9d03; // x^704 mod P
+
 #[inline(always)]
 unsafe fn load32(p: *const u8) -> u32 {
     unsafe { u32::from_le(core::ptr::read_unaligned(p as *const u32)) }
@@ -364,44 +375,67 @@ mod pclmul {
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,vpclmulqdq,ssse3,sse2")]
     pub(super) unsafe fn crc32_avx512(crc: u32, data: *const u8, len: usize) -> u32 {
         let d0 = (!crc).reverse_bits();
-        let init = super::gf_mul_mod(d0, super::K_INIT4);
-        let k512 = _mm512_set_epi64(
-            super::K_FOLD4_HI as i64,
-            super::K_FOLD4 as i64,
-            super::K_FOLD4_HI as i64,
-            super::K_FOLD4 as i64,
-            super::K_FOLD4_HI as i64,
-            super::K_FOLD4 as i64,
-            super::K_FOLD4_HI as i64,
-            super::K_FOLD4 as i64,
+        let init = super::gf_mul_mod(d0, super::K_INIT8);
+        let k1024 = _mm512_set_epi64(
+            super::K_FOLD8_HI as i64,
+            super::K_FOLD8 as i64,
+            super::K_FOLD8_HI as i64,
+            super::K_FOLD8 as i64,
+            super::K_FOLD8_HI as i64,
+            super::K_FOLD8 as i64,
+            super::K_FOLD8_HI as i64,
+            super::K_FOLD8 as i64,
         );
-        let mut acc = _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, init as i64);
+        let mut acc0 = _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, init as i64);
+        let mut acc1 = _mm512_setzero_si512();
         let blocks = len / 16;
-        let groups = blocks / 4;
+        let groups = blocks / 8;
         let mut p = data;
         let mut i = 0;
         while i < groups {
-            let block = reverse_blocks(_mm512_loadu_si512(p.cast()));
-            let lo = _mm512_clmulepi64_epi128(acc, k512, 0x00);
-            let hi = _mm512_clmulepi64_epi128(acc, k512, 0x11);
-            acc = _mm512_xor_si512(_mm512_xor_si512(lo, hi), block);
-            p = p.add(64);
+            let block0 = reverse_blocks(_mm512_loadu_si512(p.cast()));
+            let block1 = reverse_blocks(_mm512_loadu_si512(p.add(64).cast()));
+            let lo0 = _mm512_clmulepi64_epi128(acc0, k1024, 0x00);
+            let hi0 = _mm512_clmulepi64_epi128(acc0, k1024, 0x11);
+            let lo1 = _mm512_clmulepi64_epi128(acc1, k1024, 0x00);
+            let hi1 = _mm512_clmulepi64_epi128(acc1, k1024, 0x11);
+            acc0 = _mm512_xor_si512(_mm512_xor_si512(lo0, hi0), block0);
+            acc1 = _mm512_xor_si512(_mm512_xor_si512(lo1, hi1), block1);
+            p = p.add(128);
             i += 1;
         }
 
-        let k128 = _mm_set_epi64x(super::K_FOLD_HI as i64, super::K_FOLD as i64);
+        let k896 = _mm_set_epi64x(super::K896_HI as i64, super::K896_LO as i64);
+        let k768 = _mm_set_epi64x(super::K768_HI as i64, super::K768_LO as i64);
+        let k640 = _mm_set_epi64x(super::K640_HI as i64, super::K640_LO as i64);
+        let k512 = _mm_set_epi64x(super::K_FOLD4_HI as i64, super::K_FOLD4 as i64);
         let k384 = _mm_set_epi64x(super::K384_HI as i64, super::K384_LO as i64);
         let k256 = _mm_set_epi64x(super::K256_HI as i64, super::K256_LO as i64);
-        let a0 = _mm512_extracti32x4_epi32(acc, 0);
-        let a1 = _mm512_extracti32x4_epi32(acc, 1);
-        let a2 = _mm512_extracti32x4_epi32(acc, 2);
-        let a3 = _mm512_extracti32x4_epi32(acc, 3);
+        let k128 = _mm_set_epi64x(super::K_FOLD_HI as i64, super::K_FOLD as i64);
         let mut folded = _mm_xor_si128(
-            _mm_xor_si128(fold(a0, k384), fold(a1, k256)),
-            _mm_xor_si128(fold(a2, k128), a3),
+            _mm_xor_si128(
+                _mm_xor_si128(
+                    fold(_mm512_extracti32x4_epi32(acc0, 0), k896),
+                    fold(_mm512_extracti32x4_epi32(acc0, 1), k768),
+                ),
+                _mm_xor_si128(
+                    fold(_mm512_extracti32x4_epi32(acc0, 2), k640),
+                    fold(_mm512_extracti32x4_epi32(acc0, 3), k512),
+                ),
+            ),
+            _mm_xor_si128(
+                _mm_xor_si128(
+                    fold(_mm512_extracti32x4_epi32(acc1, 0), k384),
+                    fold(_mm512_extracti32x4_epi32(acc1, 1), k256),
+                ),
+                _mm_xor_si128(
+                    fold(_mm512_extracti32x4_epi32(acc1, 2), k128),
+                    _mm512_extracti32x4_epi32(acc1, 3),
+                ),
+            ),
         );
 
-        let remaining = blocks % 4;
+        let remaining = blocks % 8;
         let mut i = 0;
         while i < remaining {
             folded = _mm_xor_si128(fold(folded, k128), reverse_block(_mm_loadu_si128(p.cast())));
@@ -568,13 +602,13 @@ mod tests {
             return;
         }
         let data: Vec<u8> = (0..70000u32)
-            .map(|i| (i.wrapping_mul(37) >> 3) as u8)
+            .map(|i| (i.wrapping_mul(53) >> 4) as u8)
             .collect();
         for len in [
-            256usize, 257, 511, 512, 513, 767, 768, 1023, 1024, 4095, 4096, 65535, 65536, 65537,
-            70000,
+            256usize, 257, 511, 512, 513, 767, 768, 1023, 1024, 1025, 1535, 1536, 2047, 2048, 4095,
+            4096, 65535, 65536, 65537, 70000,
         ] {
-            let seed = (len as u32).wrapping_mul(0x9e37_79b9);
+            let seed = (len as u32).wrapping_mul(0x85eb_ca6b);
             let expected = unsafe { crc32_slicing(seed, data.as_ptr(), len) };
             let actual = unsafe { pclmul::crc32_avx512(seed, data.as_ptr(), len) };
             assert_eq!(actual, expected, "len {len}");
