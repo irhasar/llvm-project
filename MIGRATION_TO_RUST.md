@@ -44,7 +44,7 @@ Non-goals (for now):
    the C++ side already allocated. This keeps the port compatible with LLVM's
    existing threading and allocator assumptions. The exceptions are write-once,
    relaxed atomic caches of the CPU feature checks used to pick
-   runtime-dispatched paths (SSSE3, SHA-NI, BMI1/BMI2, AVX2); they are idempotent and
+   runtime-dispatched paths (SSSE3, SHA-NI, BMI1/BMI2, AVX2, AVX-512); they are idempotent and
    thread-safe.
 5. Symbol names are prefixed with the component: `llvm_<component>_<function>`.
 6. Every crate carries the LLVM license header and
@@ -223,17 +223,21 @@ exported from Windows DLL builds. The public API and the output are unchanged.
 The cost when the option is off is one out-of-line call per `encodeBase64`
 invocation instead of an inlined loop.
 
-The Rust encoder uses an SSSE3 path (runtime-detected through CPUID, with the
-scalar path as the fallback) that turns 12 bytes into 16 characters per
-iteration. The decoder validates four characters at a time. The public wrapper
+The Rust encoder uses an AVX-512 VBMI path when available: a 24-byte chunk is
+loaded under a mask, spread into eight 64-bit lanes, and `vpmultishiftqb`
+extracts the four 6-bit fields per lane. The decoder validates four characters
+at a time. CPUs without AVX-512 use the SSSE3 path (12 bytes into 16 characters
+per iteration), and the scalar loop is the final fallback. The public wrapper
 validates before sizing the output, so invalid input never allocates the
 maximum decoded length and keeps the same partial output as the C++ loop. It
 reproduces the C++ `=` placement rules and the same partial output on error.
 On this Zen 4 host at `-O3` versus `-C opt-level=3`, encoding is at parity to
-1.1x faster at 12 bytes and 1.5x to 6.0x faster from 48 bytes to 1 MiB. The
-differential target links `LLVMSupport` and calls the real `llvm::decodeBase64`,
-so its correctness sweep covers the public wrapper. The throughput table times
-the public path, which is 3.0x to 4.0x faster across the same range.
+1.1x faster at 12 bytes, 2.0x at 48 bytes, 5.1x at 192 bytes, 8.5x at 768
+bytes, 11.0x at 64 KiB, and 10.3x at 1 MiB. The differential target links
+`LLVMSupport` and calls the real
+`llvm::decodeBase64`, so its correctness sweep covers the public wrapper. The
+throughput table times the public path, which is 3.0x to 5.0x faster across the
+same range.
 `llvm/lib/Support/rust/base64/test/differential.cpp` carries the reference
 implementations and both the single-pass and public-path throughput rows.
 
@@ -386,7 +390,7 @@ generic x86-64 target unless noted:
 | CRC-32          | 103.7x vs the byte loop, 21.3x vs slicing-by-8 |
 | SHA-1           | 1.9x (SHA-NI), 1.04-1.09x (scalar BMI2)       |
 | SHA-256         | 4.1x (SHA-NI path)                            |
-| Base64 encode   | 1.0x-1.1x at 12 B, 1.5x at 48 B, 6.0x at 1 MiB |
+| Base64 encode   | 1.0-1.1x at 12 B, 2.0x at 48 B, 5.1x at 192 B, 8.5x at 768 B, 11.0x at 64 KiB, 10.3x at 1 MiB |
 | Base64 decode   | 3.0x at 12 B, 3.8x at 1 MiB                   |
 | MD5             | 1.03x to 1.13x (LEA asm + BMI1/BMI2 path)     |
 | ConvertUTF      | 4.5x UTF-8 ASCII, 1.2-1.5x mixed; 1.6x UTF-32->UTF-16 ASCII; 12x `isLegalUTF8String` |

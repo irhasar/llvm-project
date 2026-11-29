@@ -184,6 +184,84 @@ mod ssse3 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static HAVE: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn available() -> bool {
+        match HAVE.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = unsafe {
+                    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+                    let leaf1 = __cpuid(1);
+                    let osxsave = leaf1.ecx & (1 << 27) != 0;
+                    let avx = leaf1.ecx & (1 << 28) != 0;
+                    if __cpuid(0).eax < 7 || !osxsave || !avx || (_xgetbv(0) & 0xe6) != 0xe6 {
+                        false
+                    } else {
+                        let leaf7 = __cpuid_count(7, 0);
+                        leaf7.ebx & (1 << 16) != 0
+                            && leaf7.ebx & (1 << 30) != 0
+                            && leaf7.ecx & (1 << 1) != 0
+                    }
+                };
+                HAVE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
+    }
+
+    /// Lane i receives input bytes `3i+2, 3i+1, 3i`, so the low 24 bits are
+    /// the big-endian three-byte group.
+    static ARRANGE: [u8; 64] = [
+        0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x04, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x08, 0x07, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x0a, 0x09, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x0e, 0x0d, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x10, 0x0f, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x14, 0x13, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x16, 0x15, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    /// Gather the four output bytes of each lane into 32 contiguous bytes.
+    static COMPACT: [u8; 64] = [
+        0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b, 0x10, 0x11, 0x12, 0x13, 0x18, 0x19, 0x1a,
+        0x1b, 0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2a, 0x2b, 0x30, 0x31, 0x32, 0x33, 0x38, 0x39,
+        0x3a, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    /// Bit offsets 18, 12, 6, 0 select the four 6-bit fields per lane.
+    static CONTROL: [u8; 64] = [
+        0x12, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x12, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x0c, 0x06, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x12, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x0c, 0x06, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x12, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x0c, 0x06, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn encode(src: *const u8, dst: *mut u8, len: usize) {
+        use core::arch::x86_64::*;
+        let arrange = _mm512_loadu_si512(ARRANGE.as_ptr().cast());
+        let control = _mm512_loadu_si512(CONTROL.as_ptr().cast());
+        let compact = _mm512_loadu_si512(COMPACT.as_ptr().cast());
+        let alphabet = _mm512_loadu_si512(super::ALPHABET.as_ptr().cast());
+        let mask = _mm512_set1_epi8(0x3f);
+        let mut i = 0;
+        while i < len {
+            let input = _mm512_maskz_loadu_epi8(0x0000_0000_00ff_ffff, src.add(i).cast());
+            let spread = _mm512_permutexvar_epi8(arrange, input);
+            let six = _mm512_and_si512(_mm512_multishift_epi64_epi8(control, spread), mask);
+            let compacted = _mm512_permutexvar_epi8(compact, six);
+            let chars = _mm512_permutexvar_epi8(compacted, alphabet);
+            _mm256_storeu_si256(dst.add(i / 3 * 4).cast(), _mm512_castsi512_si256(chars));
+            i += 24;
+        }
+    }
+}
+
 /// Encodes `len` bytes from `src` into `dst`. Returns the number of bytes
 /// written.
 ///
@@ -203,6 +281,14 @@ pub unsafe extern "C" fn llvm_base64_encode_rust(
     }
     #[cfg(target_arch = "x86_64")]
     {
+        if len >= 24 && avx512::available() {
+            let full = len / 24 * 24;
+            unsafe {
+                avx512::encode(src, dst, full);
+                encode_scalar(src.add(full), len - full, dst.add(full / 3 * 4));
+            }
+            return len.div_ceil(3) * 4;
+        }
         // Every complete 12-byte group can use the SSSE3 kernel. The last
         // group may not have 16 readable bytes, so use two safe loads.
         if len >= 12 && ssse3::available() {
