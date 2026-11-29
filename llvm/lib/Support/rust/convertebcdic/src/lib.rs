@@ -320,7 +320,13 @@ unsafe fn to_utf8(src: *const u8, len: usize, dst: *mut u8, cap: usize) -> (i32,
     let mut written = 0;
     let mut i = 0;
     #[cfg(target_arch = "x86_64")]
-    if cap >= len && avx512::available() {
+    if cap >= len.saturating_mul(2) && avx512::available_expand() {
+        while i + 16 <= len {
+            let n = core::cmp::min(32, len - i);
+            written += avx512::to_utf8_expand_block(src.add(i), dst.add(written), n);
+            i += n;
+        }
+    } else if cap >= len && avx512::available() {
         while i + 16 <= len {
             let n = core::cmp::min(64, len - i);
             if !avx512::to_utf8_block(src.add(i), dst.add(written), n) {
@@ -331,14 +337,6 @@ unsafe fn to_utf8(src: *const u8, len: usize, dst: *mut u8, cap: usize) -> (i32,
         }
     }
     if cap >= len.saturating_mul(2) {
-        #[cfg(target_arch = "x86_64")]
-        if avx512::available_expand() {
-            while i + 16 <= len {
-                let n = core::cmp::min(32, len - i);
-                written += avx512::to_utf8_expand_block(src.add(i), dst.add(written), n);
-                i += n;
-            }
-        }
         while i + 8 <= len {
             let word = u64::from_le(core::ptr::read_unaligned(src.add(i).cast::<u64>()));
             let mut out = 0u64;

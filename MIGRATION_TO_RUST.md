@@ -398,7 +398,7 @@ generic x86-64 target unless noted:
 | Base64 decode   | 2.7x at 12 B, 4.2x at 48 B, 11.4x at 192 B, 27x at 768 B, 48x at 64 KiB, 47.7x at 1 MiB |
 | MD5             | 1.03x to 1.13x (LEA asm + BMI1/BMI2 path)     |
 | ConvertUTF      | 3.2-74x UTF-8->UTF-16 ASCII, 2.1-37x UTF-8->UTF-32 ASCII, 1.8-25x UTF-16->UTF-8 ASCII; 1.2-1.5x mixed; 12x `isLegalUTF8String` |
-| ConvertEBCDIC   | 1.65x UTF-8 output, 2.0x EBCDIC output, 6.3x on GOFF ASCII names |
+| ConvertEBCDIC   | 1.70x UTF-8 output, 2.0x EBCDIC output, 6.3x on GOFF ASCII names |
 | xxHash 64-bit   | 0.99x at 12 B, 1.1x at 48 B, 2.5x at 768 B, 3.5x at 1 MiB |
 | xxHash 128-bit  | 1.04x at 12 B, 1.2x at 48 B, 2.3x at 768 B, 3.5x at 1 MiB |
 | NativeFormatting| 1.58x decimal, 2.48x grouped, 1.17x hex (public path) |
@@ -1067,7 +1067,7 @@ for the Rust matrix. Measured on this Zen 4 host with `g++ -O3` and
 
 | Case | Rust vs C++ |
 |------|-------------|
-| EBCDIC -> UTF-8, 16-64 B | 1.65x |
+| EBCDIC -> UTF-8, 16-64 B | 1.70x |
 | UTF-8 -> EBCDIC, 16-64 B | 2.0x |
 | GOFF ASCII names, 129-256 B | 6.3x |
 
