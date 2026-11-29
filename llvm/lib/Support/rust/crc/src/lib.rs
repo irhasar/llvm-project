@@ -11,8 +11,9 @@
 // 0xFFFFFFFF, final xor 0xFFFFFFFF.
 //
 // The C++ implementation is byte-at-a-time. Large inputs use a PCLMUL
-// carry-less-multiply fold selected at runtime; the fallback folds 32 bytes per
-// iteration with 32 slicing tables, then 16, 8, 4 and 1 byte steps.
+// carry-less-multiply fold selected at runtime; from 256 bytes it keeps four
+// independent accumulators to hide CLMUL latency. The fallback folds 32 bytes
+// per iteration with 32 slicing tables, then 16, 8, 4 and 1 byte steps.
 //
 //===----------------------------------------------------------------------===//
 
@@ -137,6 +138,15 @@ const K_FOLD: u64 = 0x0000_0000_e8a4_5605; // x^128 mod P
 const K_FOLD_HI: u64 = 0x0000_0000_c5b9_cd4c; // x^192 mod P
 const K_INIT: u32 = 0xcbf1_acda; // x^-32 mod P
 
+const K_FOLD4: u64 = 0x0000_0000_e622_8b11; // x^512 mod P
+const K_FOLD4_HI: u64 = 0x0000_0000_8833_794c; // x^576 mod P
+const K_INIT4: u32 = 0x9832_a332; // x^-416 mod P
+
+const K384_LO: u64 = 0x0000_0000_8c38_28a8; // x^384 mod P
+const K384_HI: u64 = 0x0000_0000_64bf_7a9b; // x^448 mod P
+const K256_LO: u64 = 0x0000_0000_75be_46b7; // x^256 mod P
+const K256_HI: u64 = 0x0000_0000_5697_00e5; // x^320 mod P
+
 #[inline(always)]
 unsafe fn load32(p: *const u8) -> u32 {
     unsafe { u32::from_le(core::ptr::read_unaligned(p as *const u32)) }
@@ -223,22 +233,65 @@ mod pclmul {
         result
     }
 
+    #[inline(always)]
+    unsafe fn fold(acc: __m128i, k: __m128i) -> __m128i {
+        let lo = _mm_clmulepi64_si128(acc, k, 0x00);
+        let hi = _mm_clmulepi64_si128(acc, k, 0x11);
+        _mm_xor_si128(lo, hi)
+    }
+
     #[target_feature(enable = "pclmulqdq,ssse3,sse2")]
     pub(super) unsafe fn crc32_pclmul(crc: u32, data: *const u8, len: usize) -> u32 {
         if len < 16 {
             return super::crc32_slicing(crc, data, len);
         }
-        let start = super::gf_mul_mod((!crc).reverse_bits(), super::K_INIT);
-        let k = _mm_set_epi64x(super::K_FOLD_HI as i64, super::K_FOLD as i64);
-        let mut acc = _mm_set_epi64x(0, start as i64);
+
+        let k128 = _mm_set_epi64x(super::K_FOLD_HI as i64, super::K_FOLD as i64);
+        let k512 = _mm_set_epi64x(super::K_FOLD4_HI as i64, super::K_FOLD4 as i64);
+        let k384 = _mm_set_epi64x(super::K384_HI as i64, super::K384_LO as i64);
+        let k256 = _mm_set_epi64x(super::K256_HI as i64, super::K256_LO as i64);
+
+        let d0 = (!crc).reverse_bits();
         let blocks = len / 16;
         let mut p = data;
+        let mut acc;
+
+        if blocks >= 16 {
+            let mut a0 = _mm_set_epi64x(0, super::gf_mul_mod(d0, super::K_INIT4) as i64);
+            let mut a1 = _mm_setzero_si128();
+            let mut a2 = _mm_setzero_si128();
+            let mut a3 = _mm_setzero_si128();
+            let groups = blocks / 4;
+            let mut i = 0;
+            while i < groups {
+                a0 = _mm_xor_si128(fold(a0, k512), reverse_block(_mm_loadu_si128(p.cast())));
+                a1 = _mm_xor_si128(
+                    fold(a1, k512),
+                    reverse_block(_mm_loadu_si128(p.add(16).cast())),
+                );
+                a2 = _mm_xor_si128(
+                    fold(a2, k512),
+                    reverse_block(_mm_loadu_si128(p.add(32).cast())),
+                );
+                a3 = _mm_xor_si128(
+                    fold(a3, k512),
+                    reverse_block(_mm_loadu_si128(p.add(48).cast())),
+                );
+                p = p.add(64);
+                i += 1;
+            }
+            acc = _mm_xor_si128(
+                _mm_xor_si128(fold(a0, k384), fold(a1, k256)),
+                _mm_xor_si128(fold(a2, k128), a3),
+            );
+        } else {
+            acc = _mm_set_epi64x(0, super::gf_mul_mod(d0, super::K_INIT) as i64);
+        }
+
+        let remaining = if blocks >= 16 { blocks % 4 } else { blocks };
         let mut i = 0;
-        while i < blocks {
-            let block = reverse_block(_mm_loadu_si128(p.cast()));
-            let lo = _mm_clmulepi64_si128(acc, k, 0x00);
-            let hi = _mm_clmulepi64_si128(acc, k, 0x11);
-            acc = _mm_xor_si128(_mm_xor_si128(lo, hi), block);
+        while i < remaining {
+            acc = _mm_xor_si128(fold(acc, k128), reverse_block(_mm_loadu_si128(p.cast())));
             p = p.add(16);
             i += 1;
         }
@@ -248,7 +301,7 @@ mod pclmul {
         let folded = (lo as u128) | ((hi as u128) << 64);
         let normal = reduce160(folded);
         let public = !normal.reverse_bits();
-        let tail = len - blocks * 16;
+        let tail = len - (blocks * 16);
         if tail == 0 {
             public
         } else {
@@ -380,7 +433,8 @@ mod tests {
             .map(|i| (i.wrapping_mul(37) >> 3) as u8)
             .collect();
         for len in [
-            16usize, 17, 31, 32, 63, 64, 127, 128, 129, 255, 256, 257, 1023, 2048,
+            16usize, 17, 31, 32, 63, 64, 127, 128, 129, 255, 256, 257, 511, 512, 513, 767, 768,
+            1023, 2048,
         ] {
             let seed = (len as u32).wrapping_mul(0x9e37_79b9);
             let expected = unsafe { crc32_slicing(seed, data.as_ptr(), len) };
