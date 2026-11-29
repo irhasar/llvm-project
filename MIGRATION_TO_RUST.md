@@ -397,7 +397,7 @@ generic x86-64 target unless noted:
 | Base64 encode   | 1.0-1.1x at 12 B, 2.0x at 48 B, 5.1x at 192 B, 8.5x at 768 B, 11.0x at 64 KiB, 10.3x at 1 MiB |
 | Base64 decode   | 2.7x at 12 B, 4.2x at 48 B, 11.4x at 192 B, 27x at 768 B, 48x at 64 KiB, 47.7x at 1 MiB |
 | MD5             | 1.03x to 1.13x (LEA asm + BMI1/BMI2 path)     |
-| ConvertUTF      | 4.5x UTF-8 ASCII, 1.2-1.5x mixed; 1.6x UTF-32->UTF-16 ASCII; 12x `isLegalUTF8String` |
+| ConvertUTF      | 3.2-74x UTF-8->UTF-16 ASCII, 2.1-43x UTF-8->UTF-32 ASCII, 1.8-25x UTF-16->UTF-8 ASCII; 1.2-1.5x mixed; 12x `isLegalUTF8String` |
 | ConvertEBCDIC   | 1.65x UTF-8 output, 2.0x EBCDIC output, 6.3x on GOFF ASCII names |
 | xxHash 64-bit   | 0.99x at 12 B, 1.1x at 48 B, 2.5x at 768 B, 3.5x at 1 MiB |
 | xxHash 128-bit  | 1.04x at 12 B, 1.2x at 48 B, 2.3x at 768 B, 3.5x at 1 MiB |
@@ -929,8 +929,10 @@ the maximal-subpart replacement used by `ConvertUTF8toUTF32` in lenient mode.
 On top of that it adds ASCII fast paths: `ConvertUTF8toUTF16` and
 `ConvertUTF8toUTF32` write ASCII directly, the UTF-16/UTF-32 directions consume
 a leading ASCII run before entering the scalar loop, and UTF-32 -> UTF-16
-writes four ASCII units per 64-bit store. `isLegalUTF8String` scans ASCII eight
-bytes at a time, which matters for JSON and command-line parsing.
+writes four ASCII units per 64-bit store. On AVX-512 BW CPUs blocks of 64 ASCII
+units are widened or packed with `vpmovzxbw`, `vpmovzxbd`, and `vpmovwb` before
+the scalar loop runs. `isLegalUTF8String` scans ASCII eight bytes at a time,
+which matters for JSON and command-line parsing.
 
 `test/differential.cpp` compiles the original `ConvertUTF.cpp` (without the
 option define) next to the Rust archive and compares result codes, source and
@@ -946,9 +948,9 @@ Measured on this Zen 4 host, `g++ -O3` against `-C opt-level=3`:
 
 | Conversion              | ASCII          | Mixed          |
 |-------------------------|----------------|----------------|
-| UTF-8 -> UTF-16         | 3.4x - 4.5x    | 1.20x - 1.26x  |
-| UTF-8 -> UTF-32         | 3.8x - 4.7x    | 1.27x - 1.37x  |
-| UTF-16 -> UTF-8         | 1.38x - 1.50x  | 0.99x - 1.01x  |
+| UTF-8 -> UTF-16         | 3.2x - 74x     | 1.06x - 1.24x  |
+| UTF-8 -> UTF-32         | 2.1x - 43x     | 1.33x - 1.52x  |
+| UTF-16 -> UTF-8         | 1.75x - 25x    | 1.00x - 1.05x  |
 | UTF-32 -> UTF-8         | 1.31x - 1.37x  | 1.04x - 1.09x  |
 | UTF-16 -> UTF-32        | 1.29x - 1.49x  | 1.00x - 1.06x  |
 | UTF-32 -> UTF-16        | 1.45x - 1.61x  | 1.00x - 1.01x  |
