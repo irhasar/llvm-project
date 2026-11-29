@@ -196,7 +196,7 @@ live on the `rust-migration-track-b` branch.
 
 ### Phase 1 - pure leaf functions in lib/Support (in progress)
 
-Done: `CRC.cpp` (`LLVM_ENABLE_RUST_CRC`, up to 97x faster than the C++ fallback),
+Done: `CRC.cpp` (`LLVM_ENABLE_RUST_CRC`, up to 104x faster than the C++ fallback),
 `MD5.cpp` (`LLVM_ENABLE_RUST_MD5`), `SHA1.cpp` (`LLVM_ENABLE_RUST_SHA1`),
 `SHA256.cpp` (`LLVM_ENABLE_RUST_SHA256`), `Base64.cpp`
 (`LLVM_ENABLE_RUST_BASE64`), `ConvertUTF.cpp`
@@ -383,7 +383,7 @@ generic x86-64 target unless noted:
 
 | Component       | Rust vs C++                                   |
 |-----------------|-----------------------------------------------|
-| CRC-32          | 96.7x vs the byte loop, 20.1x vs slicing-by-8  |
+| CRC-32          | 103.7x vs the byte loop, 21.3x vs slicing-by-8 |
 | SHA-1           | 1.9x (SHA-NI path)                            |
 | SHA-256         | 4.1x (SHA-NI path)                            |
 | Base64 encode   | 1.0x-1.1x at 12 B, 1.5x at 48 B, 6.0x at 1 MiB |
@@ -661,17 +661,18 @@ the CMake build on the same machine (AMD EPYC 9B14, GCC 14.2 at `-O3`,
 
 | bytes | C++ byte-wise | C++ slicing-by-8 | Rust | vs byte-wise | vs slicing-by-8 |
 | ----- | ------------- | ---------------- | ---- | ------------ | --------------- |
-| 16    | 38.2          | 8.3              | 7.7  | 5.00x        | 1.09x           |
+| 16    | 38.3          | 8.3              | 7.5  | 5.07x        | 1.10x           |
 | 64    | 151.3         | 31.6             | 24.2 | 6.26x        | 1.31x           |
-| 256   | 604.0         | 124.3            | 65.6 | 9.20x        | 1.89x           |
-| 1024  | 2414.1        | 494.4            | 86.9 | 27.79x       | 5.69x           |
-| 4096  | 9669.7        | 1979.1           | 158.3| 61.08x       | 12.50x          |
-| 65536 | 154321.8      | 32087.8          | 1595.2| 96.74x      | 20.12x          |
+| 256   | 603.1         | 124.2            | 65.1 | 9.27x        | 1.91x           |
+| 1024  | 2410.3        | 494.6            | 84.7 | 28.46x       | 5.84x           |
+| 4096  | 9642.0        | 1976.4           | 155.9| 61.85x       | 12.68x          |
+| 65536 | 154196.9      | 31616.0          | 1486.2| 103.75x     | 21.27x          |
 
 From 128 bytes up, a PCLMUL carry-less-multiply fold is selected through CPUID.
 From 256 bytes, CPUs with AVX-512F, AVX-512BW, AVX-512DQ, VPCLMULQDQ and GFNI
 use two 512-bit accumulators, i.e. eight 128-bit lanes, each folding every
-eighth block with `x^1024` constants. GFNI reverses the bits of all 64 bytes in
+eighth block with `x^1024` constants. From 8 KiB they use four accumulators and
+sixteen lanes with `x^2048` constants. GFNI reverses the bits of all 64 bytes in
 one instruction; a byte shuffle then fixes the per-block byte order. Other
 PCLMUL CPUs use four SSE accumulators, and shorter inputs use one. The lanes are
 combined with the appropriate `x^(128 * n)` constants, and a compile-time table

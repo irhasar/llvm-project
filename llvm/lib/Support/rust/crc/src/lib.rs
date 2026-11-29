@@ -158,6 +158,27 @@ const K768_HI: u64 = 0x0000_0000_7606_eeeb; // x^832 mod P
 const K640_LO: u64 = 0x0000_0000_f91a_84e2; // x^640 mod P
 const K640_HI: u64 = 0x0000_0000_e2ca_9d03; // x^704 mod P
 
+const K_FOLD16: u64 = 0x0000_0000_88fe_2237; // x^2048 mod P
+const K_FOLD16_HI: u64 = 0x0000_0000_cbcf_3bcb; // x^2112 mod P
+const K_INIT16: u32 = 0xdb6e_d326; // x^-1952 mod P
+const SHIFT16: [(u64, u64); 15] = [
+    (0x3cb3_4bf1, 0x7844_17c8),
+    (0xcad4_b8d6, 0x5a73_9de2),
+    (0x4625_7894, 0xa47e_e42b),
+    (0xd253_6d46, 0xdc53_dfcc),
+    (0x6a54_b21e, 0xf474_0741),
+    (0x44e7_7570, 0xb2cc_4e87),
+    (0x3281_2adb, 0xb24c_969c),
+    (0x567f_ddeb, 0x10bd_4d7c),
+    (0x3a06_a4c6, 0x2ecc_3300),
+    (0x1d49_ada7, 0x7606_eeeb),
+    (0xf91a_84e2, 0xe2ca_9d03),
+    (0xe622_8b11, 0x8833_794c),
+    (0x8c38_28a8, 0x64bf_7a9b),
+    (0x75be_46b7, 0x5697_00e5),
+    (0xe8a4_5605, 0xc5b9_cd4c),
+];
+
 #[inline(always)]
 unsafe fn load32(p: *const u8) -> u32 {
     unsafe { u32::from_le(core::ptr::read_unaligned(p as *const u32)) }
@@ -365,6 +386,13 @@ mod pclmul {
         _mm512_shuffle_epi8(rev, reverse)
     }
 
+    #[inline(always)]
+    unsafe fn fold512(acc: __m512i, k: __m512i, block: __m512i) -> __m512i {
+        let lo = _mm512_clmulepi64_epi128(acc, k, 0x00);
+        let hi = _mm512_clmulepi64_epi128(acc, k, 0x11);
+        _mm512_xor_si512(_mm512_xor_si512(lo, hi), block)
+    }
+
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,vpclmulqdq,gfni,ssse3,sse2")]
     pub(super) unsafe fn crc32_avx512(crc: u32, data: *const u8, len: usize) -> u32 {
         let d0 = (!crc).reverse_bits();
@@ -448,11 +476,95 @@ mod pclmul {
             super::crc32_slicing(public, p, tail)
         }
     }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,vpclmulqdq,gfni,ssse3,sse2")]
+    pub(super) unsafe fn crc32_avx512x4(crc: u32, data: *const u8, len: usize) -> u32 {
+        let d0 = (!crc).reverse_bits();
+        let init = super::gf_mul_mod(d0, super::K_INIT16);
+        let k2048 = _mm512_set_epi64(
+            super::K_FOLD16_HI as i64,
+            super::K_FOLD16 as i64,
+            super::K_FOLD16_HI as i64,
+            super::K_FOLD16 as i64,
+            super::K_FOLD16_HI as i64,
+            super::K_FOLD16 as i64,
+            super::K_FOLD16_HI as i64,
+            super::K_FOLD16 as i64,
+        );
+        let mut a0 = _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, init as i64);
+        let mut a1 = _mm512_setzero_si512();
+        let mut a2 = _mm512_setzero_si512();
+        let mut a3 = _mm512_setzero_si512();
+        let blocks = len / 16;
+        let groups = blocks / 16;
+        let mut p = data;
+        let mut i = 0;
+        while i < groups {
+            a0 = fold512(a0, k2048, reverse_blocks(_mm512_loadu_si512(p.cast())));
+            a1 = fold512(
+                a1,
+                k2048,
+                reverse_blocks(_mm512_loadu_si512(p.add(64).cast())),
+            );
+            a2 = fold512(
+                a2,
+                k2048,
+                reverse_blocks(_mm512_loadu_si512(p.add(128).cast())),
+            );
+            a3 = fold512(
+                a3,
+                k2048,
+                reverse_blocks(_mm512_loadu_si512(p.add(192).cast())),
+            );
+            p = p.add(256);
+            i += 1;
+        }
+
+        let mut lanes = [0u8; 256];
+        _mm512_storeu_si512(lanes.as_mut_ptr().cast(), a0);
+        _mm512_storeu_si512(lanes.as_mut_ptr().add(64).cast(), a1);
+        _mm512_storeu_si512(lanes.as_mut_ptr().add(128).cast(), a2);
+        _mm512_storeu_si512(lanes.as_mut_ptr().add(192).cast(), a3);
+
+        let mut folded = _mm_setzero_si128();
+        let mut j = 0;
+        while j < 15 {
+            let lane = _mm_loadu_si128(lanes.as_ptr().add(j * 16).cast());
+            let (lo, hi) = super::SHIFT16[j];
+            folded = _mm_xor_si128(folded, fold(lane, _mm_set_epi64x(hi as i64, lo as i64)));
+            j += 1;
+        }
+        folded = _mm_xor_si128(folded, _mm_loadu_si128(lanes.as_ptr().add(15 * 16).cast()));
+
+        let k128 = _mm_set_epi64x(super::K_FOLD_HI as i64, super::K_FOLD as i64);
+        let remaining = blocks % 16;
+        let mut i = 0;
+        while i < remaining {
+            folded = _mm_xor_si128(fold(folded, k128), reverse_block(_mm_loadu_si128(p.cast())));
+            p = p.add(16);
+            i += 1;
+        }
+
+        let lo = _mm_cvtsi128_si64(folded) as u64;
+        let hi = _mm_cvtsi128_si64(_mm_srli_si128(folded, 8)) as u64;
+        let value = (lo as u128) | ((hi as u128) << 64);
+        let normal = reduce160(value);
+        let public = !normal.reverse_bits();
+        let tail = len - (blocks * 16);
+        if tail == 0 {
+            public
+        } else {
+            super::crc32_slicing(public, p, tail)
+        }
+    }
 }
 
 unsafe fn crc32_impl(crc: u32, data: *const u8, len: usize) -> u32 {
     #[cfg(target_arch = "x86_64")]
     if len >= 128 {
+        if len >= 8192 && has_avx512_vpclmul() {
+            return unsafe { pclmul::crc32_avx512x4(crc, data, len) };
+        }
         if len >= 256 && has_avx512_vpclmul() {
             return unsafe { pclmul::crc32_avx512(crc, data, len) };
         }
@@ -604,6 +716,25 @@ mod tests {
             let seed = (len as u32).wrapping_mul(0x85eb_ca6b);
             let expected = unsafe { crc32_slicing(seed, data.as_ptr(), len) };
             let actual = unsafe { pclmul::crc32_avx512(seed, data.as_ptr(), len) };
+            assert_eq!(actual, expected, "len {len}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512x4_matches_slicing() {
+        if !has_avx512_vpclmul() {
+            return;
+        }
+        let data: Vec<u8> = (0..70000u32)
+            .map(|i| (i.wrapping_mul(71) >> 5) as u8)
+            .collect();
+        for len in [
+            8192usize, 8193, 16383, 16384, 16385, 65535, 65536, 65537, 70000,
+        ] {
+            let seed = (len as u32).wrapping_mul(0xc2b2_ae35);
+            let expected = unsafe { crc32_slicing(seed, data.as_ptr(), len) };
+            let actual = unsafe { pclmul::crc32_avx512x4(seed, data.as_ptr(), len) };
             assert_eq!(actual, expected, "len {len}");
         }
     }
