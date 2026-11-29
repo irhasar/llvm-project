@@ -352,6 +352,84 @@ disassembly 23.0 ms / 7.9 ms, with peak RSS 54.1/15.2 MiB and 53.5/15.2 MiB.
 Rust is 3.3x faster at assembly and 2.9x at disassembly with 3.6x less memory;
 alias support did not regress the existing path.
 
+COMDAT lesson: `MODULE_CODE_COMDAT = 12` carries `[name_offset, name_len,
+selection_kind]`, and the kind codes are `any=1`, `exactmatch=2`, `largest=3`,
+`nodeduplicate=4`, `samesize=5`. LLVM drops declared-but-unreferenced comdats
+from bitcode and from text output, so the writer numbers only referenced
+comdats; global and function references are one-based and zero means none.
+Global references use record operand 13 and functions operand 14, immediately
+before the attribute-list and DSO slots. LLVM prints comdats in StringMap
+order, not source or alphabetical order; the Rust core prints them in first-use
+module order, which is deterministic and round-trips. A reference whose name
+equals the global value's name prints as bare `comdat`; otherwise it prints
+`comdat($name)`. The verifier rejects comdat references to declarations,
+`common` globals, and undefined comdat names; the parser rejects comdat on
+aliases and ifuncs, matching the C++ "unknown alias or ifunc property" error.
+Global trailing properties print canonically as section, comdat, then align;
+moving align after section fixed an existing divergence in the TLS global test.
+
+Post-COMDAT check: same 1000-function mixed corpus, now 1,308,925 bytes, 11
+runs after 3 warmups with `taskset -c 0`: assembly 75.0 ms C++ / 33.6 ms Rust,
+disassembly 61.2 ms / 35.7 ms, peak RSS 60.9/18.2 MiB and 58.4/28.0 MiB. Rust
+remains 2.2x faster at assembly and 1.7x at disassembly with 3.3x and 2.1x less
+memory. Treat absolute times as machine-dependent; the ratio is the claim.
+
+Track B optimization pass, LLVM 19.1.7 oracle, 3 warmups and 11-15 measured
+runs with `taskset -c 0`, medians:
+
+- Empty input floor: C++ `llvm-as` 13.6 ms / 50.1 MiB, `llvm-dis` 13.5 ms /
+  49.9 MiB. Rust tools 1.0/0.9 ms and 16.0 MiB. Most C++ cost on small inputs
+  is process startup, not parsing.
+- 1.31 MB text corpus: assembly 71.5 -> 31.7 ms, disassembly 60.2 -> 24.6 ms;
+  peak RSS 60.2 -> 15.9 MiB and 57.8 -> 17.2 MiB.
+- 6.6 MB text corpus: assembly 544.7 -> 246.2 ms, disassembly 417.2 -> 216.2 ms;
+  peak RSS 151.8 -> 95.2 MiB and 126.0 -> 131.4 MiB.
+- Post-layout and streaming pass on the same 6.6 MB corpus, pinned to one CPU:
+  assembly 607.8 -> 239.2 ms, disassembly 451.2 -> 180.3 ms; peak RSS 151.4 ->
+  81.9 MiB and 126.1 -> 76.1 MiB. Rust is now ahead on wall time, user CPU,
+  page faults, and peak RSS for both directions at every tested size.
+
+Lessons from this pass:
+
+1. Do not keep the decoded bitstream alive while building the module. The
+   `ModuleStream` API scans only the top-level prelude, records the module
+   position, and replays the module block one item at a time; the full block
+   tree is never built. Child function blocks are dropped after each read.
+   Consuming the block tree first cut 1.3 MB disassembly peak RSS from 26.4 to
+   16.6 MiB; full streaming then cut the 6.6 MB case from 131.4 to 76.1 MiB.
+2. A no-free bump allocator is a loss for these one-shot tools. It removes
+   `free` cost but also removes reuse of parser and bitstream temporaries:
+   measured 41.5 MiB / 41 ms versus 26.4 MiB / 33 ms. Keep the system allocator.
+3. Print directly. `write_type` and `push_str` avoid `core::fmt` for scalar
+   types, opcodes, predicates, alignments, and indices; this saved about 1.5 ms
+   of disassembly. Keep `Display` implementations for diagnostics only.
+4. Function-local constants need raw, non-uniqued slots. Reserving them with
+   `add_constant(Constant::new(ty, Null))` uniques every slot to one `ConstId`,
+   so all local integers collapse to the last value. Large modules then print
+   wrong constants without any error. Use `add_constant_slot`; the regression
+   test is `function_local_constants_reserve_distinct_slots`.
+5. Blockaddress constants must stay un-uniqued until their function and block
+   are resolved. Their placeholder payload is identical for every record.
+6. Increasing `INLINE_OPERANDS` from 4 to 8 or 12 trades heap allocations for
+   larger records. It helps parser instructions slightly but raises RSS and page
+   faults at process level; no net win.
+7. `Vec` versus `VecDeque` for the two-token lookahead is noise. Keep the
+   simpler deque implementation.
+8. CPU and memory advantages scale differently. At 6.6 MB Rust uses 2.4-2.5x
+   less user CPU, but peak RSS is only 1.6x lower for assembly and about equal
+   for disassembly. Report both, and do not claim a fixed multiplier.
+9. Keep `InstKind` small. `Instruction` was 128 bytes because `CallBr` alone
+   was 120 bytes. Boxing the shared call payload (`CallData`), `CmpXchgData`,
+   and `InsertValueData` reduced `InstKind` from 120 to 48 bytes and
+   `Instruction` from 128 to 56 bytes. The 6.6 MB assembly peak RSS fell from
+   95.2 to 81.9 MiB. `instruction_layout_stays_compact` guards the layout.
+10. Streaming the bitstream is the decisive disassembly win. It removed the
+    retained `Block`/`Item`/`Record` tree, cut 6.6 MB disassembly wall time
+    from 216.2 to 180.3 ms and peak RSS from 131.4 to 76.1 MiB, and reduced
+    minor faults from 35k to 21k. The reader still pre-scans the module records
+    for the target triple and parses the `BLOCKINFO` child once, then skips it
+    during replay so abbreviations are not duplicated.
+
 Before merging a performance change: capture the component baseline, make the
 change, run `cargo test --workspace` and `tests/differential.sh`, rerun the
 11-run/3-warmup benchmark, compare median and peak RSS, and keep the change
