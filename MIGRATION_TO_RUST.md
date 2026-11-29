@@ -225,9 +225,13 @@ invocation instead of an inlined loop.
 
 The Rust encoder uses an AVX-512 VBMI path when available: a 24-byte chunk is
 loaded under a mask, spread into eight 64-bit lanes, and `vpmultishiftqb`
-extracts the four 6-bit fields per lane. The decoder validates four characters
-at a time. CPUs without AVX-512 use the SSSE3 path (12 bytes into 16 characters
-per iteration), and the scalar loop is the final fallback. The public wrapper
+extracts the four 6-bit fields per lane. The AVX-512 decoder handles 64
+characters into 48 bytes per iteration: `vpermi2b` maps ASCII to six-bit
+values, `vpmaddubsw`/`vpmaddwd` pack four values into 24 bits, and `vpermb`
+compacts the result. Any invalid byte falls back to the scalar decoder, which
+reports the exact bad index and partial output. CPUs without AVX-512 use the
+SSSE3 path (12 bytes into 16 characters per iteration), and the scalar loop is
+the final fallback. The public wrapper
 validates before sizing the output, so invalid input never allocates the
 maximum decoded length and keeps the same partial output as the C++ loop. It
 reproduces the C++ `=` placement rules and the same partial output on error.
@@ -236,8 +240,8 @@ On this Zen 4 host at `-O3` versus `-C opt-level=3`, encoding is at parity to
 bytes, 11.0x at 64 KiB, and 10.3x at 1 MiB. The differential target links
 `LLVMSupport` and calls the real
 `llvm::decodeBase64`, so its correctness sweep covers the public wrapper. The
-throughput table times the public path, which is 3.0x to 5.0x faster across the
-same range.
+throughput table times the public path, which is 2.7x to 48x faster for decode
+across the same range.
 `llvm/lib/Support/rust/base64/test/differential.cpp` carries the reference
 implementations and both the single-pass and public-path throughput rows.
 
@@ -391,7 +395,7 @@ generic x86-64 target unless noted:
 | SHA-1           | 1.9x (SHA-NI), 1.04-1.09x (scalar BMI2)       |
 | SHA-256         | 4.1x (SHA-NI path)                            |
 | Base64 encode   | 1.0-1.1x at 12 B, 2.0x at 48 B, 5.1x at 192 B, 8.5x at 768 B, 11.0x at 64 KiB, 10.3x at 1 MiB |
-| Base64 decode   | 3.0x at 12 B, 3.8x at 1 MiB                   |
+| Base64 decode   | 2.7x at 12 B, 4.2x at 48 B, 11.4x at 192 B, 27x at 768 B, 48x at 64 KiB, 47.7x at 1 MiB |
 | MD5             | 1.03x to 1.13x (LEA asm + BMI1/BMI2 path)     |
 | ConvertUTF      | 4.5x UTF-8 ASCII, 1.2-1.5x mixed; 1.6x UTF-32->UTF-16 ASCII; 12x `isLegalUTF8String` |
 | ConvertEBCDIC   | 1.04-1.10x UTF-8 output, 1.28-1.30x EBCDIC output, 1.40-1.43x on GOFF 129-256 B names |

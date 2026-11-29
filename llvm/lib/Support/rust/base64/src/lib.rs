@@ -260,6 +260,48 @@ mod avx512 {
             i += 24;
         }
     }
+    static DECODE_LO: [u8; 64] = [
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x3e, 0x80,
+        0x80, 0x80, 0x3f, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x80, 0x80,
+        0x80, 0x80, 0x80, 0x80,
+    ];
+    static DECODE_HI: [u8; 64] = [
+        0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+        0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x80, 0x80, 0x80,
+        0x80, 0x80, 0x80, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25,
+        0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x80,
+        0x80, 0x80, 0x80, 0x80,
+    ];
+    static DECODE_COMPACT: [u8; 64] = [
+        0x02, 0x01, 0x00, 0x06, 0x05, 0x04, 0x0a, 0x09, 0x08, 0x0e, 0x0d, 0x0c, 0x12, 0x11, 0x10,
+        0x16, 0x15, 0x14, 0x1a, 0x19, 0x18, 0x1e, 0x1d, 0x1c, 0x22, 0x21, 0x20, 0x26, 0x25, 0x24,
+        0x2a, 0x29, 0x28, 0x2e, 0x2d, 0x2c, 0x32, 0x31, 0x30, 0x36, 0x35, 0x34, 0x3a, 0x39, 0x38,
+        0x3e, 0x3d, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn decode_block(src: *const u8, dst: *mut u8) -> bool {
+        use core::arch::x86_64::*;
+        let input = _mm512_loadu_si512(src.cast());
+        let lo = _mm512_loadu_si512(DECODE_LO.as_ptr().cast());
+        let hi = _mm512_loadu_si512(DECODE_HI.as_ptr().cast());
+        let mapped = _mm512_permutex2var_epi8(lo, input, hi);
+        if _mm512_movepi8_mask(input) != 0 || _mm512_movepi8_mask(mapped) != 0 {
+            return false;
+        }
+        let pairs = _mm512_maddubs_epi16(mapped, _mm512_set1_epi16(0x0140));
+        let quads = _mm512_madd_epi16(pairs, _mm512_set1_epi32(0x0001_1000));
+        let packed =
+            _mm512_permutexvar_epi8(_mm512_loadu_si512(DECODE_COMPACT.as_ptr().cast()), quads);
+        if !dst.is_null() {
+            _mm512_mask_storeu_epi8(dst.cast(), 0x0000_ffff_ffff_ffff, packed);
+        }
+        true
+    }
 }
 
 /// Encodes `len` bytes from `src` into `dst`. Returns the number of bytes
@@ -346,6 +388,16 @@ pub unsafe extern "C" fn llvm_base64_decode_rust(
         let chunks = len / 4;
         let mut written = 0;
         let mut chunk = 0;
+        #[cfg(target_arch = "x86_64")]
+        if avx512::available() {
+            while chunk + 16 < chunks {
+                if !avx512::decode_block(src.add(chunk * 4), dst.add(written)) {
+                    break;
+                }
+                written += 48;
+                chunk += 16;
+            }
+        }
         while chunk + 1 < chunks {
             let i = chunk * 4;
             let a = *DECODE_NO_PAD.get_unchecked(*src.add(i) as usize);
@@ -428,6 +480,16 @@ pub unsafe extern "C" fn llvm_base64_validate_rust(
         let chunks = len / 4;
         let mut written = 0;
         let mut chunk = 0;
+        #[cfg(target_arch = "x86_64")]
+        if avx512::available() {
+            while chunk + 16 < chunks {
+                if !avx512::decode_block(src.add(chunk * 4), core::ptr::null_mut()) {
+                    break;
+                }
+                written += 48;
+                chunk += 16;
+            }
+        }
         while chunk + 1 < chunks {
             let i = chunk * 4;
             let a = *DECODE_NO_PAD.get_unchecked(*src.add(i) as usize);
@@ -502,6 +564,16 @@ pub unsafe extern "C" fn llvm_base64_decode_valid_rust(
         let chunks = len / 4;
         let mut written = 0;
         let mut chunk = 0;
+        #[cfg(target_arch = "x86_64")]
+        if avx512::available() {
+            while chunk + 16 < chunks {
+                if !avx512::decode_block(src.add(chunk * 4), dst.add(written)) {
+                    break;
+                }
+                written += 48;
+                chunk += 16;
+            }
+        }
         while chunk + 1 < chunks {
             let i = chunk * 4;
             let a = *DECODE_NO_PAD.get_unchecked(*src.add(i) as usize);
