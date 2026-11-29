@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <chrono>
@@ -20,6 +21,10 @@ using namespace llvm;
 namespace stringextras_test {
 std::string referenceSnake(StringRef Input);
 std::string referenceCamel(StringRef Input, bool CapitalizeFirst);
+void referenceEscaped(StringRef Input, raw_ostream &Out);
+void referenceHtml(StringRef Input, raw_ostream &Out);
+void referenceLower(StringRef Input, raw_ostream &Out);
+void referencePercent(StringRef Input, raw_ostream &Out);
 } // namespace stringextras_test
 
 namespace {
@@ -42,6 +47,52 @@ bool checkCamel(StringRef Input, bool CapitalizeFirst) {
     std::fprintf(stderr, "camel mismatch for '%.*s' capitalize=%d\n",
                  static_cast<int>(Input.size()), Input.data(),
                  CapitalizeFirst ? 1 : 0);
+    return false;
+  }
+  return true;
+}
+
+
+bool checkPrint(StringRef Input) {
+  std::string CppEscaped, RustEscaped;
+  std::string CppHtml, RustHtml;
+  std::string CppLower, RustLower;
+  std::string CppPercent, RustPercent;
+  {
+    raw_string_ostream OS(CppEscaped);
+    stringextras_test::referenceEscaped(Input, OS);
+  }
+  {
+    raw_string_ostream OS(RustEscaped);
+    printEscapedString(Input, OS);
+  }
+  {
+    raw_string_ostream OS(CppHtml);
+    stringextras_test::referenceHtml(Input, OS);
+  }
+  {
+    raw_string_ostream OS(RustHtml);
+    printHTMLEscaped(Input, OS);
+  }
+  {
+    raw_string_ostream OS(CppLower);
+    stringextras_test::referenceLower(Input, OS);
+  }
+  {
+    raw_string_ostream OS(RustLower);
+    printLowerCase(Input, OS);
+  }
+  {
+    raw_string_ostream OS(CppPercent);
+    stringextras_test::referencePercent(Input, OS);
+  }
+  {
+    raw_string_ostream OS(RustPercent);
+    printPercentEncoded(Input, OS);
+  }
+  if (CppEscaped != RustEscaped || CppHtml != RustHtml ||
+      CppLower != RustLower || CppPercent != RustPercent) {
+    std::fprintf(stderr, "print mismatch for %zu bytes\n", Input.size());
     return false;
   }
   return true;
@@ -102,6 +153,31 @@ void benchmark(const std::vector<std::string> &Corpus) {
               CppSnake, RustSnake, CppSnake / RustSnake);
   std::printf("benchmark camel: c++ %.2f ns rust %.2f ns speedup %.2fx\n",
               CppCamel, RustCamel, CppCamel / RustCamel);
+
+  auto RunPrint = [&](auto Fn) {
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R < Rounds; ++R)
+      for (const std::string &Input : Corpus) {
+        std::string Out;
+        raw_string_ostream OS(Out);
+        Fn(StringRef(Input), OS);
+        Sink += OS.str().size();
+      }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count();
+  };
+  auto RunPrintBoth = [&](auto Ref, auto Rust, const char *Name) {
+    auto Cpp = std::min(RunPrint(Ref), RunPrint(Ref));
+    auto RustNs = std::min(RunPrint(Rust), RunPrint(Rust));
+    double N = static_cast<double>(Rounds) * Corpus.size();
+    std::printf("benchmark %s: c++ %.2f ns rust %.2f ns speedup %.2fx\n",
+                Name, Cpp / N, RustNs / N, Cpp / RustNs);
+  };
+  RunPrintBoth(stringextras_test::referenceEscaped, printEscapedString, "escaped");
+  RunPrintBoth(stringextras_test::referenceHtml, printHTMLEscaped, "html");
+  RunPrintBoth(stringextras_test::referenceLower, printLowerCase, "lower");
+  RunPrintBoth(stringextras_test::referencePercent, printPercentEncoded,
+               "percent");
 }
 
 } // namespace
@@ -126,9 +202,9 @@ int main() {
   for (unsigned Byte = 0; Byte != 256; ++Byte) {
     std::string Input(1, static_cast<char>(Byte));
     if (!checkSnake(Input) || !checkCamel(Input, false) ||
-        !checkCamel(Input, true))
+        !checkCamel(Input, true) || !checkPrint(Input))
       return 1;
-    Checks += 3;
+    Checks += 4;
   }
 
   uint64_t State = 0x9e3779b97f4a7c15ULL;
@@ -146,11 +222,32 @@ int main() {
     Corpus.push_back(std::move(Input));
   }
 
+  for (unsigned Byte = 0; Byte != 256; ++Byte) {
+    std::string Input(32, static_cast<char>(Byte));
+    if (!checkPrint(Input))
+      return 1;
+    Checks += 1;
+  }
+  for (unsigned I = 0; I < 20000; ++I) {
+    State = State * 6364136223846793005ULL + 1442695040888963407ULL;
+    unsigned Len = static_cast<unsigned>(State >> 58);
+    std::string Input;
+    Input.reserve(Len);
+    for (unsigned J = 0; J < Len; ++J) {
+      State = State * 6364136223846793005ULL + 1442695040888963407ULL;
+      Input.push_back(static_cast<char>(State >> 56));
+    }
+    if (!checkPrint(Input))
+      return 1;
+    Corpus.push_back(std::move(Input));
+    Checks += 1;
+  }
+
   for (const std::string &Input : Corpus) {
     if (!checkSnake(Input) || !checkCamel(Input, false) ||
-        !checkCamel(Input, true))
+        !checkCamel(Input, true) || !checkPrint(Input))
       return 1;
-    Checks += 3;
+    Checks += 4;
   }
 
   std::printf("corpus: %zu inputs, 0 mismatches\n", Checks);

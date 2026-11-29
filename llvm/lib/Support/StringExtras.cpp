@@ -17,6 +17,19 @@
 
 using namespace llvm;
 
+#if defined(LLVM_RUST_STRINGEXTRAS)
+extern "C" size_t llvm_stringextras_print_escaped(const uint8_t *Src,
+                                                  size_t SrcLen,
+                                                  uint8_t *Dst);
+extern "C" size_t llvm_stringextras_print_html(const uint8_t *Src,
+                                               size_t SrcLen, uint8_t *Dst);
+extern "C" size_t llvm_stringextras_print_lower(const uint8_t *Src,
+                                                size_t SrcLen, uint8_t *Dst);
+extern "C" size_t llvm_stringextras_print_percent(const uint8_t *Src,
+                                                  size_t SrcLen,
+                                                  uint8_t *Dst);
+#endif
+
 /// getToken - This function extracts one token from source, ignoring any
 /// leading characters that appear in the Delimiters string, and ending the
 /// token at any of the characters that appear in the Delimiters string.  If
@@ -47,6 +60,15 @@ void llvm::SplitString(StringRef Source,
 }
 
 void llvm::printEscapedString(StringRef Name, raw_ostream &Out) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  SmallVector<char, 256> Buffer;
+  Buffer.resize_for_overwrite(Name.size() * 3);
+  size_t Len = llvm_stringextras_print_escaped(
+      reinterpret_cast<const uint8_t *>(Name.data()), Name.size(),
+      reinterpret_cast<uint8_t *>(Buffer.data()));
+  if (Len)
+    Out.write(Buffer.data(), Len);
+#else
   for (unsigned char C : Name) {
     if (C == '\\')
       Out << '\\' << C;
@@ -55,9 +77,19 @@ void llvm::printEscapedString(StringRef Name, raw_ostream &Out) {
     else
       Out << '\\' << hexdigit(C >> 4) << hexdigit(C & 0x0F);
   }
+#endif
 }
 
 void llvm::printHTMLEscaped(StringRef String, raw_ostream &Out) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  SmallVector<char, 256> Buffer;
+  Buffer.resize_for_overwrite(String.size() * 6);
+  size_t Len = llvm_stringextras_print_html(
+      reinterpret_cast<const uint8_t *>(String.data()), String.size(),
+      reinterpret_cast<uint8_t *>(Buffer.data()));
+  if (Len)
+    Out.write(Buffer.data(), Len);
+#else
   for (char C : String) {
     if (C == '&')
       Out << "&amp;";
@@ -72,20 +104,41 @@ void llvm::printHTMLEscaped(StringRef String, raw_ostream &Out) {
     else
       Out << C;
   }
+#endif
 }
 
 void llvm::printLowerCase(StringRef String, raw_ostream &Out) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  SmallVector<char, 256> Buffer;
+  Buffer.resize_for_overwrite(String.size());
+  size_t Len = llvm_stringextras_print_lower(
+      reinterpret_cast<const uint8_t *>(String.data()), String.size(),
+      reinterpret_cast<uint8_t *>(Buffer.data()));
+  if (Len)
+    Out.write(Buffer.data(), Len);
+#else
   for (const char C : String)
     Out << toLower(C);
+#endif
 }
 
 void llvm::printPercentEncoded(StringRef String, raw_ostream &Out) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  SmallVector<char, 256> Buffer;
+  Buffer.resize_for_overwrite(String.size() * 3);
+  size_t Len = llvm_stringextras_print_percent(
+      reinterpret_cast<const uint8_t *>(String.data()), String.size(),
+      reinterpret_cast<uint8_t *>(Buffer.data()));
+  if (Len)
+    Out.write(Buffer.data(), Len);
+#else
   for (unsigned char C : String) {
     if (isAlnum(C) || StringRef("-_.~").contains(C))
       Out << C;
     else
       Out << '%' << hexdigit(C >> 4) << hexdigit(C & 0x0F);
   }
+#endif
 }
 
 #if !defined(LLVM_RUST_STRINGEXTRAS)

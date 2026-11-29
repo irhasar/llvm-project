@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <cstdio>
 #include <string>
@@ -37,6 +38,18 @@ bool checkCamel(StringRef Input, bool CapitalizeFirst, StringRef Expected) {
   return true;
 }
 
+bool checkPrint(StringRef Input, StringRef Expected,
+                void (*Print)(StringRef, raw_ostream &)) {
+  std::string Actual;
+  raw_string_ostream OS(Actual);
+  Print(Input, OS);
+  if (OS.str() != Expected) {
+    std::fprintf(stderr, "print mismatch for %zu bytes\n", Input.size());
+    return false;
+  }
+  return true;
+}
+
 } // namespace
 
 int main() {
@@ -52,6 +65,13 @@ int main() {
       !checkCamel("a__b", false, "a_B") || !checkCamel("a_", false, "a_") ||
       !checkCamel("_foo", false, "_foo") ||
       !checkCamel("foo_bar_baz", true, "FooBarBaz"))
+    return 1;
+
+  if (!checkPrint("a\\b\"\x01", "a\\\\b\\22\\01", printEscapedString) ||
+      !checkPrint("<a&\"'>", "&lt;a&amp;&quot;&apos;&gt;",
+                  printHTMLEscaped) ||
+      !checkPrint("AbC\xff", "abc\xff", printLowerCase) ||
+      !checkPrint("a b/~?", "a%20b%2F~%3F", printPercentEncoded))
     return 1;
 
   std::printf("OK: StringExtras golden vectors\n");

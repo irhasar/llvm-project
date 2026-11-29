@@ -247,6 +247,155 @@ fn camel_into(input: &[u8], capitalize_first: bool, output: &mut [u8]) -> usize 
     }
 }
 
+#[inline(always)]
+fn hex_upper(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'A' + (nibble - 10)
+    }
+}
+
+#[inline(always)]
+fn is_alnum(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+}
+
+/// Escapes a byte string the same way `printEscapedString` does.
+///
+/// # Safety
+///
+/// `dst` must be writable for `src_len * 3` bytes. `src` may be null when
+/// `src_len` is zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringextras_print_escaped(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut u8,
+) -> usize {
+    if src_len == 0 {
+        return 0;
+    }
+    let input = unsafe { core::slice::from_raw_parts(src, src_len) };
+    let mut written = 0;
+    for &byte in input {
+        if byte == b'\\' {
+            unsafe {
+                *dst.add(written) = b'\\';
+                *dst.add(written + 1) = b'\\';
+            }
+            written += 2;
+        } else if (0x20..=0x7e).contains(&byte) && byte != b'"' {
+            unsafe { *dst.add(written) = byte };
+            written += 1;
+        } else {
+            unsafe {
+                *dst.add(written) = b'\\';
+                *dst.add(written + 1) = hex_upper(byte >> 4);
+                *dst.add(written + 2) = hex_upper(byte & 0x0f);
+            }
+            written += 3;
+        }
+    }
+    written
+}
+
+/// Escapes HTML metacharacters the same way `printHTMLEscaped` does.
+///
+/// # Safety
+///
+/// `dst` must be writable for `src_len * 6` bytes. `src` may be null when
+/// `src_len` is zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringextras_print_html(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut u8,
+) -> usize {
+    if src_len == 0 {
+        return 0;
+    }
+    let input = unsafe { core::slice::from_raw_parts(src, src_len) };
+    let mut written = 0;
+    for &byte in input {
+        let entity: &[u8] = match byte {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\'' => b"&apos;",
+            _ => {
+                unsafe { *dst.add(written) = byte };
+                written += 1;
+                continue;
+            }
+        };
+        unsafe { core::ptr::copy_nonoverlapping(entity.as_ptr(), dst.add(written), entity.len()) };
+        written += entity.len();
+    }
+    written
+}
+
+/// Writes the ASCII lowercase form of every byte.
+///
+/// # Safety
+///
+/// `dst` must be writable for `src_len` bytes. `src` may be null when
+/// `src_len` is zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringextras_print_lower(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut u8,
+) -> usize {
+    if src_len == 0 {
+        return 0;
+    }
+    let input = unsafe { core::slice::from_raw_parts(src, src_len) };
+    for (i, &byte) in input.iter().enumerate() {
+        let lower = if byte.is_ascii_uppercase() {
+            byte + (b'a' - b'A')
+        } else {
+            byte
+        };
+        unsafe { *dst.add(i) = lower };
+    }
+    src_len
+}
+
+/// Percent-encodes bytes for a URL query component.
+///
+/// # Safety
+///
+/// `dst` must be writable for `src_len * 3` bytes. `src` may be null when
+/// `src_len` is zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringextras_print_percent(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut u8,
+) -> usize {
+    if src_len == 0 {
+        return 0;
+    }
+    let input = unsafe { core::slice::from_raw_parts(src, src_len) };
+    let mut written = 0;
+    for &byte in input {
+        if is_alnum(byte) || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            unsafe { *dst.add(written) = byte };
+            written += 1;
+        } else {
+            unsafe {
+                *dst.add(written) = b'%';
+                *dst.add(written + 1) = hex_upper(byte >> 4);
+                *dst.add(written + 2) = hex_upper(byte & 0x0f);
+            }
+            written += 3;
+        }
+    }
+    written
+}
+
 /// Converts a camelCase or PascalCase ASCII string to snake_case.
 ///
 /// # Safety
@@ -323,6 +472,54 @@ mod tests {
         assert_eq!(camel(b"a__b", false), b"a_B");
         assert_eq!(camel(b"a_", false), b"a_");
         assert_eq!(camel(b"", true), b"");
+    }
+
+    fn print_escaped(input: &[u8]) -> Vec<u8> {
+        let mut output = vec![0; input.len() * 3];
+        let written = unsafe {
+            llvm_stringextras_print_escaped(input.as_ptr(), input.len(), output.as_mut_ptr())
+        };
+        output.truncate(written);
+        output
+    }
+
+    fn print_html(input: &[u8]) -> Vec<u8> {
+        let mut output = vec![0; input.len() * 6];
+        let written = unsafe {
+            llvm_stringextras_print_html(input.as_ptr(), input.len(), output.as_mut_ptr())
+        };
+        output.truncate(written);
+        output
+    }
+
+    fn print_lower(input: &[u8]) -> Vec<u8> {
+        let mut output = vec![0; input.len()];
+        let written = unsafe {
+            llvm_stringextras_print_lower(input.as_ptr(), input.len(), output.as_mut_ptr())
+        };
+        output.truncate(written);
+        output
+    }
+
+    fn print_percent(input: &[u8]) -> Vec<u8> {
+        let mut output = vec![0; input.len() * 3];
+        let written = unsafe {
+            llvm_stringextras_print_percent(input.as_ptr(), input.len(), output.as_mut_ptr())
+        };
+        output.truncate(written);
+        output
+    }
+
+    #[test]
+    fn print_helpers_match_llvm_rules() {
+        assert_eq!(print_escaped(b"a\\b\"\x01"), b"a\\\\b\\22\\01");
+        assert_eq!(print_html(b"<a&\"'>"), b"&lt;a&amp;&quot;&apos;&gt;");
+        assert_eq!(print_lower(b"AbC\xff"), b"abc\xff");
+        assert_eq!(print_percent(b"a b/~?"), b"a%20b%2F~%3F");
+        assert_eq!(print_escaped(b""), b"");
+        assert_eq!(print_html(b""), b"");
+        assert_eq!(print_lower(b""), b"");
+        assert_eq!(print_percent(b""), b"");
     }
 
     #[test]

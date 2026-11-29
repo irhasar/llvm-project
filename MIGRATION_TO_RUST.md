@@ -207,7 +207,8 @@ Done: `CRC.cpp` (`LLVM_ENABLE_RUST_CRC`, up to 104x faster than the C++ fallback
 `OptionStrCmp.cpp` (`LLVM_ENABLE_RUST_OPTIONSTRCMP`), the integer/hex core
 of `NativeFormatting.cpp` (`LLVM_ENABLE_RUST_NATIVEFORMATTING`), Unicode
 simple case folding (`LLVM_ENABLE_RUST_UNICODE`), and the StringExtras
-camel/snake case conversions (`LLVM_ENABLE_RUST_STRINGEXTRAS`).
+camel/snake case conversions plus its escaped/HTML/lowercase/percent printers
+(`LLVM_ENABLE_RUST_STRINGEXTRAS`).
 Selection criteria: small, deterministic,
 byte-buffer in / byte-buffer out, no LLVM types in the interface, existing unit
 tests.
@@ -403,7 +404,7 @@ generic x86-64 target unless noted:
 | xxHash 64-bit   | 0.99x at 12 B, 1.1x at 48 B, 2.5x at 768 B, 3.5x at 1 MiB |
 | xxHash 128-bit  | 1.04x at 12 B, 1.2x at 48 B, 2.3x at 768 B, 3.5x at 1 MiB |
 | NativeFormatting| 1.58x decimal, 2.48x grouped, 1.17x hex (public path) |
-| StringExtras    | 3.0x camel-to-snake, 1.5x snake-to-camel      |
+| StringExtras    | 3.0x camel-to-snake, 1.65x snake-to-camel, 2.9x escaped, 2.4x HTML, 3.8x lowercase, 3.3x percent |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1278,7 +1279,7 @@ and 94.32 MiB against 414.38 ms and 96.00 MiB for the C++ recompile (0.81x
 wall, -1.8% peak RSS). The option stays opt-in by policy, but this port is a
 gate-clearing result.
 
-## Thirteenth port: StringExtras case conversion
+## Thirteenth port: StringExtras case conversion and print helpers
 
 Implementation: `llvm/lib/Support/rust/stringextras`, behind
 `LLVM_ENABLE_RUST_STRINGEXTRAS` (default `OFF`). The public functions remain
@@ -1295,9 +1296,18 @@ camel inputs without underscores are copied and fixed in C++ without entering
 the converter. This keeps `StringRef`, `std::string`, and allocator ownership
 in C++.
 
+The print helpers `printEscapedString`, `printHTMLEscaped`,
+`printLowerCase`, and `printPercentEncoded` also move to the crate. Their
+public signatures still stream into `raw_ostream`; the wrapper sizes a
+worst-case buffer, lets Rust write the exact bytes, and issues one
+`raw_ostream::write` instead of one insertion per byte. The option-off bodies
+keep the original loops unchanged.
+
 The C++ fallback stays in `StringExtras.cpp` under
-`#if !defined(LLVM_RUST_STRINGEXTRAS)` and keeps the original `<cctype>` body
-unchanged, so an option-off build is byte-identical to the pre-port binary.
+`#if !defined(LLVM_RUST_STRINGEXTRAS)` for case conversion and per-function
+`#else` branches for the print helpers, and keeps the original `<cctype>`
+bodies unchanged, so an option-off build is byte-identical to the pre-port
+binary.
 The Rust path and the differential oracle use LLVM's C-locale ASCII helpers;
 the differential test runs in the C locale, where the original fallback has
 the same byte rules. High bytes are left unchanged, and the differential test
@@ -1305,7 +1315,7 @@ checks every single byte with a portable oracle.
 
 The crate uses `no_std`, the aborting panic handler, fat LTO, and one codegen
 unit, matching the staticlib policy. `PRUNE_ARCHIVE` and `STRIP_DEBUG` reduce
-the staged archive to 2,764 bytes; the full crate archive is 5,047,506 bytes.
+the staged archive to 6,968 bytes; the full crate archive is 5,051,596 bytes.
 The staged archive is installed with `LLVMSupport`, and
 `llvm-config --link-static --system-libs support` emits
 `-lllvm_stringextras`; a `g++` consumer linked through `llvm-config` prints
@@ -1329,11 +1339,13 @@ the Rust CI differential job.
 
 Correctness coverage:
 
-* Four crate tests cover capital runs, digit-to-capital boundaries, leading and
-  trailing underscores, empty input, high bytes, and a short output buffer.
+* Five crate tests cover capital runs, digit-to-capital boundaries, leading and
+  trailing underscores, empty input, high bytes, a short output buffer, and
+  the escaped/HTML/lowercase/percent rules.
 * `llvm-rust-stringextras-differential` compares the public Rust path against
-  an exact C++ reference over 300,810 inputs, including every single byte,
-  100,000 random mixed-case strings, and both camel-case modes: 0 mismatches.
+  an exact C++ reference over 501,336 inputs, including every single byte,
+  100,000 random mixed-case strings, 20,000 random binary strings, and all
+  four print helpers: 0 mismatches.
 * `llvm-stringextras-stable` checks the public API with the option on and off;
   `check-llvm-rust-stringextras` runs both the differential and golden tests,
   and `check-llvm-rust-stringextras-debug` runs the debug-assertion link check.
@@ -1343,13 +1355,17 @@ Correctness coverage:
   path and comparing the outputs.
 
 Measured on this Zen 4 host with `g++ -O3` against `-C opt-level=3`, five pinned
-runs (`taskset -c 0`) over the 100,014-string corpus through the public C++ API,
-median (min-max) ns/call:
+runs (`taskset -c 0`) over the 501,336-string corpus through the public C++ API,
+median ns/call:
 
 | Operation | C++ | Rust | Rust speedup |
 |-----------|-----|------|--------------|
-| Camel to snake | 95.11 (94.81-96.70) | 31.47 (31.19-32.00) | **3.02x** |
-| Snake to camel | 26.51 (26.41-27.99) | 17.66 (17.44-18.29) | **1.50x** |
+| Camel to snake | 119.13 | 39.17 | **3.04x** |
+| Snake to camel | 32.58 | 19.80 | **1.65x** |
+| Escaped string | 165.50 | 56.34 | **2.94x** |
+| HTML escaped | 111.21 | 45.80 | **2.43x** |
+| Lowercase | 120.25 | 31.46 | **3.82x** |
+| Percent encoded | 187.83 | 57.40 | **3.27x** |
 
 The C++ numbers come from the separately compiled reference target; the Rust
 numbers time the public wrapper, including its allocation and resize.
@@ -1363,9 +1379,10 @@ and the buffer always has `2 * size` bytes. The camel wrapper handles the
 common no-underscore case without a Rust call and uses branchless ASCII
 upper-casing for the first byte.
 
-The staged Rust archive is 2,764 bytes. The public stable test is 17,920 bytes
-with Rust versus 1,558,560 bytes with C++ (-1,540,640 bytes, -98.9%). The C++
-fallback object is 12,560 bytes; the Rust wrapper object is 4,760 bytes. The
+The staged Rust archive is 6,968 bytes. The public stable test is 1,580,704 bytes
+with Rust versus 1,558,560 bytes with C++ (+22,144 bytes, +1.4%). The
+`StringExtras.cpp` object is 6,880 bytes with the option on; the Rust wrapper
+object is 4,760 bytes. The
 C++ stable test pulls the rest of `StringExtras.cpp` and its `raw_ostream`
 users into the link; the minimal Rust wrapper does not. Compile rows are
 medians of five pinned runs, using the CMake Release compile command and
@@ -1378,9 +1395,9 @@ sum:
 |---------|---------|---------|--------|--------------|----------------------|
 | C++ (option OFF) | 560 | 470 | 90 | 116.23 | 12,560 |
 | `StringExtras.cpp` (option ON) | 540 | 450 | 80 | 114.09 | 9,072 |
-| Rust crate | 170 | 90 | 70 | 111.50 | 5,047,506 |
+| Rust crate | 170 | 90 | 70 | 111.50 | 5,051,596 |
 | Rust wrapper (option ON) | 370 | 290 | 60 | 83.88 | 4,760 |
-| Rust serial sum | 1,080 | 830 | 210 | 114.09 | 2,764 staged |
+| Rust serial sum | 1,080 | 830 | 210 | 114.09 | 6,968 staged |
 
 The serial sum is 1,080 ms because the three Rust-side processes do not share
 a cache entry. That is not the build cost the compile gate measures: the

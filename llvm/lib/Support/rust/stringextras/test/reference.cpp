@@ -8,6 +8,7 @@
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <string>
 
@@ -55,6 +56,48 @@ std::string referenceCamel(StringRef input, bool capitalizeFirst) {
       output.push_back(input[pos]);
   }
   return output;
+}
+
+void referenceEscaped(StringRef input, raw_ostream &Out) {
+  for (unsigned char C : input) {
+    if (C == '\\')
+      Out << '\\' << C;
+    else if (isPrint(C) && C != '"')
+      Out << C;
+    else
+      Out << '\\' << hexdigit(C >> 4) << hexdigit(C & 0x0F);
+  }
+}
+
+void referenceHtml(StringRef input, raw_ostream &Out) {
+  for (char C : input) {
+    if (C == '&')
+      Out << "&amp;";
+    else if (C == '<')
+      Out << "&lt;";
+    else if (C == '>')
+      Out << "&gt;";
+    else if (C == '"')
+      Out << "&quot;";
+    else if (C == '\'')
+      Out << "&apos;";
+    else
+      Out << C;
+  }
+}
+
+void referenceLower(StringRef input, raw_ostream &Out) {
+  for (const char C : input)
+    Out << toLower(C);
+}
+
+void referencePercent(StringRef input, raw_ostream &Out) {
+  for (unsigned char C : input) {
+    if (isAlnum(C) || StringRef("-_.~").contains(C))
+      Out << C;
+    else
+      Out << '%' << hexdigit(C >> 4) << hexdigit(C & 0x0F);
+  }
 }
 
 } // namespace stringextras_test
