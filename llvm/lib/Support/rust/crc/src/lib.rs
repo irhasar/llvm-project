@@ -235,6 +235,7 @@ fn has_avx512_vpclmul() -> bool {
                         && leaf7.ebx & (1 << 16) != 0
                         && leaf7.ebx & (1 << 17) != 0
                         && leaf7.ebx & (1 << 30) != 0
+                        && leaf7.ecx & (1 << 8) != 0
                         && leaf7.ecx & (1 << 10) != 0
                 }
             };
@@ -356,23 +357,15 @@ mod pclmul {
 
     #[inline(always)]
     unsafe fn reverse_blocks(value: __m512i) -> __m512i {
-        let nibbles = _mm512_broadcast_i32x4(_mm_setr_epi8(
-            0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15,
-        ));
         let reverse = _mm512_broadcast_i32x4(_mm_setr_epi8(
             15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
         ));
-        let mask = _mm512_set1_epi8(0x0f);
-        let lo = _mm512_and_si512(value, mask);
-        let hi = _mm512_and_si512(_mm512_srli_epi16(value, 4), mask);
-        let rev = _mm512_or_si512(
-            _mm512_slli_epi16(_mm512_shuffle_epi8(nibbles, lo), 4),
-            _mm512_shuffle_epi8(nibbles, hi),
-        );
+        let matrix = _mm512_set1_epi64(0x8040_2010_0804_0201u64 as i64);
+        let rev = _mm512_gf2p8affine_epi64_epi8(value, matrix, 0);
         _mm512_shuffle_epi8(rev, reverse)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512dq,vpclmulqdq,ssse3,sse2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,vpclmulqdq,gfni,ssse3,sse2")]
     pub(super) unsafe fn crc32_avx512(crc: u32, data: *const u8, len: usize) -> u32 {
         let d0 = (!crc).reverse_bits();
         let init = super::gf_mul_mod(d0, super::K_INIT8);
