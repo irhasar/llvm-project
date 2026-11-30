@@ -493,9 +493,11 @@ visible as the documented exception. `find` is 31-37x for two-byte needles and
 32.6-34.3x; `rfind` is 89-99x on long misses and hits near the start, with
 call-bound hits at the end at 0.88x; `compare_numeric` is 14-21x on long digit
 runs; `count` is 3.8-329x on the 64 KiB miss/hit rows; integer parsing is
-16-18x on 64 KiB zero runs. The search benchmarks use `--bench=find`,
+16-18x on 64 KiB zero runs; signed division magic is 5.8-6.9x for widths 3-64.
+The search benchmarks use `--bench=find`,
 `--bench=insensitive`, `--bench=compare`, `--bench=rfind`, `--bench=numeric`,
-`--bench=count`, and `--bench=parse`. Short 1-64 byte hits
+`--bench=count`, `--bench=parse`, and the signed-division differential
+benchmark. Short 1-64 byte hits
 are call-bound and measure
 0.3-0.7x; the 64B early and 63B-prefix rows verify the scalar check avoids
 AVX2 dispatch, while the 64B miss rows (4.34x and 4.35x) verify both AVX2
@@ -513,8 +515,10 @@ C++ 1,591.30 ms / 5.34 MiB and Rust 20.27 ms / 5.47 MiB; numeric-only rows are
 C++ 306.90 ms / 5.40 MiB and Rust 24.14 ms / 5.62 MiB; count-only rows are C++
 726.17 ms / 5.75 MiB and Rust 71.28 ms / 5.88 MiB; parse-only rows are C++
 816.48 ms / 5.75 MiB and Rust 53.37 ms / 6.00 MiB, with RSS ranges touching at
-one page. A clean `LLVMSupport` sample is C++ 53,980.84 ms / 322.04 MiB versus
-Rust 53,816.50 ms / 322.11 MiB. A weak
+one page. A clean `LLVMSupport` sample is C++ 53,998.40 ms / 322.07 MiB versus
+Rust 53,735.94 ms / 322.04 MiB. The signed-division fast path keeps the
+`APInt` fallback, so the fully stripped test binary grows by 3,236 bytes
+(0.265%); the stripped Rust division archive is 1,566 bytes. A weak
 `rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
 working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
 build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`

@@ -1,0 +1,116 @@
+//===-- differential.cpp - signed division magic Rust/C++ check --*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "llvm/ADT/APInt.h"
+#include "llvm/Support/DivisionByConstantInfo.h"
+
+#include <chrono>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+using namespace llvm;
+
+namespace {
+
+SignedDivisionByConstantInfo refSigned(const APInt &D) {
+  APInt Delta;
+  APInt SignedMin = APInt::getSignedMinValue(D.getBitWidth());
+  SignedDivisionByConstantInfo Retval;
+  APInt AD = D.abs();
+  APInt T = SignedMin + (D.lshr(D.getBitWidth() - 1));
+  APInt ANC = T - 1 - T.urem(AD);
+  unsigned P = D.getBitWidth() - 1;
+  APInt Q1, R1, Q2, R2;
+  APInt::udivrem(SignedMin, ANC, Q1, R1);
+  APInt::udivrem(SignedMin, AD, Q2, R2);
+  do {
+    P = P + 1;
+    Q1 <<= 1;
+    R1 <<= 1;
+    if (R1.uge(ANC)) {
+      ++Q1;
+      R1 -= ANC;
+    }
+    Q2 <<= 1;
+    R2 <<= 1;
+    if (R2.uge(AD)) {
+      ++Q2;
+      R2 -= AD;
+    }
+    Delta = AD;
+    Delta -= R2;
+  } while (Q1.ult(Delta) || (Q1 == Delta && R1.isZero()));
+  Retval.Magic = std::move(Q2);
+  ++Retval.Magic;
+  if (D.isNegative())
+    Retval.Magic.negate();
+  Retval.ShiftAmount = P - D.getBitWidth();
+  return Retval;
+}
+
+} // namespace
+
+int main() {
+  std::mt19937_64 Rng(0x5eed1234);
+  size_t Checks = 0;
+  size_t Failures = 0;
+  for (unsigned W = 3; W <= 64; ++W) {
+    for (unsigned I = 0; I != 300; ++I) {
+      uint64_t Bits = Rng();
+      if (W < 64)
+        Bits &= (1ull << W) - 1;
+      if (Bits == 0)
+        Bits = 1;
+      APInt D(W, Bits);
+      auto Ref = refSigned(D);
+      auto Got = SignedDivisionByConstantInfo::get(D);
+      ++Checks;
+      if (Ref.Magic != Got.Magic || Ref.ShiftAmount != Got.ShiftAmount) {
+        ++Failures;
+        if (Failures <= 5)
+          std::printf("FAIL signed W=%u D=%llu\n", W,
+                      static_cast<unsigned long long>(Bits));
+      }
+    }
+  }
+  std::printf("signed division corpus: %zu checks, %zu mismatches\n", Checks,
+              Failures);
+
+  auto Run = [](bool Rust, unsigned W, const std::vector<uint64_t> &Values) {
+    volatile uint64_t Sink = 0;
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R != 200; ++R)
+      for (uint64_t V : Values) {
+        APInt D(W, V);
+        auto Info = Rust ? SignedDivisionByConstantInfo::get(D) : refSigned(D);
+        Sink += Info.Magic.getZExtValue();
+        Sink += Info.ShiftAmount;
+      }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count() /
+           (200.0 * Values.size());
+  };
+  for (unsigned W : {32u, 64u}) {
+    std::vector<uint64_t> Values;
+    for (unsigned I = 0; I != 128; ++I) {
+      uint64_t V = Rng();
+      if (W < 64)
+        V &= (1ull << W) - 1;
+      if (V == 0)
+        V = 1;
+      Values.push_back(V);
+    }
+    double Cpp = Run(false, W, Values);
+    double Rust = Run(true, W, Values);
+    std::printf("benchmark signed W=%u: c++ %.2f ns rust %.2f ns speedup "
+                "%.2fx\n",
+                W, Cpp, Rust, Cpp / Rust);
+  }
+  return Failures ? 1 : 0;
+}

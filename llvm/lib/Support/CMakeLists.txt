@@ -905,6 +905,31 @@ if(LLVM_ENABLE_RUST_STRINGREF)
     USES_TERMINAL)
 endif()
 
+if(LLVM_ENABLE_RUST_DIVISION)
+  include(AddRustLibrary)
+  add_llvm_rust_staticlib(llvm_division
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/division/Cargo.toml"
+    STRIP_DEBUG PRUNE_ARCHIVE)
+  target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_DIVISION)
+  target_link_libraries(LLVMSupport PRIVATE llvm_division)
+
+  add_executable(llvm-rust-division-differential EXCLUDE_FROM_ALL
+    rust/division/test/differential.cpp)
+  target_include_directories(llvm-rust-division-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-division-differential PRIVATE LLVMSupport)
+  add_custom_target(check-llvm-rust-division
+    COMMAND llvm-rust-division-differential
+    COMMAND llvm-division-stable
+    DEPENDS llvm-rust-division-differential llvm-division-stable
+    USES_TERMINAL)
+endif()
+
+add_executable(llvm-division-stable EXCLUDE_FROM_ALL
+  rust/division/test/stable.cpp)
+target_link_libraries(llvm-division-stable PRIVATE LLVMSupport)
+
 if(LLVM_ENABLE_RUST_STRINGEXTRAS)
   include(AddRustLibrary)
   add_llvm_rust_staticlib(llvm_stringextras
@@ -1122,7 +1147,8 @@ set_property(TARGET LLVMSupport PROPERTY LLVM_SYSTEM_LIBS "${llvm_system_libs}")
 # libraries, so downstream links need them in llvm-config --system-libs.
 foreach(rust_port SIPHASH CRC MD5 SHA1 SHA256 BASE64 CONVERTUTF CONVERTEBCDIC
                   XXHASH RUSTDEMANGLE DLANG NATIVEFORMATTING UNICODE
-                  STRINGEXTRAS LINEITERATOR LEB128 ALLOCTOKEN STRINGREF)
+                  STRINGEXTRAS LINEITERATOR LEB128 ALLOCTOKEN STRINGREF
+                  DIVISION)
   if(LLVM_ENABLE_RUST_${rust_port})
     if(rust_port STREQUAL "DLANG")
       set(rust_port_lower "dlangdemangle")

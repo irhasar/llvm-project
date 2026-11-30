@@ -421,6 +421,7 @@ generic x86-64 target unless noted:
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
 | StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind`; 32.6-34.3x case-insensitive compare/prefix/suffix; 89-99x `rfind` on long misses/starts; 14-21x `compare_numeric` on long digit runs; 3.8-329x `count`; 16-18x integer parsing on 64 KiB zero runs |
+| DivisionByConstantInfo | 5.8-6.9x signed magic for widths 3-64; +3.2 KiB fully stripped because the `APInt` fallback remains |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -2042,6 +2043,37 @@ versus 1,560,232 (400 bytes, 0.026%, larger). The stripped Rust archive is
 2,497,386 bytes. A clean `LLVMSupport` sample is C++ 53,980.84 ms / 322.04 MiB
 versus Rust 53,816.50 ms / 322.11 MiB; option-off preprocessed `StringRef.cpp`
 remains identical to the phase-24 baseline.
+
+## Twenty-sixth port: signed division-by-constant magic
+
+`SignedDivisionByConstantInfo::get` now uses a Rust fast path for widths 3
+through 64 behind `LLVM_ENABLE_RUST_DIVISION`. The Rust code reproduces the
+Hacker's Delight loop with `u64` arithmetic and explicit width masking; widths
+above 64 and any rejected edge case fall back to the existing `APInt` body, so
+the public layout and results are unchanged. `UnsignedDivisionByConstantInfo`
+is not ported in this phase.
+
+The differential corpus is 18,600 random divisors covering every width from 3
+to 64, with zero mismatches on and off. The stable test covers 32-bit `3` and
+`7` and 64-bit `3`; the crate has two unit tests. Five pinned runs on this Zen
+4 host, C++ `APInt` reference versus the Rust fast path:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 32 | 404.47 (386.48-524.77) | 68.87 (67.27-89.99) | 5.83x (5.36-6.62) |
+| 64 | 914.82 (815.34-1081.58) | 132.46 (129.58-135.89) | 6.91x (6.21-7.96) |
+
+The combined differential process takes 50.25 ms with 4.00 MiB peak RSS over
+five runs; it includes the C++ reference checks and benchmark.
+
+Fully stripped, the stable binary grows by 3,236 bytes (1,223,104 off,
+1,223,040 on, 0.265%) because the `APInt` fallback remains; with debug symbols
+stripped only it grows by 440 bytes (1,564,904 versus 1,564,464, 0.028%). The
+stripped Rust archive is 1,566 bytes. A clean `LLVMSupport` sample is C++
+53,998.40 ms / 322.07 MiB versus Rust 53,735.94 ms / 322.04 MiB; option-off
+preprocessed `DivisionByConstantInfo.cpp` remains identical to the phase-25
+baseline. This phase trades 3.2 KiB for a 5.8-6.9x speedup on the common
+32/64-bit path.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 

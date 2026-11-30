@@ -11,8 +11,21 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Support/DivisionByConstantInfo.h"
+#include <cstdint>
 
 using namespace llvm;
+
+#ifdef LLVM_RUST_DIVISION
+extern "C" {
+struct LLVMRustSignedDivisionInfo {
+  uint64_t Magic;
+  uint32_t Shift;
+  uint32_t Ok;
+};
+void llvm_division_signed(uint64_t D, uint32_t Width,
+                          LLVMRustSignedDivisionInfo *Out);
+}
+#endif
 
 /// Calculate the magic numbers required to implement a signed integer division
 /// by a constant as a sequence of multiplies, adds and shifts.  Requires that
@@ -23,6 +36,19 @@ SignedDivisionByConstantInfo SignedDivisionByConstantInfo::get(const APInt &D) {
 
   // We'd be endlessly stuck in the loop.
   assert(D.getBitWidth() >= 3 && "Does not work at smaller bitwidths.");
+
+#ifdef LLVM_RUST_DIVISION
+  if (D.getBitWidth() <= 64) {
+    LLVMRustSignedDivisionInfo Out;
+    llvm_division_signed(D.getZExtValue(), D.getBitWidth(), &Out);
+    if (Out.Ok) {
+      SignedDivisionByConstantInfo Retval;
+      Retval.Magic = APInt(D.getBitWidth(), Out.Magic);
+      Retval.ShiftAmount = Out.Shift;
+      return Retval;
+    }
+  }
+#endif
 
   APInt Delta;
   APInt SignedMin = APInt::getSignedMinValue(D.getBitWidth());
