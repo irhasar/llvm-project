@@ -208,7 +208,8 @@ Done: `CRC.cpp` (`LLVM_ENABLE_RUST_CRC`, up to 104x faster than the C++ fallback
 of `NativeFormatting.cpp` (`LLVM_ENABLE_RUST_NATIVEFORMATTING`), Unicode
 simple case folding (`LLVM_ENABLE_RUST_UNICODE`), and the StringExtras
 camel/snake case conversions, tokenization, and its escaped/HTML/lowercase/percent printers
-(`LLVM_ENABLE_RUST_STRINGEXTRAS`).
+(`LLVM_ENABLE_RUST_STRINGEXTRAS`), plus `line_iterator::advance`
+(`LLVM_ENABLE_RUST_LINEITERATOR`).
 Selection criteria: small, deterministic,
 byte-buffer in / byte-buffer out, no LLVM types in the interface, existing unit
 tests.
@@ -405,6 +406,7 @@ generic x86-64 target unless noted:
 | xxHash 128-bit  | 1.04x at 12 B, 1.2x at 48 B, 2.3x at 768 B, 3.5x at 1 MiB |
 | NativeFormatting| 1.58x decimal, 2.48x grouped, 1.17x hex (public path) |
 | StringExtras    | 3.0x camel-to-snake, 1.65x snake-to-camel, 1.8x getToken, 1.9x split, 2.9x escaped, 2.4x HTML, 3.8x lowercase, 3.3x percent |
+| line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1419,6 +1421,37 @@ actual incremental Ninja build of `LLVMSupport` plus
 **860 ms (860-880)** for Rust against **880 ms (873-905)** for C++ option off
 (0.98x). The peak RSS is 113.8 MiB against 116.23 MiB (-2.1%). The option
 remains opt-in under the migration policy.
+
+## Fourteenth port: line_iterator advance
+
+Implementation: `llvm/lib/Support/rust/lineiterator`, behind
+`LLVM_ENABLE_RUST_LINEITERATOR` (default `OFF`). The public class layout and
+the `LineIterator.h` interface are unchanged; only `line_iterator::advance`
+changes. The C++ wrapper passes the current line end, the buffer's terminating
+NUL, `CommentMarker`, `SkipBlanks`, and the current line number to Rust. Rust
+returns the next line range and the updated line number, or EOF. Blank-line
+handling, comment skipping, CRLF, lone CR bytes, and line numbering follow the
+C++ control flow exactly.
+
+The line measurement scans for `\n` or the terminating NUL with 32-byte AVX2
+blocks selected by CPUID, then strips a preceding `\r` when the terminator was
+`\n`. A lone `\r` is content, matching `isAtLineEnd`. Short lines use the
+scalar tail. The C++ fallback body remains under `#ifndef
+LLVM_RUST_LINEITERATOR`, so an option-off build is unchanged.
+
+Correctness and performance:
+
+* One crate test covers CRLF, blank lines, comments, and embedded cases.
+* `llvm-rust-lineiterator-differential` compares 80,076 generated cases across
+  `SkipBlanks` and comment modes against an exact copy of the C++ advance
+  logic: 0 mismatches.
+* `llvm-lineiterator-stable` checks the public API through `LLVMSupport`.
+* Over 20,000 lines of 80 bytes the Rust path is 1.57x faster; over 4,000
+  lines of 4 KiB with CRLF it is 6.78x faster. Both numbers include collecting
+  the lines into `std::string` on both sides.
+* The staged archive is 3,042 bytes; the full crate archive is 5,047,856
+  bytes. `LineIterator.cpp` is 3,496 bytes with the option on. The stable test
+  is 1,594,792 bytes. No full LLVM build was run.
 
 ## Resource measurements for EBCDIC, D, DJB, and Unicode
 

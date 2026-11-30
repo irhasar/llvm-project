@@ -776,6 +776,32 @@ add_custom_target(check-llvm-unicode
   DEPENDS llvm-unicode-stable
   USES_TERMINAL)
 
+if(LLVM_ENABLE_RUST_LINEITERATOR)
+  include(AddRustLibrary)
+  add_llvm_rust_staticlib(llvm_lineiterator
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/lineiterator/Cargo.toml"
+    STRIP_DEBUG PRUNE_ARCHIVE)
+  target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_LINEITERATOR)
+  target_link_libraries(LLVMSupport PRIVATE llvm_lineiterator)
+
+  add_executable(llvm-rust-lineiterator-differential EXCLUDE_FROM_ALL
+    rust/lineiterator/test/differential.cpp)
+  target_include_directories(llvm-rust-lineiterator-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-lineiterator-differential PRIVATE LLVMSupport)
+
+  add_executable(llvm-lineiterator-stable EXCLUDE_FROM_ALL
+    rust/lineiterator/test/stable.cpp)
+  target_link_libraries(llvm-lineiterator-stable PRIVATE LLVMSupport)
+
+  add_custom_target(check-llvm-rust-lineiterator
+    COMMAND llvm-rust-lineiterator-differential
+    COMMAND llvm-lineiterator-stable
+    DEPENDS llvm-rust-lineiterator-differential llvm-lineiterator-stable
+    USES_TERMINAL)
+endif()
+
 if(LLVM_ENABLE_RUST_STRINGEXTRAS)
   include(AddRustLibrary)
   add_llvm_rust_staticlib(llvm_stringextras
