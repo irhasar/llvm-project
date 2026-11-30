@@ -37,6 +37,14 @@ size_t llvm_stringref_find_last_not_of(const char *, size_t, const char *,
 unsigned llvm_stringref_edit_distance(const char *, size_t, const char *, size_t,
                                       bool, bool, unsigned);
 size_t llvm_stringref_find(const char *, size_t, const char *, size_t, size_t);
+size_t llvm_stringref_find_insensitive_char(const char *, size_t, unsigned char,
+                                            size_t);
+size_t llvm_stringref_find_insensitive(const char *, size_t, const char *,
+                                       size_t, size_t);
+size_t llvm_stringref_rfind_insensitive_char(const char *, size_t, unsigned char,
+                                             size_t);
+size_t llvm_stringref_rfind_insensitive(const char *, size_t, const char *,
+                                        size_t);
 }
 #endif
 
@@ -72,8 +80,13 @@ bool StringRef::ends_with_insensitive(StringRef Suffix) const {
 }
 
 size_t StringRef::find_insensitive(char C, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_insensitive_char(data(), size(),
+                                              (unsigned char)C, From);
+#else
   char L = toLower(C);
   return find_if([L](char D) { return toLower(D) == L; }, From);
+#endif
 }
 
 /// compare_numeric - Compare strings, handle embedded numbers.
@@ -236,6 +249,10 @@ size_t StringRef::find(StringRef Str, size_t From) const {
 }
 
 size_t StringRef::find_insensitive(StringRef Str, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_insensitive(data(), size(), Str.data(),
+                                         Str.size(), From);
+#else
   StringRef This = substr(From);
   while (This.size() >= Str.size()) {
     if (This.starts_with_insensitive(Str))
@@ -244,9 +261,14 @@ size_t StringRef::find_insensitive(StringRef Str, size_t From) const {
     ++From;
   }
   return npos;
+#endif
 }
 
 size_t StringRef::rfind_insensitive(char C, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_rfind_insensitive_char(data(), size(),
+                                               (unsigned char)C, From);
+#else
   From = std::min(From, size());
   size_t i = From;
   while (i != 0) {
@@ -255,6 +277,7 @@ size_t StringRef::rfind_insensitive(char C, size_t From) const {
       return i;
   }
   return npos;
+#endif
 }
 
 /// rfind - Search for the last string \arg Str in the string.
@@ -266,6 +289,10 @@ size_t StringRef::rfind(StringRef Str) const {
 }
 
 size_t StringRef::rfind_insensitive(StringRef Str) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_rfind_insensitive(data(), size(), Str.data(),
+                                          Str.size());
+#else
   size_t N = Str.size();
   if (N > size())
     return npos;
@@ -275,6 +302,7 @@ size_t StringRef::rfind_insensitive(StringRef Str) const {
       return i;
   }
   return npos;
+#endif
 }
 
 /// find_first_of - Find the first character in the string that is in \arg

@@ -129,6 +129,52 @@ namespace {
   return StringRef::npos;
 }
 
+[[gnu::noinline]] size_t ref_find_insensitive_char(StringRef Hay, char C,
+                                                   size_t From) {
+  char L = toLower(C);
+  for (size_t I = std::min(From, Hay.size()); I != Hay.size(); ++I)
+    if (toLower(Hay[I]) == L)
+      return I;
+  return StringRef::npos;
+}
+
+[[gnu::noinline]] size_t ref_find_insensitive(StringRef Hay, StringRef Needle,
+                                              size_t From) {
+  StringRef This = Hay.substr(From);
+  while (This.size() >= Needle.size()) {
+    if (This.starts_with_insensitive(Needle))
+      return From;
+    This = This.drop_front();
+    ++From;
+  }
+  return StringRef::npos;
+}
+
+[[gnu::noinline]] size_t ref_rfind_insensitive_char(StringRef Hay, char C,
+                                                    size_t From) {
+  From = std::min(From, Hay.size());
+  size_t I = From;
+  while (I != 0) {
+    --I;
+    if (toLower(Hay[I]) == toLower(C))
+      return I;
+  }
+  return StringRef::npos;
+}
+
+[[gnu::noinline]] size_t ref_rfind_insensitive(StringRef Hay,
+                                               StringRef Needle) {
+  size_t N = Needle.size();
+  if (N > Hay.size())
+    return StringRef::npos;
+  for (size_t I = Hay.size() - N + 1, E = 0; I != E;) {
+    --I;
+    if (Hay.substr(I, N).equals_insensitive(Needle))
+      return I;
+  }
+  return StringRef::npos;
+}
+
 [[gnu::noinline]] std::string cpp_lower(StringRef S) {
   return std::string(map_iterator(S.begin(), toLower),
                      map_iterator(S.end(), toLower));
@@ -316,6 +362,77 @@ void testFind(Counts &C) {
   }
 }
 
+void testInsensitiveFind(Counts &C) {
+  std::mt19937_64 Rng(0x1a2b3c4d);
+  for (unsigned Case = 0; Case != 3000; ++Case) {
+    size_t HayLen = Case < 64 ? Case : Rng() % 8192;
+    std::string Hay(HayLen, 'a');
+    for (char &Byte : Hay)
+      Byte = static_cast<char>(Rng() & 0xff);
+    for (char Ch : {'a', 'A', 'z', 'Z', '0', '\0',
+                    static_cast<char>(0xff)}) {
+      for (size_t From : {size_t(0), size_t(1), HayLen / 2, HayLen,
+                          HayLen + 1, StringRef::npos}) {
+        ++C.Checks;
+        size_t Got = StringRef(Hay).find_insensitive(Ch, From);
+        size_t Want = ref_find_insensitive_char(Hay, Ch, From);
+        if (Got != Want) {
+          ++C.Failures;
+          if (C.Failures <= 10)
+            std::printf("FAIL find_insensitive char from=%zu got=%zu want=%zu\n",
+                        From, Got, Want);
+        }
+        ++C.Checks;
+        Got = StringRef(Hay).rfind_insensitive(Ch, From);
+        Want = ref_rfind_insensitive_char(Hay, Ch, From);
+        if (Got != Want) {
+          ++C.Failures;
+          if (C.Failures <= 10)
+            std::printf("FAIL rfind_insensitive char from=%zu got=%zu want=%zu\n",
+                        From, Got, Want);
+        }
+      }
+    }
+    for (size_t NeedleLen : {size_t(0), size_t(1), size_t(2), size_t(3),
+                             size_t(16), size_t(64), size_t(255),
+                             size_t(1024)}) {
+      std::string Needle;
+      if (NeedleLen <= HayLen) {
+        size_t Start = Rng() % (HayLen - NeedleLen + 1);
+        Needle = Hay.substr(Start, NeedleLen);
+        for (char &Byte : Needle)
+          if ((Case & 1) != 0)
+            Byte = static_cast<char>(toUpper(Byte));
+      } else {
+        Needle.assign(NeedleLen, 'Z');
+      }
+      for (size_t From : {size_t(0), size_t(1), HayLen / 2, HayLen,
+                          HayLen + 1}) {
+        ++C.Checks;
+        size_t Got = StringRef(Hay).find_insensitive(Needle, From);
+        size_t Want = ref_find_insensitive(Hay, Needle, From);
+        if (Got != Want) {
+          ++C.Failures;
+          if (C.Failures <= 10)
+            std::printf("FAIL find_insensitive hay=%zu needle=%zu from=%zu "
+                        "got=%zu want=%zu\n",
+                        HayLen, NeedleLen, From, Got, Want);
+        }
+      }
+      ++C.Checks;
+      size_t Got = StringRef(Hay).rfind_insensitive(Needle);
+      size_t Want = ref_rfind_insensitive(Hay, Needle);
+      if (Got != Want) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL rfind_insensitive hay=%zu needle=%zu got=%zu "
+                      "want=%zu\n",
+                      HayLen, NeedleLen, Got, Want);
+      }
+    }
+  }
+}
+
 void testEditDistance(Counts &C) {
   std::mt19937_64 Rng(0x5eed1234);
   for (unsigned Case = 0; Case != 5000; ++Case) {
@@ -378,7 +495,7 @@ constexpr bool HasRustBackend = true;
 constexpr bool HasRustBackend = false;
 #endif
 
-void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly) {
+void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly) {
   constexpr unsigned Rounds = 2000;
   std::vector<std::string> Corpus;
   for (size_t Len : {32, 64, 256, 1024, 4096}) {
@@ -443,6 +560,51 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly) {
     std::string LongHit(65536, 'a');
     std::memcpy(LongHit.data() + 65536 - 64, LongNeedle.data(), 64);
     FindHitNeedle64K.push_back(std::move(LongHit));
+  }
+
+  std::vector<std::string> InsCharMiss64K;
+  std::vector<std::string> InsCharHit64K;
+  std::vector<std::string> RInsCharHit64K;
+  std::vector<std::string> Ins2Miss64K;
+  std::vector<std::string> Ins2Hit64K;
+  std::vector<std::string> Ins16Miss64K;
+  std::vector<std::string> Ins16Hit64K;
+  std::vector<std::string> RIns2Miss64K;
+  std::vector<std::string> RIns2Hit64K;
+  std::vector<std::string> RIns16Miss64K;
+  std::vector<std::string> RIns16Hit64K;
+  {
+    InsCharMiss64K.emplace_back(65536, 'a');
+    Ins2Miss64K.emplace_back(65536, 'a');
+    Ins16Miss64K.emplace_back(65536, 'a');
+    RIns2Miss64K.emplace_back(65536, 'a');
+    RIns16Miss64K.emplace_back(65536, 'a');
+
+    std::string Hit(65536, 'a');
+    Hit[65535] = 'Z';
+    InsCharHit64K.push_back(Hit);
+
+    std::string First(65536, 'a');
+    First[0] = 'Z';
+    RInsCharHit64K.push_back(First);
+
+    std::string Hit2(65536, 'a');
+    Hit2[65534] = 'Z';
+    Hit2[65535] = 'q';
+    Ins2Hit64K.push_back(Hit2);
+
+    std::string RFirst2(65536, 'a');
+    RFirst2[0] = 'Z';
+    RFirst2[1] = 'q';
+    RIns2Hit64K.push_back(RFirst2);
+
+    std::string Hit16(65536, 'a');
+    std::memcpy(Hit16.data() + 65536 - 16, "Zaaaaaaaaaaaaaa", 16);
+    Ins16Hit64K.push_back(Hit16);
+
+    std::string RFirst16(65536, 'a');
+    std::memcpy(RFirst16.data(), "Zaaaaaaaaaaaaaa", 16);
+    RIns16Hit64K.push_back(RFirst16);
   }
 
   std::vector<std::string> ShortFirstCorpus;
@@ -660,6 +822,69 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly) {
         [](StringRef S, StringRef C) { return S.find(C, 0); }, Set, Needle);
   };
 
+  auto ReportInsChar = [&](const char *Name,
+                           const std::vector<std::string> &Set, char Ch,
+                           bool Reverse) {
+    if (Reverse)
+      ReportFind(
+          Name, [Ch](StringRef S, StringRef) {
+            return ref_rfind_insensitive_char(S, Ch, StringRef::npos);
+          },
+          [Ch](StringRef S, StringRef) {
+            return S.rfind_insensitive(Ch, StringRef::npos);
+          },
+          Set, StringRef());
+    else
+      ReportFind(
+          Name, [Ch](StringRef S, StringRef) {
+            return ref_find_insensitive_char(S, Ch, 0);
+          },
+          [Ch](StringRef S, StringRef) {
+            return S.find_insensitive(Ch, 0);
+          },
+          Set, StringRef());
+  };
+
+  auto ReportInsString = [&](const char *Name,
+                             const std::vector<std::string> &Set,
+                             StringRef Needle, bool Reverse) {
+    if (Reverse)
+      ReportFind(
+          Name, [](StringRef S, StringRef C) {
+            return ref_rfind_insensitive(S, C);
+          },
+          [](StringRef S, StringRef C) { return S.rfind_insensitive(C); },
+          Set, Needle);
+    else
+      ReportFind(
+          Name, [](StringRef S, StringRef C) {
+            return ref_find_insensitive(S, C, 0);
+          },
+          [](StringRef S, StringRef C) { return S.find_insensitive(C, 0); },
+          Set, Needle);
+  };
+
+  if (InsensitiveOnly) {
+    ReportInsChar("find_insensitive char miss 64K", InsCharMiss64K, 'z',
+                  false);
+    ReportInsChar("find_insensitive char hit 64K", InsCharHit64K, 'z', false);
+    ReportInsString("find_insensitive 2B miss 64K", Ins2Miss64K, "Zq", false);
+    ReportInsString("find_insensitive 2B hit 64K", Ins2Hit64K, "Zq", false);
+    ReportInsString("find_insensitive 16B miss 64K", Ins16Miss64K,
+                    "Zaaaaaaaaaaaaaa", false);
+    ReportInsString("find_insensitive 16B hit 64K", Ins16Hit64K,
+                    "Zaaaaaaaaaaaaaa", false);
+    ReportInsChar("rfind_insensitive char miss 64K", InsCharMiss64K, 'z', true);
+    ReportInsChar("rfind_insensitive char hit 64K", RInsCharHit64K, 'z', true);
+    ReportInsString("rfind_insensitive 2B miss 64K", RIns2Miss64K, "Zq", true);
+    ReportInsString("rfind_insensitive 2B hit 64K", RIns2Hit64K, "Zq", true);
+    ReportInsString("rfind_insensitive 16B miss 64K", RIns16Miss64K,
+                    "Zaaaaaaaaaaaaaa", true);
+    ReportInsString("rfind_insensitive 16B hit 64K", RIns16Hit64K,
+                    "Zaaaaaaaaaaaaaa", true);
+    return;
+  }
+
   if (FindOnly) {
     ReportFindCore("find 1B miss 64K", FindMiss64K, "z");
     ReportFindCore("find 1B hit 64K", FindHit64K, "z");
@@ -816,6 +1041,23 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly) {
   ReportFindCore("find 64B hit 64K", FindHitNeedle64K,
                  StringRef("zaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
   ReportFindCore("find 2B miss 4K", FindMiss4K, "zq");
+  ReportInsChar("find_insensitive char miss 64K", InsCharMiss64K, 'z',
+                false);
+  ReportInsChar("find_insensitive char hit 64K", InsCharHit64K, 'z', false);
+  ReportInsString("find_insensitive 2B miss 64K", Ins2Miss64K, "Zq", false);
+  ReportInsString("find_insensitive 2B hit 64K", Ins2Hit64K, "Zq", false);
+  ReportInsString("find_insensitive 16B miss 64K", Ins16Miss64K,
+                  "Zaaaaaaaaaaaaaa", false);
+  ReportInsString("find_insensitive 16B hit 64K", Ins16Hit64K,
+                  "Zaaaaaaaaaaaaaa", false);
+  ReportInsChar("rfind_insensitive char miss 64K", InsCharMiss64K, 'z', true);
+  ReportInsChar("rfind_insensitive char hit 64K", RInsCharHit64K, 'z', true);
+  ReportInsString("rfind_insensitive 2B miss 64K", RIns2Miss64K, "Zq", true);
+  ReportInsString("rfind_insensitive 2B hit 64K", RIns2Hit64K, "Zq", true);
+  ReportInsString("rfind_insensitive 16B miss 64K", RIns16Miss64K,
+                  "Zaaaaaaaaaaaaaa", true);
+  ReportInsString("rfind_insensitive 16B hit 64K", RIns16Hit64K,
+                  "Zaaaaaaaaaaaaaa", true);
 }
 
 } // namespace
@@ -824,6 +1066,7 @@ int main(int Argc, char **Argv) {
   bool NoChecks = false;
   bool EditOnly = false;
   bool FindOnly = false;
+  bool InsensitiveOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   for (int I = 1; I != Argc; ++I) {
     StringRef Arg(Argv[I]);
@@ -837,6 +1080,8 @@ int main(int Argc, char **Argv) {
       EditOnly = true;
     } else if (Arg == "--bench=find") {
       FindOnly = true;
+    } else if (Arg == "--bench=insensitive") {
+      InsensitiveOnly = true;
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", Argv[I]);
       return 2;
@@ -853,13 +1098,14 @@ int main(int Argc, char **Argv) {
     runGolden(C);
     runRandom(C);
     testFind(C);
+    testInsensitiveFind(C);
     testEditDistance(C);
     std::printf("corpus: %llu checks, %llu mismatches\n", C.Checks,
                 C.Failures);
     if (C.Failures)
       return 1;
   }
-  benchmark(Backend, EditOnly, FindOnly);
+  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly);
   if (!NoChecks)
     std::printf("OK: Rust StringRef case conversion matches C++\n");
   return 0;

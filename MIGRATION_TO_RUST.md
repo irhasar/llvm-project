@@ -420,7 +420,7 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
-| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles |
+| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind` |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1804,6 +1804,52 @@ stripped Rust archive is 2,486,782 bytes, and a clean `LLVMSupport` build from
 empty directories is 54,274.43 ms / 321.49 MiB with Rust versus 54,389.05 ms /
 321.56 MiB with C++. Option-off preprocessed `StringRef.cpp` is identical to
 the phase-10 baseline.
+
+## Twentieth port: case-insensitive StringRef searches
+
+The same crate now ports `find_insensitive(char)`,
+`find_insensitive(StringRef)`, `rfind_insensitive(char)`, and
+`rfind_insensitive(StringRef)` behind `LLVM_ENABLE_RUST_STRINGREF`. The four
+naive C++ bodies are not compiled when the option is on; option-off
+preprocessed `StringRef.cpp` remains identical to the phase-19 baseline.
+
+Forward searches fold the target byte and scan both cases with `memchr`, then
+compare the candidate slice case-insensitively. Reverse searches reuse the
+existing AVX2 `find_last_of` path through a two-byte case-folded set. Empty
+needles preserve the C++ quirks: `find_insensitive("", From)` returns `From`
+even past the end, and `rfind_insensitive("")` returns `size()`. Embedded NULs
+and high bytes fold only `A-Z`, matching `toLower`.
+
+The differential corpus now has 1,802,212 checks and zero mismatches with the
+option on and off, including 3,000 case-insensitive cases over every byte
+value, seven target characters, six `From` values including `npos`, and
+needles of 0/1/2/3/16/64/255/1024 bytes. The stable test adds forward, reverse,
+empty, miss, and past-the-end goldens. Eleven crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `find_insensitive` char miss, 64 KiB | 40,905.24 (40,518.86-42,064.40) | 1,239.15 (1,219.71-1,256.60) | 32.83x (32.55-34.49) |
+| `find_insensitive` char hit, 64 KiB | 41,140.98 (40,577.74-43,157.60) | 1,230.49 (1,220.90-1,276.73) | 33.70x (31.80-34.67) |
+| `find_insensitive` 2 B miss, 64 KiB | 142,657.58 (137,161.29-156,213.59) | 1,236.91 (1,227.96-1,241.61) | 115.26x (110.89-125.82) |
+| `find_insensitive` 2 B hit, 64 KiB | 158,853.70 (155,888.97-165,927.49) | 1,231.99 (1,226.42-1,240.90) | 129.18x (125.63-134.28) |
+| `find_insensitive` 16 B miss, 64 KiB | 158,166.11 (139,472.61-169,136.48) | 1,230.62 (1,227.27-1,301.85) | 128.64x (113.34-130.74) |
+| `find_insensitive` 16 B hit, 64 KiB | 156,912.20 (156,547.06-179,229.81) | 1,252.51 (1,246.03-1,395.43) | 125.55x (117.40-128.44) |
+| `rfind_insensitive` char miss, 64 KiB | 39,214.76 (38,723.55-41,846.65) | 2,435.82 (2,418.33-2,478.74) | 16.10x (15.99-16.88) |
+| `rfind_insensitive` char hit, 64 KiB | 38,885.34 (38,762.04-44,701.62) | 2,451.52 (2,436.74-2,814.38) | 15.85x (15.82-16.33) |
+| `rfind_insensitive` 2 B miss, 64 KiB | 141,650.89 (137,338.14-152,914.60) | 2,475.04 (2,451.68-2,525.42) | 56.54x (55.49-60.68) |
+| `rfind_insensitive` 2 B hit, 64 KiB | 139,338.42 (138,504.65-151,866.76) | 2,450.37 (2,446.84-2,517.89) | 56.67x (55.01-62.07) |
+| `rfind_insensitive` 16 B miss, 64 KiB | 140,183.74 (138,572.76-142,547.86) | 2,472.63 (2,444.43-2,498.97) | 56.69x (56.22-57.11) |
+| `rfind_insensitive` 16 B hit, 64 KiB | 139,040.40 (137,339.92-142,190.68) | 2,557.47 (2,473.16-2,607.55) | 55.53x (53.62-55.78) |
+
+Insensitive-only process rows over five pinned runs are C++ 2,686.60 ms and
+5.38 MiB median peak RSS (range 5.38-5.62), Rust 49.19 ms and 5.50 MiB (range
+5.38-5.62); the peak maxima are equal. The stable binary is 1,556,336 bytes
+with Rust and 1,560,232 with C++ (3,896 bytes smaller), the stripped Rust
+archive is 2,489,562 bytes, and a clean `LLVMSupport` build is 53,154.43 ms /
+321.98 MiB with Rust versus 53,262.61 ms / 321.89 MiB with C++.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 

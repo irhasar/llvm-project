@@ -65,6 +65,15 @@ int main() {
   OK &= StringRef("abc").find("", 4) == StringRef::npos;
   OK &= StringRef("abc").find("z") == StringRef::npos;
   OK &= StringRef(std::string(64, 'a') + "zq").find("zq") == 64;
+  OK &= StringRef("AbC").find_insensitive('a') == 0;
+  OK &= StringRef("AbC").find_insensitive('z') == StringRef::npos;
+  OK &= StringRef("AbC").find_insensitive("bc", 1) == 1;
+  OK &= StringRef("AbC").find_insensitive("zz") == StringRef::npos;
+  OK &= StringRef("AbC").find_insensitive("", 4) == 4;
+  OK &= StringRef("AbC").rfind_insensitive('b') == 1;
+  OK &= StringRef("AbC").rfind_insensitive("BC") == 1;
+  OK &= StringRef("AbC").rfind_insensitive("zz") == StringRef::npos;
+  OK &= StringRef("AbC").rfind_insensitive("") == 3;
   if (!OK)
     return 1;
   std::printf("stable OK\n");

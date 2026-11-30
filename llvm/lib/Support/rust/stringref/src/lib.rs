@@ -681,6 +681,165 @@ pub unsafe extern "C" fn llvm_stringref_find(
     find_core(hay, needle, from)
 }
 
+#[inline]
+fn lower_byte(byte: u8) -> u8 {
+    byte.to_ascii_lowercase()
+}
+
+#[inline]
+fn find_insensitive_char_core(hay: &[u8], from: usize, c: u8) -> usize {
+    if from >= hay.len() {
+        return NONE;
+    }
+    let lower = lower_byte(c);
+    let upper = c.to_ascii_uppercase();
+    let a = find_byte_core(hay, from, lower);
+    if lower == upper {
+        return a;
+    }
+    let b = find_byte_core(hay, from, upper);
+    match (a, b) {
+        (NONE, NONE) => NONE,
+        (NONE, _) => b,
+        (_, NONE) => a,
+        _ => a.min(b),
+    }
+}
+
+#[inline]
+fn rfind_insensitive_char_core(hay: &[u8], from: usize, c: u8) -> usize {
+    let end = from.min(hay.len());
+    if end == 0 {
+        return NONE;
+    }
+    let lower = lower_byte(c);
+    let upper = c.to_ascii_uppercase();
+    let chars = [lower, upper];
+    let count = if lower == upper { 1 } else { 2 };
+    find_last_impl(hay, &chars[..count], end, false)
+}
+
+#[inline]
+fn eq_insensitive(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(&x, &y)| lower_byte(x) == lower_byte(y))
+}
+
+#[inline]
+fn find_insensitive_core(hay: &[u8], needle: &[u8], from: usize) -> usize {
+    let n = needle.len();
+    if n == 0 {
+        return from;
+    }
+    if from > hay.len() || hay.len() - from < n {
+        return NONE;
+    }
+    let last = hay.len() - n;
+    let mut i = from;
+    loop {
+        i = find_insensitive_char_core(hay, i, needle[0]);
+        if i == NONE || i > last {
+            return NONE;
+        }
+        if eq_insensitive(&hay[i..i + n], needle) {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+#[inline]
+fn rfind_insensitive_core(hay: &[u8], needle: &[u8]) -> usize {
+    let n = needle.len();
+    if n > hay.len() {
+        return NONE;
+    }
+    if n == 0 {
+        return hay.len();
+    }
+    let last = hay.len() - n;
+    let mut end = last + 1;
+    loop {
+        let i = rfind_insensitive_char_core(hay, end, needle[0]);
+        if i == NONE {
+            return NONE;
+        }
+        if eq_insensitive(&hay[i..i + n], needle) {
+            return i;
+        }
+        end = i;
+    }
+}
+
+/// Finds the first case-insensitive byte match.
+///
+/// # Safety
+///
+/// The pointer/length pair must describe a readable byte range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_find_insensitive_char(
+    hay: *const u8,
+    hay_len: usize,
+    c: u8,
+    from: usize,
+) -> usize {
+    let hay = unsafe { bytes(hay, hay_len) };
+    find_insensitive_char_core(hay, from, c)
+}
+
+/// Finds the first case-insensitive occurrence of `needle`.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_find_insensitive(
+    hay: *const u8,
+    hay_len: usize,
+    needle: *const u8,
+    needle_len: usize,
+    from: usize,
+) -> usize {
+    let hay = unsafe { bytes(hay, hay_len) };
+    let needle = unsafe { bytes(needle, needle_len) };
+    find_insensitive_core(hay, needle, from)
+}
+
+/// Finds the last case-insensitive byte match before `from`.
+///
+/// # Safety
+///
+/// The pointer/length pair must describe a readable byte range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_rfind_insensitive_char(
+    hay: *const u8,
+    hay_len: usize,
+    c: u8,
+    from: usize,
+) -> usize {
+    let hay = unsafe { bytes(hay, hay_len) };
+    rfind_insensitive_char_core(hay, from, c)
+}
+
+/// Finds the last case-insensitive occurrence of `needle`.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_rfind_insensitive(
+    hay: *const u8,
+    hay_len: usize,
+    needle: *const u8,
+    needle_len: usize,
+) -> usize {
+    let hay = unsafe { bytes(hay, hay_len) };
+    let needle = unsafe { bytes(needle, needle_len) };
+    rfind_insensitive_core(hay, needle)
+}
+
 /// Writes the ASCII lowercase or uppercase form of every byte.
 ///
 /// # Safety
@@ -856,6 +1015,71 @@ mod tests {
         assert_eq!(edit_distance_core(&a, &b, true, false, 0), Some(65));
         assert_eq!(edit_distance_core(&a, &b[..64], true, false, 0), Some(65));
         assert_eq!(edit_distance_core(&a, &b, false, false, 0), Some(130));
+    }
+
+    #[test]
+    fn insensitive_find_matches_naive() {
+        let hay = b"AbCxxabcABc";
+        let needles = [
+            b"".as_slice(),
+            b"abc".as_slice(),
+            b"ABC".as_slice(),
+            b"ab".as_slice(),
+            b"zz".as_slice(),
+        ];
+        for needle in needles {
+            for from in 0..=hay.len() + 1 {
+                let got = find_insensitive_core(hay, needle, from);
+                let mut want = NONE;
+                if needle.is_empty() {
+                    want = from;
+                } else if from <= hay.len() {
+                    for i in from..=hay.len().saturating_sub(needle.len()) {
+                        if eq_insensitive(&hay[i..i + needle.len()], needle) {
+                            want = i;
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(got, want, "needle={needle:?} from={from}");
+            }
+            let got = rfind_insensitive_core(hay, needle);
+            let mut want = NONE;
+            if needle.is_empty() {
+                want = hay.len();
+            } else if needle.len() <= hay.len() {
+                for i in (0..=hay.len() - needle.len()).rev() {
+                    if eq_insensitive(&hay[i..i + needle.len()], needle) {
+                        want = i;
+                        break;
+                    }
+                }
+            }
+            assert_eq!(got, want, "rfind needle={needle:?}");
+        }
+        for c in [b'a', b'A', b'z', b'0', 0xff] {
+            for from in 0..=hay.len() + 1 {
+                let got = find_insensitive_char_core(hay, from, c);
+                let want = hay
+                    .iter()
+                    .enumerate()
+                    .skip(from)
+                    .find(|&(_, &b)| lower_byte(b) == lower_byte(c))
+                    .map(|(i, _)| i)
+                    .unwrap_or(NONE);
+                assert_eq!(got, want, "char={c} from={from}");
+                let got = rfind_insensitive_char_core(hay, from, c);
+                let want = hay
+                    .iter()
+                    .enumerate()
+                    .take(from.min(hay.len()))
+                    .rev()
+                    .find(|&(_, &b)| lower_byte(b) == lower_byte(c))
+                    .map(|(i, _)| i)
+                    .unwrap_or(NONE);
+                assert_eq!(got, want, "rchar={c} from={from}");
+            }
+        }
     }
 
     #[test]
