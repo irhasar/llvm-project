@@ -48,6 +48,7 @@ size_t llvm_stringref_rfind_insensitive(const char *, size_t, const char *,
 int llvm_stringref_compare_insensitive(const char *, size_t, const char *,
                                        size_t);
 size_t llvm_stringref_rfind(const char *, size_t, const char *, size_t);
+int llvm_stringref_compare_numeric(const char *, size_t, const char *, size_t);
 }
 #endif
 
@@ -114,6 +115,10 @@ size_t StringRef::find_insensitive(char C, size_t From) const {
 
 /// compare_numeric - Compare strings, handle embedded numbers.
 int StringRef::compare_numeric(StringRef RHS) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_compare_numeric(data(), size(), RHS.data(),
+                                        RHS.size());
+#else
   for (size_t I = 0, E = std::min(size(), RHS.size()); I != E; ++I) {
     // Check for sequences of digits.
     if (isDigit(data()[I]) && isDigit(RHS.data()[I])) {
@@ -141,6 +146,7 @@ int StringRef::compare_numeric(StringRef RHS) const {
   if (size() == RHS.size())
     return 0;
   return size() < RHS.size() ? -1 : 1;
+#endif
 }
 
 // Compute the edit distance between the two given strings.

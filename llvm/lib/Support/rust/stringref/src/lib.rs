@@ -207,6 +207,28 @@ mod avx2 {
         }
         i
     }
+
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn digit_run_end(ptr: *const u8, start: usize, limit: usize) -> usize {
+        use core::arch::x86_64::*;
+        let lower = _mm256_set1_epi8(b'0' as i8 - 1);
+        let upper = _mm256_set1_epi8(b'9' as i8 + 1);
+        let mut i = start;
+        while i + 32 <= limit {
+            let v = _mm256_loadu_si256(ptr.add(i).cast());
+            let digits = _mm256_and_si256(_mm256_cmpgt_epi8(v, lower), _mm256_cmpgt_epi8(upper, v));
+            let bits = _mm256_movemask_epi8(digits) as u32;
+            if bits != u32::MAX {
+                return i + (!bits).trailing_zeros() as usize;
+            }
+            i += 32;
+        }
+        while i < limit && (*ptr.add(i)).is_ascii_digit() {
+            i += 1;
+        }
+        i
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -959,6 +981,81 @@ pub unsafe extern "C" fn llvm_stringref_compare_insensitive(
     compare_insensitive_core(a, b)
 }
 
+#[inline]
+fn compare_numeric_core(a: &[u8], b: &[u8]) -> i32 {
+    let min = a.len().min(b.len());
+    let mut i = 0;
+    while i < min {
+        if a[i].is_ascii_digit() && b[i].is_ascii_digit() {
+            let end_a = {
+                #[cfg(target_arch = "x86_64")]
+                if a.len() - i >= 32 && avx2::available() {
+                    unsafe { avx2::digit_run_end(a.as_ptr(), i, a.len()) }
+                } else {
+                    let mut j = i;
+                    while j < a.len() && a[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    j
+                }
+            };
+            let end_b = {
+                #[cfg(target_arch = "x86_64")]
+                if b.len() - i >= 32 && avx2::available() {
+                    unsafe { avx2::digit_run_end(b.as_ptr(), i, b.len()) }
+                } else {
+                    let mut j = i;
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    j
+                }
+            };
+            if end_a < end_b {
+                return -1;
+            }
+            if end_b < end_a {
+                return 1;
+            }
+            match a[i..end_a].cmp(&b[i..end_b]) {
+                core::cmp::Ordering::Less => return -1,
+                core::cmp::Ordering::Greater => return 1,
+                core::cmp::Ordering::Equal => {}
+            }
+            i = end_a;
+            continue;
+        }
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 };
+        }
+        i += 1;
+    }
+    if a.len() == b.len() {
+        0
+    } else if a.len() < b.len() {
+        -1
+    } else {
+        1
+    }
+}
+
+/// Compares strings with embedded digit runs treated as numbers.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_compare_numeric(
+    a: *const u8,
+    a_len: usize,
+    b: *const u8,
+    b_len: usize,
+) -> i32 {
+    let a = unsafe { bytes(a, a_len) };
+    let b = unsafe { bytes(b, b_len) };
+    compare_numeric_core(a, b)
+}
+
 /// Writes the ASCII lowercase or uppercase form of every byte.
 ///
 /// # Safety
@@ -1277,6 +1374,77 @@ mod tests {
                 want,
                 "hay={hay:?} needle={needle:?}"
             );
+        }
+    }
+
+    #[test]
+    fn compare_numeric_matches_naive() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", b""),
+            (b"abc10", b"abc2"),
+            (b"abc2", b"abc10"),
+            (b"abc10", b"abc10"),
+            (b"a01", b"a1"),
+            (b"a1", b"a01"),
+            (b"a1b", b"a1a"),
+            (b"a1", b"a1b"),
+            (b"a123x", b"a123y"),
+            (b"a999", b"a1000"),
+        ];
+        for &(a, b) in cases {
+            let got = compare_numeric_core(a, b);
+            let want = {
+                let min = a.len().min(b.len());
+                let mut i = 0;
+                let mut r = 0;
+                while i < min {
+                    if a[i].is_ascii_digit() && b[i].is_ascii_digit() {
+                        let mut j = i + 1;
+                        loop {
+                            let ld = j < a.len() && a[j].is_ascii_digit();
+                            let rd = j < b.len() && b[j].is_ascii_digit();
+                            if ld != rd {
+                                r = if rd { -1 } else { 1 };
+                                break;
+                            }
+                            if !rd {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if r != 0 {
+                            break;
+                        }
+                        r = match a[i..j].cmp(&b[i..j]) {
+                            core::cmp::Ordering::Less => -1,
+                            core::cmp::Ordering::Greater => 1,
+                            core::cmp::Ordering::Equal => 0,
+                        };
+                        if r != 0 {
+                            break;
+                        }
+                        i = j;
+                        continue;
+                    }
+                    if a[i] != b[i] {
+                        r = if a[i] < b[i] { -1 } else { 1 };
+                        break;
+                    }
+                    i += 1;
+                }
+                if r == 0 {
+                    if a.len() == b.len() {
+                        0
+                    } else if a.len() < b.len() {
+                        -1
+                    } else {
+                        1
+                    }
+                } else {
+                    r
+                }
+            };
+            assert_eq!(got, want, "a={a:?} b={b:?}");
         }
     }
 

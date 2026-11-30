@@ -420,7 +420,7 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
-| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind`; 32.6-34.3x case-insensitive compare/prefix/suffix; 89-99x `rfind` on long misses/starts |
+| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind`; 32.6-34.3x case-insensitive compare/prefix/suffix; 89-99x `rfind` on long misses/starts; 14-21x `compare_numeric` on long digit runs |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1933,6 +1933,43 @@ versus 1,560,232 (304 bytes, 0.019%, larger). The stripped Rust archive is
 2,491,818 bytes. A clean `LLVMSupport` sample is C++ 55,050.46 ms / 321.96 MiB
 versus Rust 55,288.27 ms / 322.08 MiB (0.4% wall, 0.12 MiB), and option-off
 preprocessed `StringRef.cpp` remains identical to the phase-21 baseline.
+
+## Twenty-third port: numeric StringRef comparison
+
+`StringRef::compare_numeric` is now ported behind
+`LLVM_ENABLE_RUST_STRINGREF`; the scalar C++ loop is not compiled when the
+option is on. Rust finds digit-run ends with an AVX2 `0`-`9` mask, compares
+equal-length runs with a slice comparison, and preserves the C++ rules: the
+longer digit run wins, equal runs fall through to the next character, and the
+final tie-break is length. The run limits are the full string lengths, so a
+digit run that continues past the shorter string still produces the same
+result as C++.
+
+The differential corpus grows to 1,829,206 checks with zero mismatches on and
+off, including 4,000 numeric cases with random digit/letter mixes, forced long
+runs, equal and differing last digits, and length differences. The stable test
+adds longer-run, shorter-run, equal, leading-zero, and length goldens. Fourteen
+crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `compare_numeric` equal digits, 64 KiB | 50,356.20 (49,930.77-52,359.36) | 3,593.79 (3,582.48-3,606.09) | 14.01x (13.89-14.52) |
+| `compare_numeric` diff last digit, 64 KiB | 50,981.68 (49,563.93-51,205.50) | 3,564.49 (3,547.16-3,577.04) | 14.25x (13.90-14.38) |
+| `compare_numeric` longer digits, 64 KiB | 49,402.41 (49,025.47-51,520.73) | 2,373.18 (2,367.70-2,394.48) | 20.77x (20.56-21.76) |
+
+Numeric-only process rows over five pinned runs are C++ 306.90 ms and 5.40
+MiB median peak RSS (range 5.40-5.53), Rust 24.14 ms and 5.62 MiB (range
+5.53-5.75); the RSS ranges touch at one page.
+
+Fully stripped, the stable binary remains 64 bytes smaller than C++
+(1,218,992 off, 1,218,928 on); with debug symbols only stripped it is 1,560,592
+versus 1,560,232 (360 bytes, 0.023%, larger). The stripped Rust archive is
+2,493,270 bytes. A clean `LLVMSupport` sample is C++ 53,999.46 ms / 322.03 MiB
+versus Rust 53,826.29 ms / 322.20 MiB; option-off preprocessed `StringRef.cpp`
+remains identical to the phase-22 baseline.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 

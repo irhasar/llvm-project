@@ -90,6 +90,12 @@ int main() {
   OK &= StringRef("abcabc").rfind("") == 6;
   OK &= StringRef("abcabc").rfind("z") == StringRef::npos;
   OK &= StringRef("abcabc").rfind("abcd") == StringRef::npos;
+  OK &= StringRef("abc10").compare_numeric("abc2") > 0;
+  OK &= StringRef("abc2").compare_numeric("abc10") < 0;
+  OK &= StringRef("abc10").compare_numeric("abc10") == 0;
+  OK &= StringRef("a999").compare_numeric("a1000") < 0;
+  OK &= StringRef("a1").compare_numeric("a1b") < 0;
+  OK &= StringRef("a01").compare_numeric("a1") > 0;
   if (!OK)
     return 1;
   std::printf("stable OK\n");

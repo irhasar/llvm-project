@@ -472,12 +472,12 @@ corpora and timing loop; only the search function changes. The corpora include
 4 KiB/64 KiB full scans, 1-64 byte early hits, and single-byte searches.
 
 `test/differential.cpp` compares public methods against exact C++ references
-over 1,825,206 checks on 5,006 search inputs, 3,000 find cases, 3,000 reverse
+over 1,829,206 checks on 5,006 search inputs, 3,000 find cases, 3,000 reverse
 search cases, 3,000 case-insensitive search cases, 4,000 case-insensitive
-compare cases, and 5,000 edit-distance pairs, including all byte values,
-embedded NULs, eight character sets (empty, ASCII, NUL, high bytes, and mixed
-sets), five `From` positions for every search, both replacement modes,
-insensitive mode, and seven `MaxEditDistance` values.
+compare cases, 4,000 numeric compare cases, and 5,000 edit-distance pairs,
+including all byte values, embedded NULs, eight character sets (empty, ASCII,
+NUL, high bytes, and mixed sets), five `From` positions for every search, both
+replacement modes, insensitive mode, and seven `MaxEditDistance` values.
 `test/stable.cpp` runs with the option on and off. Five pinned runs: lower
 1.08x, upper 1.12x, `find_first_of` 9.57x, `find_first_not_of` 23.57x,
 `find_last_of` 21.10x, and `find_last_not_of` 20.97x on 4 KiB/64 KiB scans;
@@ -490,24 +490,26 @@ visible as the documented exception. `find` is 31-37x for two-byte needles and
 `memchr` parity. Case-insensitive `find` is 32.8-129.2x and
 `rfind_insensitive` 15.9-56.7x; case-insensitive compare/prefix/suffix is
 32.6-34.3x; `rfind` is 89-99x on long misses and hits near the start, with
-call-bound hits at the end at 0.88x. The search benchmarks use `--bench=find`,
-`--bench=insensitive`, `--bench=compare`, and `--bench=rfind`. Short 1-64 byte hits
+call-bound hits at the end at 0.88x; `compare_numeric` is 14-21x on long digit
+runs. The search benchmarks use `--bench=find`, `--bench=insensitive`,
+`--bench=compare`, `--bench=rfind`, and `--bench=numeric`. Short 1-64 byte hits
 are call-bound and measure
 0.3-0.7x; the 64B early and 63B-prefix rows verify the scalar check avoids
 AVX2 dispatch, while the 64B miss rows (4.34x and 4.35x) verify both AVX2
 blocks run without a 31-byte scalar tail. The 32-63B miss rows verify the
 scalar path checks the final byte once. Keep those rows visible. The crate uses
-`opt-level = "s"`; the stripped Rust archive is 2,491,818 bytes. Fully
+`opt-level = "s"`; the stripped Rust archive is 2,493,270 bytes. Fully
 stripped, the stable binary is 64 bytes smaller than C++ (1,218,992 off,
-1,218,928 on); with debug symbols stripped only it is 304 bytes (0.019%)
+1,218,928 on); with debug symbols stripped only it is 360 bytes (0.023%)
 larger because of Rust symbol/unwind metadata. Edit-only process rows are C++
 1,581.57 ms / 4.12 MiB and Rust 384.95 ms / 4.25 MiB; find-only rows are C++
 1,948.74 ms / 4.25 MiB and Rust 14.28 ms / 4.38 MiB; insensitive-only rows are
 C++ 2,686.60 ms / 5.38 MiB and Rust 49.19 ms / 5.50 MiB; compare-only rows are
 C++ 757.82 ms / 5.27 MiB and Rust 27.12 ms / 5.28 MiB; reverse-only rows are
-C++ 1,591.30 ms / 5.34 MiB and Rust 20.27 ms / 5.47 MiB, with overlapping RSS
-ranges. A clean `LLVMSupport` sample is C++ 55,050.46 ms / 321.96 MiB versus
-Rust 55,288.27 ms / 322.08 MiB (0.4% wall, 0.12 MiB). A weak
+C++ 1,591.30 ms / 5.34 MiB and Rust 20.27 ms / 5.47 MiB; numeric-only rows are
+C++ 306.90 ms / 5.40 MiB and Rust 24.14 ms / 5.62 MiB, with RSS ranges touching
+at one page. A clean `LLVMSupport` sample is C++ 53,999.46 ms / 322.03 MiB
+versus Rust 53,826.29 ms / 322.20 MiB. A weak
 `rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
 working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
 build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`

@@ -205,6 +205,31 @@ namespace {
       .rfind(std::string_view(Needle.data(), Needle.size()));
 }
 
+[[gnu::noinline]] int ref_compare_numeric(StringRef A, StringRef B) {
+  for (size_t I = 0, E = std::min(A.size(), B.size()); I != E; ++I) {
+    if (isDigit(A[I]) && isDigit(B[I])) {
+      size_t J;
+      for (J = I + 1; J != E + 1; ++J) {
+        bool LD = J < A.size() && isDigit(A[J]);
+        bool RD = J < B.size() && isDigit(B[J]);
+        if (LD != RD)
+          return RD ? -1 : 1;
+        if (!RD)
+          break;
+      }
+      if (int Res = std::memcmp(A.data() + I, B.data() + I, J - I))
+        return Res < 0 ? -1 : 1;
+      I = J - 1;
+      continue;
+    }
+    if (A[I] != B[I])
+      return (unsigned char)A[I] < (unsigned char)B[I] ? -1 : 1;
+  }
+  if (A.size() == B.size())
+    return 0;
+  return A.size() < B.size() ? -1 : 1;
+}
+
 [[gnu::noinline]] std::string cpp_lower(StringRef S) {
   return std::string(map_iterator(S.begin(), toLower),
                      map_iterator(S.end(), toLower));
@@ -556,6 +581,41 @@ void testRfindString(Counts &C) {
   }
 }
 
+void testCompareNumeric(Counts &C) {
+  std::mt19937_64 Rng(0x0f1e2d3c);
+  for (unsigned Case = 0; Case != 4000; ++Case) {
+    size_t ALen = Case < 64 ? Case : Rng() % 8192;
+    size_t BLen = Case < 64 ? Case : Rng() % 8192;
+    std::string A(ALen, '0');
+    std::string B(BLen, '0');
+    for (char &Byte : A) {
+      unsigned V = Rng() % 16;
+      Byte = V < 10 ? static_cast<char>('0' + V) : "abcXYZ-_ "[V - 10];
+    }
+    for (char &Byte : B) {
+      unsigned V = Rng() % 16;
+      Byte = V < 10 ? static_cast<char>('0' + V) : "abcXYZ-_ "[V - 10];
+    }
+    if ((Case & 1) != 0 && !A.empty()) {
+      size_t Run = 1 + Rng() % A.size();
+      size_t Start = Rng() % (A.size() - Run + 1);
+      for (size_t I = 0; I != Run; ++I)
+        A[Start + I] = static_cast<char>('0' + Rng() % 10);
+      if (B.size() >= Start + Run)
+        B.replace(Start, Run, A, Start, Run);
+    }
+    ++C.Checks;
+    int Got = StringRef(A).compare_numeric(B);
+    int Want = ref_compare_numeric(A, B);
+    if (Got != Want) {
+      ++C.Failures;
+      if (C.Failures <= 10)
+        std::printf("FAIL compare_numeric A=%zu B=%zu got=%d want=%d\n", ALen,
+                    BLen, Got, Want);
+    }
+  }
+}
+
 void testEditDistance(Counts &C) {
   std::mt19937_64 Rng(0x5eed1234);
   for (unsigned Case = 0; Case != 5000; ++Case) {
@@ -618,7 +678,7 @@ constexpr bool HasRustBackend = true;
 constexpr bool HasRustBackend = false;
 #endif
 
-void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly, bool CompareOnly, bool RfindOnly) {
+void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly, bool CompareOnly, bool RfindOnly, bool NumericOnly) {
   constexpr unsigned Rounds = 2000;
   std::vector<std::string> Corpus;
   for (size_t Len : {32, 64, 256, 1024, 4096}) {
@@ -745,6 +805,13 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
     std::memcpy(Hit16.data(), "Zaaaaaaaaaaaaaa", 16);
     Rfind16HitStart64K.push_back(std::move(Hit16));
   }
+  std::vector<std::string> NumCorpus;
+  std::string NumEqual64K(65536, '1');
+  std::string NumLast64K = NumEqual64K;
+  NumLast64K[65535] = '2';
+  std::string NumShort64K(65535, '1');
+  NumCorpus.push_back(NumEqual64K);
+
   std::vector<std::string> CmpCorpus;
   std::string CmpAll(65536, 'a');
   std::string CmpLast(65536, 'a');
@@ -1017,6 +1084,19 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
                Needle);
   };
 
+  auto ReportNumeric = [&](const char *Name,
+                            const std::vector<std::string> &Set,
+                            StringRef Other) {
+    ReportFind(
+        Name, [](StringRef S, StringRef C) {
+          return static_cast<size_t>(ref_compare_numeric(S, C) + 1);
+        },
+        [](StringRef S, StringRef C) {
+          return static_cast<size_t>(S.compare_numeric(C) + 1);
+        },
+        Set, Other);
+  };
+
   auto ReportInsString = [&](const char *Name,
                              const std::vector<std::string> &Set,
                              StringRef Needle, bool Reverse) {
@@ -1035,6 +1115,13 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
           [](StringRef S, StringRef C) { return S.find_insensitive(C, 0); },
           Set, Needle);
   };
+
+  if (NumericOnly) {
+    ReportNumeric("compare_numeric equal digits 64K", NumCorpus, NumEqual64K);
+    ReportNumeric("compare_numeric diff last digit 64K", NumCorpus, NumLast64K);
+    ReportNumeric("compare_numeric longer digits 64K", NumCorpus, NumShort64K);
+    return;
+  }
 
   if (RfindOnly) {
     ReportRfind("rfind 1B miss 64K", Rfind2Miss64K, "z");
@@ -1262,6 +1349,9 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
   ReportRfind("rfind 2B hit end 64K", Rfind2HitEnd64K, "zq");
   ReportRfind("rfind 16B hit start 64K", Rfind16HitStart64K,
               "Zaaaaaaaaaaaaaa");
+  ReportNumeric("compare_numeric equal digits 64K", NumCorpus, NumEqual64K);
+  ReportNumeric("compare_numeric diff last digit 64K", NumCorpus, NumLast64K);
+  ReportNumeric("compare_numeric longer digits 64K", NumCorpus, NumShort64K);
 }
 
 } // namespace
@@ -1273,6 +1363,7 @@ int main(int Argc, char **Argv) {
   bool InsensitiveOnly = false;
   bool CompareOnly = false;
   bool RfindOnly = false;
+  bool NumericOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   for (int I = 1; I != Argc; ++I) {
     StringRef Arg(Argv[I]);
@@ -1292,6 +1383,8 @@ int main(int Argc, char **Argv) {
       CompareOnly = true;
     } else if (Arg == "--bench=rfind") {
       RfindOnly = true;
+    } else if (Arg == "--bench=numeric") {
+      NumericOnly = true;
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", Argv[I]);
       return 2;
@@ -1311,13 +1404,14 @@ int main(int Argc, char **Argv) {
     testInsensitiveFind(C);
     testInsensitiveCompare(C);
     testRfindString(C);
+    testCompareNumeric(C);
     testEditDistance(C);
     std::printf("corpus: %llu checks, %llu mismatches\n", C.Checks,
                 C.Failures);
     if (C.Failures)
       return 1;
   }
-  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly, CompareOnly, RfindOnly);
+  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly, CompareOnly, RfindOnly, NumericOnly);
   if (!NoChecks)
     std::printf("OK: Rust StringRef case conversion matches C++\n");
   return 0;
