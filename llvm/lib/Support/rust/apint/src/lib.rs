@@ -10,7 +10,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unsafe { abort() }
 }
 
-const MAX_WORDS: usize = 16;
+const MAX_WORDS: usize = 64;
 
 /// Parses leading radix-10 or radix-36 digits into little-endian APInt limbs.
 ///
@@ -133,7 +133,7 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
     const LOWER: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     const UPPER: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let digits = if upper != 0 { UPPER } else { LOWER };
-    let mut reversed = [0u8; 512];
+    let mut reversed = [0u8; 2048];
     let mut len = 0usize;
     loop {
         let mut rem = 0u64;
@@ -156,7 +156,7 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
         if !nonzero {
             break;
         }
-        if len > 480 {
+        if len > 2000 {
             return 0;
         }
     }
@@ -185,4 +185,22 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
         o += 1;
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn big_base10() {
+        let mut words = [0u64; MAX_WORDS];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = 0x9e3779b97f4a7c15u64.wrapping_mul(i as u64 + 1);
+        }
+        let mut out = [0u8; 8194];
+        let n = unsafe {
+            llvm_apint_to_string_radix(words.as_ptr(), 32, 10, 1, 0, out.as_mut_ptr(), out.len())
+        };
+        assert!(n > 0);
+    }
 }

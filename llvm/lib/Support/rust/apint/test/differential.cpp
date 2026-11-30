@@ -169,9 +169,9 @@ int main() {
   size_t Checks = 0;
   size_t Failures = 0;
   std::vector<unsigned> Widths = {65, 66, 96, 127, 128, 129, 191, 256,
-                                  257, 384, 511, 512};
+                                  257, 384, 511, 512, 1024, 2048, 4096};
   for (unsigned W : Widths) {
-    unsigned N = APInt::getNumWords(W);
+      unsigned N = APInt::getNumWords(W);
     for (unsigned I = 0; I != 200; ++I) {
       std::vector<uint64_t> Words(N);
       for (auto &Word : Words)
@@ -341,6 +341,18 @@ int main() {
                   "speedup %.2fx\n",
                   Radix, Len, Cpp, Rust, Cpp / Rust);
     }
+  }
+  for (unsigned W : {1024u, 2048u, 4096u}) {
+    unsigned N = APInt::getNumWords(W);
+    std::vector<uint64_t> Words(N);
+    for (auto &Word : Words)
+      Word = Rng();
+    APInt V(W, ArrayRef<uint64_t>(Words));
+    double Cpp = Run(false, V, false);
+    double Rust = Run(true, V, false);
+    std::printf("benchmark apint W=%u: c++ %.2f ns rust %.2f ns speedup "
+                "%.2fx\n",
+                W, Cpp, Rust, Cpp / Rust);
   }
   return Failures ? 1 : 0;
 }
