@@ -1814,17 +1814,21 @@ The same crate now ports `find_insensitive(char)`,
 naive C++ bodies are not compiled when the option is on; option-off
 preprocessed `StringRef.cpp` remains identical to the phase-19 baseline.
 
-Forward searches fold the target byte and scan both cases with `memchr`, then
-compare the candidate slice case-insensitively. Reverse searches reuse the
-existing AVX2 `find_last_of` path through a two-byte case-folded set. Empty
-needles preserve the C++ quirks: `find_insensitive("", From)` returns `From`
-even past the end, and `rfind_insensitive("")` returns `size()`. Embedded NULs
-and high bytes fold only `A-Z`, matching `toLower`.
+Direct character searches fold the target byte and scan both cases with
+`memchr`; fixed-string searches scan the first byte's two cases in one forward
+pass before comparing each candidate, so a dense single-case haystack stays
+linear instead of rescanning the suffix for the absent case. Reverse searches
+reuse the existing AVX2 `find_last_of` path through a two-byte case-folded set.
+Empty needles preserve the C++ quirks: `find_insensitive("", From)` returns
+`From` even past the end, and `rfind_insensitive("")` returns `size()`.
+Embedded NULs and high bytes fold only `A-Z`, matching `toLower`.
 
-The differential corpus now has 1,802,212 checks and zero mismatches with the
+The differential corpus now has 1,950,212 checks and zero mismatches with the
 option on and off, including 3,000 case-insensitive cases over every byte
 value, seven target characters, six `From` values including `npos`, and
-needles of 0/1/2/3/16/64/255/1024 bytes. The stable test adds forward, reverse,
+needles of 0/1/2/3/16/64/255/1024 bytes. Dense near-miss regressions run once
+for 64 KiB and 1 MiB lowercase and 1 MiB uppercase inputs rather than inside
+the 3,000-case loop. The stable test adds forward, reverse,
 empty, miss, and past-the-end goldens. Eleven crate tests pass.
 
 Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
@@ -1844,6 +1848,12 @@ wrappers:
 | `rfind_insensitive` 2 B hit, 64 KiB | 139,338.42 (138,504.65-151,866.76) | 2,450.37 (2,446.84-2,517.89) | 56.67x (55.01-62.07) |
 | `rfind_insensitive` 16 B miss, 64 KiB | 140,183.74 (138,572.76-142,547.86) | 2,472.63 (2,444.43-2,498.97) | 56.69x (56.22-57.11) |
 | `rfind_insensitive` 16 B hit, 64 KiB | 139,040.40 (137,339.92-142,190.68) | 2,557.47 (2,473.16-2,607.55) | 55.53x (53.62-55.78) |
+
+The dense near-miss regression added after the review measures 1 MiB of `a`
+with literal `ab`: C++ 5,551,002.88 ns versus Rust 3,205,205.98 ns (1.73x),
+and 1 MiB of `A` with `ab`: C++ 5,527,732.93 ns versus Rust 3,295,486.06 ns
+(1.68x). A 1 MiB first-byte miss (`z` against `a`) is 26.38x faster. These
+are single focused runs, not the five-run table above.
 
 Insensitive-only process rows over five pinned runs are C++ 2,686.60 ms and
 5.38 MiB median peak RSS (range 5.38-5.62), Rust 49.19 ms and 5.50 MiB (range

@@ -575,18 +575,21 @@ void testInsensitiveFind(Counts &C) {
                       HayLen, NeedleLen, Got, Want);
       }
     }
-    {
-      std::string Dense(65536, 'a');
-      StringRef Hay(Dense);
-      ++C.Checks;
-      size_t Got = Hay.find_insensitive("ab", 0);
-      size_t Want = ref_find_insensitive(Hay, "ab", 0);
-      if (Got != Want) {
-        ++C.Failures;
-        if (C.Failures <= 10)
-          std::printf("FAIL find_insensitive dense near miss got=%zu want=%zu\n",
-                      Got, Want);
-      }
+  }
+  for (auto [Len, Byte] : {std::pair<size_t, char>(65536, 'a'),
+                           std::pair<size_t, char>(1u << 20, 'a'),
+                           std::pair<size_t, char>(1u << 20, 'A')}) {
+    std::string Dense(Len, Byte);
+    StringRef Hay(Dense);
+    ++C.Checks;
+    size_t Got = Hay.find_insensitive("ab", 0);
+    size_t Want = ref_find_insensitive(Hay, "ab", 0);
+    if (Got != Want) {
+      ++C.Failures;
+      if (C.Failures <= 10)
+        std::printf("FAIL find_insensitive dense near miss len=%zu got=%zu "
+                    "want=%zu\n",
+                    Len, Got, Want);
     }
   }
 }
@@ -817,20 +820,20 @@ void testParseInteger(Counts &C) {
       if (C.Failures <= 10)
         std::printf("FAIL autosense len=%zu\n", Len);
     }
-    for (auto [Input, Radix] :
-         {std::pair<StringRef, unsigned>("18446744073709551617", 10),
-          std::pair<StringRef, unsigned>("18446744073709551616", 10),
-          std::pair<StringRef, unsigned>("10000000000000000", 16)}) {
-      StringRef RefA(Input), GotA(Input);
-      unsigned long long RefU = 0, GotU = 0;
-      bool RefFail = ref_consume_unsigned(RefA, Radix, RefU);
-      bool GotFail = consumeUnsignedInteger(GotA, Radix, GotU);
-      ++C.Checks;
-      if (RefFail != GotFail || RefA != GotA || (!RefFail && RefU != GotU)) {
-        ++C.Failures;
-        if (C.Failures <= 10)
-          std::printf("FAIL consume_unsigned overflow radix=%u\n", Radix);
-      }
+  }
+  for (auto [Input, Radix] :
+       {std::pair<StringRef, unsigned>("18446744073709551617", 10),
+        std::pair<StringRef, unsigned>("18446744073709551616", 10),
+        std::pair<StringRef, unsigned>("10000000000000000", 16)}) {
+    StringRef RefA(Input), GotA(Input);
+    unsigned long long RefU = 0, GotU = 0;
+    bool RefFail = ref_consume_unsigned(RefA, Radix, RefU);
+    bool GotFail = consumeUnsignedInteger(GotA, Radix, GotU);
+    ++C.Checks;
+    if (RefFail != GotFail || RefA != GotA || (!RefFail && RefU != GotU)) {
+      ++C.Failures;
+      if (C.Failures <= 10)
+        std::printf("FAIL consume_unsigned overflow radix=%u\n", Radix);
     }
   }
 }
@@ -965,10 +968,13 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
   }
 
   std::vector<std::string> InsCharMiss64K;
+  std::vector<std::string> InsCharMiss1M;
   std::vector<std::string> InsCharHit64K;
   std::vector<std::string> RInsCharHit64K;
   std::vector<std::string> Ins2Miss64K;
   std::vector<std::string> InsDenseMiss64K;
+  std::vector<std::string> InsDenseMiss1M;
+  std::vector<std::string> InsDenseUpper1M;
   std::vector<std::string> Ins2Hit64K;
   std::vector<std::string> Ins16Miss64K;
   std::vector<std::string> Ins16Hit64K;
@@ -978,8 +984,11 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
   std::vector<std::string> RIns16Hit64K;
   {
     InsCharMiss64K.emplace_back(65536, 'a');
+    InsCharMiss1M.emplace_back(1u << 20, 'a');
     Ins2Miss64K.emplace_back(65536, 'a');
     InsDenseMiss64K.emplace_back(65536, 'a');
+    InsDenseMiss1M.emplace_back(1u << 20, 'a');
+    InsDenseUpper1M.emplace_back(1u << 20, 'A');
     Ins16Miss64K.emplace_back(65536, 'a');
     RIns2Miss64K.emplace_back(65536, 'a');
     RIns16Miss64K.emplace_back(65536, 'a');
@@ -1362,9 +1371,14 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
   if (InsensitiveOnly) {
     ReportInsChar("find_insensitive char miss 64K", InsCharMiss64K, 'z',
                   false);
+    ReportInsChar("find_insensitive char miss 1M", InsCharMiss1M, 'z', false);
     ReportInsChar("find_insensitive char hit 64K", InsCharHit64K, 'z', false);
     ReportInsString("find_insensitive 2B miss 64K", Ins2Miss64K, "Zq", false);
     ReportInsString("find_insensitive dense near miss 64K", InsDenseMiss64K,
+                    "ab", false);
+    ReportInsString("find_insensitive dense near miss 1M", InsDenseMiss1M, "ab",
+                    false);
+    ReportInsString("find_insensitive dense upper near miss 1M", InsDenseUpper1M,
                     "ab", false);
     ReportInsString("find_insensitive 2B hit 64K", Ins2Hit64K, "Zq", false);
     ReportInsString("find_insensitive 16B miss 64K", Ins16Miss64K,

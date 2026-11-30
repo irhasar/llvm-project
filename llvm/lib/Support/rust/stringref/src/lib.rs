@@ -1250,12 +1250,17 @@ fn find_insensitive_char_core(hay: &[u8], from: usize, c: u8) -> usize {
     }
     let lower = lower_byte(c);
     let upper = c.to_ascii_uppercase();
-    for (offset, &byte) in hay[from..].iter().enumerate() {
-        if byte == lower || byte == upper {
-            return from + offset;
-        }
+    let a = find_byte_core(hay, from, lower);
+    if lower == upper {
+        return a;
     }
-    NONE
+    let b = find_byte_core(hay, from, upper);
+    match (a, b) {
+        (NONE, NONE) => NONE,
+        (NONE, _) => b,
+        (_, NONE) => a,
+        _ => a.min(b),
+    }
 }
 
 #[inline]
@@ -1289,10 +1294,19 @@ fn find_insensitive_core(hay: &[u8], needle: &[u8], from: usize) -> usize {
         return NONE;
     }
     let last = hay.len() - n;
+    let first = needle[0];
+    let lower = lower_byte(first);
+    let upper = first.to_ascii_uppercase();
     let mut i = from;
     loop {
-        i = find_insensitive_char_core(hay, i, needle[0]);
-        if i == NONE || i > last {
+        while i <= last {
+            let byte = hay[i];
+            if byte == lower || byte == upper {
+                break;
+            }
+            i += 1;
+        }
+        if i > last {
             return NONE;
         }
         if eq_insensitive(&hay[i..i + n], needle) {
