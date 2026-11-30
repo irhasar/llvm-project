@@ -887,6 +887,7 @@ if(LLVM_ENABLE_RUST_STRINGREF)
     STRIP_DEBUG PRUNE_ARCHIVE)
   target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_STRINGREF)
   target_link_libraries(LLVMSupport PRIVATE llvm_stringref)
+  target_compile_definitions(llvm-stringref-bench PRIVATE LLVM_RUST_STRINGREF)
 
   add_executable(llvm-rust-stringref-differential EXCLUDE_FROM_ALL
     rust/stringref/test/differential.cpp)
@@ -894,6 +895,8 @@ if(LLVM_ENABLE_RUST_STRINGREF)
     ${LLVM_MAIN_INCLUDE_DIR}
     ${LLVM_BINARY_DIR}/include)
   target_link_libraries(llvm-rust-stringref-differential PRIVATE LLVMSupport)
+  target_compile_definitions(llvm-rust-stringref-differential
+    PRIVATE LLVM_RUST_STRINGREF)
 
   add_custom_target(check-llvm-rust-stringref
     COMMAND llvm-rust-stringref-differential

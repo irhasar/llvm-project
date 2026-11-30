@@ -126,6 +126,12 @@ void runRandom(Counts &C) {
 
 enum class BenchBackend { Both, Cpp, Rust };
 
+#ifdef LLVM_RUST_STRINGREF
+constexpr bool HasRustBackend = true;
+#else
+constexpr bool HasRustBackend = false;
+#endif
+
 void benchmark(BenchBackend Backend) {
   constexpr unsigned Rounds = 2000;
   std::vector<std::string> Corpus;
@@ -155,13 +161,14 @@ void benchmark(BenchBackend Backend) {
     double R = 0.0;
     if (Backend != BenchBackend::Rust) {
       C = Time(Ref);
-      std::printf("benchmark %s: c++ %.2f ns\n", Name, C);
+      std::printf("benchmark %s: c++%s %.2f ns\n", Name,
+                  HasRustBackend ? "" : " fallback", C);
     }
-    if (Backend != BenchBackend::Cpp) {
+    if (HasRustBackend && Backend != BenchBackend::Cpp) {
       R = Time(Rust);
       std::printf("benchmark %s: rust %.2f ns\n", Name, R);
     }
-    if (Backend == BenchBackend::Both)
+    if (HasRustBackend && Backend == BenchBackend::Both)
       std::printf("benchmark %s: speedup %.2fx\n", Name, C / R);
   };
 
@@ -191,14 +198,15 @@ void benchmark(BenchBackend Backend) {
   if (Backend != BenchBackend::Rust) {
     FindC = TimeFind(
         [](StringRef S, StringRef C) { return ref_find_first_of(S, C, 0); });
-    std::printf("benchmark find_first_of: c++ %.2f ns\n", FindC);
+    std::printf("benchmark find_first_of: c++%s %.2f ns\n",
+                HasRustBackend ? "" : " fallback", FindC);
   }
-  if (Backend != BenchBackend::Cpp) {
+  if (HasRustBackend && Backend != BenchBackend::Cpp) {
     FindR = TimeFind(
         [](StringRef S, StringRef C) { return S.find_first_of(C, 0); });
     std::printf("benchmark find_first_of: rust %.2f ns\n", FindR);
   }
-  if (Backend == BenchBackend::Both)
+  if (HasRustBackend && Backend == BenchBackend::Both)
     std::printf("benchmark find_first_of: speedup %.2fx\n", FindC / FindR);
 }
 
@@ -219,6 +227,11 @@ int main(int Argc, char **Argv) {
       std::fprintf(stderr, "unknown argument: %s\n", Argv[I]);
       return 2;
     }
+  }
+
+  if (Backend == BenchBackend::Rust && !HasRustBackend) {
+    std::fprintf(stderr, "Rust backend is not built\n");
+    return 2;
   }
 
   Counts C;
