@@ -214,10 +214,11 @@ int main() {
   size_t Failures = 0;
   std::vector<unsigned> Widths = {65, 66, 96, 127, 128, 129, 191, 256,
                                   257, 384, 511, 512, 1024, 2048, 4096,
-                                  8192, 16384};
+                                  8192, 16384, 32768};
   for (unsigned W : Widths) {
-      unsigned N = APInt::getNumWords(W);
-    for (unsigned I = 0; I != 200; ++I) {
+    unsigned N = APInt::getNumWords(W);
+    unsigned Count = W >= 32768 ? 2 : 200;
+    for (unsigned I = 0; I != Count; ++I) {
       std::vector<uint64_t> Words(N);
       for (auto &Word : Words)
         Word = Rng();
@@ -320,8 +321,23 @@ int main() {
     for (auto &Word : Words)
       Word = Rng();
     APInt V(W, ArrayRef<uint64_t>(Words));
-    double Cpp = Run(false, V, false);
-    double Rust = Run(true, V, false);
+    auto RunLarge = [](bool Rust, const APInt &Value) {
+      volatile size_t Sink = 0;
+      auto Start = std::chrono::steady_clock::now();
+      for (int R = 0; R != 100; ++R) {
+        SmallVector<char, 256> Str;
+        if (Rust)
+          Value.toString(Str, 10, false, false, false, false);
+        else
+          refToString(Value, Str, false, false, 10, false);
+        Sink += Str.size();
+      }
+      auto End = std::chrono::steady_clock::now();
+      return std::chrono::duration<double, std::nano>(End - Start).count() /
+             100.0;
+    };
+    double Cpp = W >= 8192 ? RunLarge(false, V) : Run(false, V, false);
+    double Rust = W >= 8192 ? RunLarge(true, V) : Run(true, V, false);
     std::printf("benchmark apint W=%u: c++ %.2f ns rust %.2f ns speedup "
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
@@ -515,7 +531,7 @@ int main() {
                   Radix, W, Cpp, Rust, Cpp / Rust);
     }
   }
-  for (unsigned W : {8192u, 16384u}) {
+  for (unsigned W : {8192u, 16384u, 32768u}) {
     unsigned N = APInt::getNumWords(W);
     std::vector<uint64_t> Words(N);
     for (auto &Word : Words)
