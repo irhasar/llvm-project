@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn malloc(size: usize) -> *mut core::ffi::c_void;
     fn free(ptr: *mut core::ffi::c_void);
     fn abort() -> !;
+    fn memchr(s: *const u8, c: i32, n: usize) -> *const u8;
 }
 
 #[inline]
@@ -620,6 +621,66 @@ pub unsafe extern "C" fn llvm_stringref_edit_distance(
     }
 }
 
+#[inline]
+fn find_byte_core(hay: &[u8], start: usize, byte: u8) -> usize {
+    if start >= hay.len() {
+        return NONE;
+    }
+    let ptr = unsafe { memchr(hay.as_ptr().add(start), byte as i32, hay.len() - start) };
+    if ptr.is_null() {
+        NONE
+    } else {
+        (ptr as usize) - (hay.as_ptr() as usize)
+    }
+}
+
+#[inline]
+fn find_core(hay: &[u8], needle: &[u8], from: usize) -> usize {
+    if from > hay.len() {
+        return NONE;
+    }
+    let n = needle.len();
+    if n == 0 {
+        return from;
+    }
+    if hay.len() - from < n {
+        return NONE;
+    }
+    if n == 1 {
+        return find_byte_core(hay, from, needle[0]);
+    }
+    let last = hay.len() - n;
+    let mut i = from;
+    loop {
+        i = find_byte_core(hay, i, needle[0]);
+        if i == NONE || i > last {
+            return NONE;
+        }
+        if hay[i + n - 1] == needle[n - 1] && hay[i..i + n] == *needle {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+/// Finds the first occurrence of `needle` in `hay` at or after `from`.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_find(
+    hay: *const u8,
+    hay_len: usize,
+    needle: *const u8,
+    needle_len: usize,
+    from: usize,
+) -> usize {
+    let hay = unsafe { bytes(hay, hay_len) };
+    let needle = unsafe { bytes(needle, needle_len) };
+    find_core(hay, needle, from)
+}
+
 /// Writes the ASCII lowercase or uppercase form of every byte.
 ///
 /// # Safety
@@ -795,6 +856,38 @@ mod tests {
         assert_eq!(edit_distance_core(&a, &b, true, false, 0), Some(65));
         assert_eq!(edit_distance_core(&a, &b[..64], true, false, 0), Some(65));
         assert_eq!(edit_distance_core(&a, &b, false, false, 0), Some(130));
+    }
+
+    #[test]
+    fn find_matches_naive() {
+        let hay = b"xxabcxxabcdxx";
+        for needle in [
+            b"".as_slice(),
+            b"x".as_slice(),
+            b"xx".as_slice(),
+            b"abc".as_slice(),
+            b"abcd".as_slice(),
+            b"zz".as_slice(),
+        ] {
+            for from in 0..=hay.len() + 1 {
+                let got = find_core(hay, needle, from);
+                let mut want = NONE;
+                if from <= hay.len() {
+                    if needle.is_empty() {
+                        want = from;
+                    } else {
+                        for i in from..=hay.len().saturating_sub(needle.len()) {
+                            if i + needle.len() <= hay.len() && &hay[i..i + needle.len()] == needle
+                            {
+                                want = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(got, want, "needle={needle:?} from={from}");
+            }
+        }
     }
 
     #[test]

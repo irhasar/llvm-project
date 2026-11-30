@@ -472,10 +472,11 @@ corpora and timing loop; only the search function changes. The corpora include
 4 KiB/64 KiB full scans, 1-64 byte early hits, and single-byte searches.
 
 `test/differential.cpp` compares public methods against exact C++ references
-over 1,151,212 checks on 5,006 search inputs plus 5,000 edit-distance pairs,
-including all byte values, embedded NULs, eight character sets (empty, ASCII,
-NUL, high bytes, and mixed sets), five `From` positions for every search, both
-replacement modes, insensitive mode, and seven `MaxEditDistance` values.
+over 1,406,212 checks on 5,006 search inputs, 3,000 find cases, and 5,000
+edit-distance pairs, including all byte values, embedded NULs, eight character
+sets (empty, ASCII, NUL, high bytes, and mixed sets), five `From` positions for
+every search, both replacement modes, insensitive mode, and seven
+`MaxEditDistance` values.
 `test/stable.cpp` runs with the option on and off. Five pinned runs: lower
 1.08x, upper 1.12x, `find_first_of` 9.57x, `find_first_not_of` 23.57x,
 `find_last_of` 21.10x, and `find_last_not_of` 20.97x on 4 KiB/64 KiB scans;
@@ -483,18 +484,22 @@ replacement modes, insensitive mode, and seven `MaxEditDistance` values.
 no replacements, and 7.84x insensitive. The bounded `MaxEditDistance=2` row is
 0.48x because C++ early-exits on a row minimum; the Rust port preserves that
 exact early-exit result and uses the scalar path there. Keep the bounded row
-visible as the documented exception. Short 1-64 byte hits are call-bound and measure
+visible as the documented exception. `find` is 31-37x for two-byte needles and
+341-373x for 16/64-byte needles on 64 KiB misses/hits; one-byte rows are
+`memchr` parity. The find benchmark uses `--bench=find`. Short 1-64 byte hits
+are call-bound and measure
 0.3-0.7x; the 64B early and 63B-prefix rows verify the scalar check avoids
 AVX2 dispatch, while the 64B miss rows (4.34x and 4.35x) verify both AVX2
 blocks run without a 31-byte scalar tail. The 32-63B miss rows verify the
 scalar path checks the final byte once. Keep those rows visible. The crate uses
-`opt-level = "s"`; the stripped Rust archive is 2,485,918 bytes and the
-stripped stable binary is 56 bytes smaller than the C++ fallback (1,556,136
-off, 1,556,080 on). Edit-only process rows are C++ 1,581.57 ms / 4.12 MiB and
-Rust 384.95 ms / 4.25 MiB, with both peak ranges 4.12-4.38 MiB (page-granular,
-overlapping). A clean `LLVMSupport` build from empty directories measures C++
-55,122.06 ms and 321.59 MiB vs Rust 54,715.72 ms and 321.49 MiB in the sampled
-run, so the compile and RSS gates pass. A weak
+`opt-level = "s"`; the stripped Rust archive is 2,486,782 bytes and the
+stripped stable binary is 4,128 bytes smaller than the C++ fallback (1,560,232
+off, 1,556,104 on). Edit-only process rows are C++ 1,581.57 ms / 4.12 MiB and
+Rust 384.95 ms / 4.25 MiB; find-only rows are C++ 1,948.74 ms / 4.25 MiB and
+Rust 14.28 ms / 4.38 MiB, with the peak maxima both 4.50 MiB. A clean
+`LLVMSupport` build from empty directories measures C++ 54,389.05 ms and
+321.56 MiB vs Rust 54,274.43 ms and 321.49 MiB in the sampled run, so the
+compile and RSS gates pass. A weak
 `rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
 working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
 build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`

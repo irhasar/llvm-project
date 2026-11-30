@@ -14,6 +14,7 @@
 #include <bitset>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -79,6 +80,52 @@ namespace {
   for (size_t I = std::min(From, Hay.size()); I-- > 0;)
     if (Hay[I] != C)
       return I;
+  return StringRef::npos;
+}
+
+[[gnu::noinline]] size_t ref_find(StringRef Hay, StringRef Needle, size_t From) {
+  if (From > Hay.size())
+    return StringRef::npos;
+  if (Needle.empty())
+    return From;
+  if (Hay.size() - From < Needle.size())
+    return StringRef::npos;
+  const char *Start = Hay.data() + From;
+  size_t Size = Hay.size() - From;
+  const char *N = Needle.data();
+  size_t NLen = Needle.size();
+  if (NLen == 1) {
+    const char *Ptr = (const char *)::memchr(Start, N[0], Size);
+    return Ptr == nullptr ? StringRef::npos : Ptr - Hay.data();
+  }
+  const char *Stop = Start + (Size - NLen + 1);
+  if (NLen == 2) {
+    do {
+      if (std::memcmp(Start, N, 2) == 0)
+        return Start - Hay.data();
+      ++Start;
+    } while (Start < Stop);
+    return StringRef::npos;
+  }
+  if (Size < 16 || NLen > 255) {
+    do {
+      if (std::memcmp(Start, N, NLen) == 0)
+        return Start - Hay.data();
+      ++Start;
+    } while (Start < Stop);
+    return StringRef::npos;
+  }
+  uint8_t BadCharSkip[256];
+  std::memset(BadCharSkip, NLen, 256);
+  for (unsigned I = 0; I != NLen - 1; ++I)
+    BadCharSkip[(uint8_t)N[I]] = NLen - 1 - I;
+  do {
+    uint8_t Last = Start[NLen - 1];
+    if (Last == (uint8_t)N[NLen - 1] &&
+        std::memcmp(Start, N, NLen - 1) == 0)
+      return Start - Hay.data();
+    Start += BadCharSkip[Last];
+  } while (Start < Stop);
   return StringRef::npos;
 }
 
@@ -231,6 +278,44 @@ void testCase(Counts &C, StringRef Hay) {
   }
 }
 
+void testFind(Counts &C) {
+  std::mt19937_64 Rng(0xf00d1234);
+  for (unsigned Case = 0; Case != 3000; ++Case) {
+    size_t HayLen = Case < 64 ? Case : Rng() % 8192;
+    std::string Hay(HayLen, 'a');
+    for (char &Byte : Hay)
+      Byte = static_cast<char>(Rng() & 0xff);
+    for (size_t NeedleLen : {size_t(0), size_t(1), size_t(2), size_t(3),
+                             size_t(4), size_t(7), size_t(8), size_t(15),
+                             size_t(16), size_t(31), size_t(32), size_t(63),
+                             size_t(64), size_t(127), size_t(255),
+                             size_t(256), size_t(1024)}) {
+      std::string Needle;
+      if (NeedleLen <= HayLen) {
+        size_t Start = Rng() % (HayLen - NeedleLen + 1);
+        Needle = Hay.substr(Start, NeedleLen);
+        if ((Case & 3) == 0 && !Needle.empty())
+          Needle.back() ^= 1;
+      } else {
+        Needle.assign(NeedleLen, 'z');
+      }
+      for (size_t From : {size_t(0), size_t(1), HayLen / 2, HayLen,
+                          HayLen + 1}) {
+        ++C.Checks;
+        size_t Got = StringRef(Hay).find(Needle, From);
+        size_t Want = ref_find(Hay, Needle, From);
+        if (Got != Want) {
+          ++C.Failures;
+          if (C.Failures <= 10)
+            std::printf("FAIL find hay=%zu needle=%zu from=%zu got=%zu "
+                        "want=%zu\n",
+                        HayLen, NeedleLen, From, Got, Want);
+        }
+      }
+    }
+  }
+}
+
 void testEditDistance(Counts &C) {
   std::mt19937_64 Rng(0x5eed1234);
   for (unsigned Case = 0; Case != 5000; ++Case) {
@@ -293,7 +378,7 @@ constexpr bool HasRustBackend = true;
 constexpr bool HasRustBackend = false;
 #endif
 
-void benchmark(BenchBackend Backend, bool EditOnly) {
+void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly) {
   constexpr unsigned Rounds = 2000;
   std::vector<std::string> Corpus;
   for (size_t Len : {32, 64, 256, 1024, 4096}) {
@@ -342,6 +427,24 @@ void benchmark(BenchBackend Backend, bool EditOnly) {
       Set.emplace_back(std::move(A), std::move(B));
     }
   }
+  std::vector<std::string> FindMiss4K;
+  std::vector<std::string> FindMiss64K;
+  std::vector<std::string> FindHit64K;
+  std::vector<std::string> FindHitNeedle64K;
+  {
+    FindMiss4K.emplace_back(4096, 'a');
+    FindMiss64K.emplace_back(65536, 'a');
+    std::string Hit(65536, 'a');
+    Hit[65534] = 'z';
+    Hit[65535] = 'q';
+    FindHit64K.push_back(std::move(Hit));
+    std::string LongNeedle(64, 'a');
+    LongNeedle[0] = 'z';
+    std::string LongHit(65536, 'a');
+    std::memcpy(LongHit.data() + 65536 - 64, LongNeedle.data(), 64);
+    FindHitNeedle64K.push_back(std::move(LongHit));
+  }
+
   std::vector<std::string> ShortFirstCorpus;
   std::vector<std::string> ShortLastCorpus;
   std::vector<std::string> ShortLast64Corpus;
@@ -549,6 +652,31 @@ void benchmark(BenchBackend Backend, bool EditOnly) {
       std::printf("benchmark %s: speedup %.2fx\n", Name, C / R);
   };
 
+  auto ReportFindCore = [&](const char *Name,
+                            const std::vector<std::string> &Set,
+                            StringRef Needle) {
+    ReportFind(
+        Name, [](StringRef S, StringRef C) { return ref_find(S, C, 0); },
+        [](StringRef S, StringRef C) { return S.find(C, 0); }, Set, Needle);
+  };
+
+  if (FindOnly) {
+    ReportFindCore("find 1B miss 64K", FindMiss64K, "z");
+    ReportFindCore("find 1B hit 64K", FindHit64K, "z");
+    ReportFindCore("find 2B miss 64K", FindMiss64K, "zq");
+    ReportFindCore("find 2B hit 64K", FindHit64K, "zq");
+    ReportFindCore("find 16B miss 64K", FindMiss64K,
+                   StringRef("zaaaaaaaaaaaaaaa"));
+    ReportFindCore("find 16B hit 64K", FindHitNeedle64K,
+                   StringRef("zaaaaaaaaaaaaaaa"));
+    ReportFindCore("find 64B miss 64K", FindMiss64K,
+                   StringRef("zaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    ReportFindCore("find 64B hit 64K", FindHitNeedle64K,
+                   StringRef("zaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    ReportFindCore("find 2B miss 4K", FindMiss4K, "zq");
+    return;
+  }
+
   if (EditOnly) {
     ReportEdit("edit_distance 8B", Edit8, true, false, 0);
     ReportEdit("edit_distance 16B", Edit16, true, false, 0);
@@ -674,6 +802,20 @@ void benchmark(BenchBackend Backend, bool EditOnly) {
              },
              [](StringRef S, StringRef) { return S.find_last_not_of(' '); },
              ShortLastCorpus, " ");
+
+  ReportFindCore("find 1B miss 64K", FindMiss64K, "z");
+  ReportFindCore("find 1B hit 64K", FindHit64K, "z");
+  ReportFindCore("find 2B miss 64K", FindMiss64K, "zq");
+  ReportFindCore("find 2B hit 64K", FindHit64K, "zq");
+  ReportFindCore("find 16B miss 64K", FindMiss64K,
+                 StringRef("zaaaaaaaaaaaaaaa"));
+  ReportFindCore("find 16B hit 64K", FindHitNeedle64K,
+                 StringRef("zaaaaaaaaaaaaaaa"));
+  ReportFindCore("find 64B miss 64K", FindMiss64K,
+                 StringRef("zaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+  ReportFindCore("find 64B hit 64K", FindHitNeedle64K,
+                 StringRef("zaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+  ReportFindCore("find 2B miss 4K", FindMiss4K, "zq");
 }
 
 } // namespace
@@ -681,6 +823,7 @@ void benchmark(BenchBackend Backend, bool EditOnly) {
 int main(int Argc, char **Argv) {
   bool NoChecks = false;
   bool EditOnly = false;
+  bool FindOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   for (int I = 1; I != Argc; ++I) {
     StringRef Arg(Argv[I]);
@@ -692,6 +835,8 @@ int main(int Argc, char **Argv) {
       Backend = BenchBackend::Rust;
     } else if (Arg == "--bench=edit") {
       EditOnly = true;
+    } else if (Arg == "--bench=find") {
+      FindOnly = true;
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", Argv[I]);
       return 2;
@@ -707,13 +852,14 @@ int main(int Argc, char **Argv) {
   if (!NoChecks) {
     runGolden(C);
     runRandom(C);
+    testFind(C);
     testEditDistance(C);
     std::printf("corpus: %llu checks, %llu mismatches\n", C.Checks,
                 C.Failures);
     if (C.Failures)
       return 1;
   }
-  benchmark(Backend, EditOnly);
+  benchmark(Backend, EditOnly, FindOnly);
   if (!NoChecks)
     std::printf("OK: Rust StringRef case conversion matches C++\n");
   return 0;

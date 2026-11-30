@@ -36,6 +36,7 @@ size_t llvm_stringref_find_last_not_of(const char *, size_t, const char *,
                                        size_t, size_t);
 unsigned llvm_stringref_edit_distance(const char *, size_t, const char *, size_t,
                                       bool, bool, unsigned);
+size_t llvm_stringref_find(const char *, size_t, const char *, size_t, size_t);
 }
 #endif
 
@@ -170,6 +171,9 @@ std::string StringRef::upper() const {
 /// \return - The index of the first occurrence of \arg Str, or npos if not
 /// found.
 size_t StringRef::find(StringRef Str, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find(data(), size(), Str.data(), Str.size(), From);
+#else
   if (From > size())
     return npos;
 
@@ -228,6 +232,7 @@ size_t StringRef::find(StringRef Str, size_t From) const {
   } while (Start < Stop);
 
   return npos;
+#endif
 }
 
 size_t StringRef::find_insensitive(StringRef Str, size_t From) const {

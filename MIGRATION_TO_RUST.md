@@ -420,7 +420,7 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
-| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B |
+| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1755,6 +1755,55 @@ claim; typical command-line, option, and FileCheck inputs fit the bit-vector
 paths. A clean `LLVMSupport` build from empty directories measures 54,715.72 ms
 and 321.49 MiB peak RSS with Rust against 55,122.06 ms and 321.59 MiB with the
 C++ fallback, so the compile and RSS gates pass.
+
+## Nineteenth port: StringRef find
+
+`llvm/lib/Support/rust/stringref` now also ports
+`StringRef::find(StringRef, From)` behind `LLVM_ENABLE_RUST_STRINGREF`. The
+C++ body, including its Boyer-Moore-Horspool table, is not compiled when the
+option is on; the option-off body and preprocessed source remain unchanged.
+The Rust core preserves all edge cases: `From > size()` returns `npos`, an
+empty needle returns `From`, a needle longer than the remaining haystack
+returns `npos`, and one-byte needles use the platform `memchr`.
+
+The common path scans for the first needle byte with `memchr`, checks the last
+needle byte, then compares the slice. The first-byte scan reuses the same libc
+`memchr` as C++, so one-byte searches stay at parity; the gain comes from
+replacing the C++ naive two-byte loop and the byte-at-a-time bad-character
+loop with a vectorized candidate scan.
+
+`test/differential.cpp` adds 3,000 find cases and 255,000 checks, covering
+empty, one-byte, two-byte, 16/64/127/255/256/1024-byte needles, embedded NULs,
+high bytes, hits at the start/middle/end, misses, mutated last bytes, and
+`From` values at 0, 1, half, size, and size+1. The full corpus is now
+1,406,212 checks with zero mismatches with the option on and off. The stable
+test adds empty, hit, miss, `From == size`, `From > size`, and 64-byte
+goldens. Ten crate tests pass.
+
+Five pinned runs on this Zen 4 host, C++ `ref_find` versus the Rust wrapper:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| 1-byte miss, 64 KiB | 620.87 (614.27-622.08) | 623.00 (620.42-630.24) | 0.99x (0.99-1.00) |
+| 1-byte hit, 64 KiB | 619.80 (611.64-634.48) | 625.51 (624.66-639.23) | 0.99x (0.97-0.99) |
+| 2-byte miss, 64 KiB | 19,702.72 (19,425.61-21,096.00) | 620.15 (618.95-640.52) | 31.80x (30.67-33.41) |
+| 2-byte hit, 64 KiB | 19,711.43 (19,372.56-20,494.89) | 618.45 (616.52-702.67) | 31.42x (29.17-32.93) |
+| 16-byte miss, 64 KiB | 230,958.96 (211,749.95-234,421.33) | 624.46 (624.27-628.76) | 367.32x (339.09-375.51) |
+| 16-byte hit, 64 KiB | 216,961.81 (213,076.98-235,378.56) | 627.35 (622.25-687.04) | 341.45x (325.25-373.02) |
+| 64-byte miss, 64 KiB | 229,492.20 (221,440.48-238,437.87) | 624.96 (618.33-680.44) | 371.15x (325.44-377.35) |
+| 64-byte hit, 64 KiB | 236,887.39 (232,749.17-252,266.59) | 629.99 (624.44-637.20) | 372.92x (371.15-400.43) |
+| 2-byte miss, 4 KiB | 1,212.86 (1,208.33-1,287.58) | 32.25 (32.20-32.40) | 37.62x (37.39-39.99) |
+
+The one-byte rows are call-bound parity because both sides call `memchr`; the
+multi-byte rows are the reason for the port. Find-only process rows over ten
+pinned runs are C++ 1,948.74 ms and 4.25 MiB median peak RSS (range
+4.12-4.50), Rust 14.28 ms and 4.38 MiB (range 4.25-4.50); the peak maximum is
+equal and the median difference is one page. The expanded stable binary is
+1,556,104 bytes with Rust and 1,560,232 with C++ (4,128 bytes smaller), the
+stripped Rust archive is 2,486,782 bytes, and a clean `LLVMSupport` build from
+empty directories is 54,274.43 ms / 321.49 MiB with Rust versus 54,389.05 ms /
+321.56 MiB with C++. Option-off preprocessed `StringRef.cpp` is identical to
+the phase-10 baseline.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 

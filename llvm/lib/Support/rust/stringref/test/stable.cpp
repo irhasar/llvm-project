@@ -58,6 +58,13 @@ int main() {
         65;
   OK &= StringRef(std::string(65, 'a')).edit_distance(
              std::string(65, 'b'), false) == 130;
+  OK &= StringRef("abcabc").find("bc") == 1;
+  OK &= StringRef("abcabc").find("bc", 2) == 4;
+  OK &= StringRef("abc").find("") == 0;
+  OK &= StringRef("abc").find("", 3) == 3;
+  OK &= StringRef("abc").find("", 4) == StringRef::npos;
+  OK &= StringRef("abc").find("z") == StringRef::npos;
+  OK &= StringRef(std::string(64, 'a') + "zq").find("zq") == 64;
   if (!OK)
     return 1;
   std::printf("stable OK\n");
