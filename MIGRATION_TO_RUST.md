@@ -2301,6 +2301,37 @@ grows by 6,100 bytes. The stripped Rust archive is 5,472 bytes. A clean
 / 322.08 MiB, within run-to-run noise; option-off preprocessed `StringRef.cpp`
 remains identical to the phase-32 baseline.
 
+## Thirty-fourth port: APInt base-36 formatting
+
+`APInt::toString` now sends both radix 10 and radix 36 through the Rust APInt
+formatter for widths 65 through 512. Rust uses a const-generic specialization
+for each radix: base 10 divides by 10^9 in nine-digit chunks, and base 36
+divides by 36^12 in twelve-digit chunks. This keeps the divisor a compile-time
+constant, avoiding a runtime `u128` division helper and the large runtime
+archive it pulls in. Grouping is three digits for radix 10 and four for radix
+36; upper-case output is supported. Signed negation, prefixes, the single-word
+path, widths above 512, and the remaining radices stay in C++.
+
+The differential corpus is 15,408 checks over widths 65-512, signed and
+unsigned values, separators, upper/lower case, base 10, base 36, and the
+base-10 parsing cases, with zero mismatches on and off. Five pinned runs on
+this Zen 4 host:
+
+| Case | C++ ns | Rust ns | Speedup |
+|------|--------|---------|---------|
+| radix 10, 128 bits | 800.23 (769.97-1,190.99) | 147.88 (144.22-156.01) | 5.41x (4.94-8.26) |
+| radix 10, 256 bits | 2,609.74 (2,579.96-3,063.82) | 304.19 (301.84-369.11) | 8.58x (8.30-8.65) |
+| radix 10, 512 bits | 9,142.95 (9,098.30-10,648.92) | 896.99 (894.82-983.24) | 10.21x (9.95-10.83) |
+| radix 36, 256 bits | 1,602.40 (1,596.60-1,621.12) | 208.18 (206.10-215.72) | 7.67x (7.43-7.87) |
+| radix 36, 512 bits | 5,818.88 (5,784.98-5,854.35) | 497.20 (494.56-509.19) | 11.70x (11.47-11.77) |
+
+The differential process takes 940.90 ms with 4.25 MiB peak RSS over five
+runs. The same test binary grows by 12,192 bytes fully stripped (1,235,312
+versus 1,223,120, 0.997%) and by 12,824 bytes with debug symbols stripped only
+(1,578,352 versus 1,565,528, 0.819%); `.text` grows by 8,468 bytes. The
+stripped Rust archive is 7,712 bytes. Option-off preprocessed `APInt.cpp`
+remains identical to the phase-33 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

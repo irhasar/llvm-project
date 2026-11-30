@@ -496,9 +496,9 @@ call-bound hits at the end at 0.88x; `compare_numeric` is 14-21x on long digit
 runs; `count` is 3.8-329x on the 64 KiB miss/hit rows; integer parsing is
 16-18x on 64 KiB zero runs; the integer-valued `getAsDouble` fast path is
 6.1-9.4x (64 KiB zeros 8.14x, small integers 8.86x, `1.23e2` 9.42x) with
-APFloat fallback for non-integers; APInt base-10 `toString` is 5.9-10.6x for
-128-512 bits and base-10 parsing is 39-188x for 100-512 digits; signed
-division magic is 5.8-6.2x for widths 3-64,
+APFloat fallback for non-integers; APInt `toString` is 5.4-10.2x for base 10
+and 7.7-11.7x for base 36 at 128-512 bits, and base-10 parsing is 40-181x for
+100-512 digits; signed division magic is 5.8-6.2x for widths 3-64,
 unsigned magic is 10.0-11.2x for widths 2-64, widened unsigned is 10.1-10.9x,
 and nonzero-leading-zero unsigned is 6.5-6.9x.
 The search benchmarks use `--bench=find`,

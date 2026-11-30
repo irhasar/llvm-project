@@ -29,8 +29,9 @@
 #include <optional>
 
 #if defined(LLVM_RUST_APINT)
-extern "C" size_t llvm_apint_to_string_base10(const uint64_t *, size_t,
-                                              unsigned, char *, size_t);
+extern "C" size_t llvm_apint_to_string_radix(const uint64_t *, size_t, unsigned,
+                                             unsigned, unsigned, char *,
+                                             size_t);
 #endif
 
 using namespace llvm;
@@ -2296,12 +2297,13 @@ void APInt::toString(SmallVectorImpl<char> &Str, unsigned Radix, bool Signed,
   }
 
 #if defined(LLVM_RUST_APINT)
-  if (Radix == 10 && getBitWidth() <= 512) {
+  if ((Radix == 10 || Radix == 36) && getBitWidth() <= 512) {
     unsigned Start = Str.size();
     unsigned Cap = 2 * getBitWidth() + 2;
     Str.resize(Start + Cap);
-    unsigned Len = llvm_apint_to_string_base10(
-        Tmp.getRawData(), Tmp.getNumWords(), InsertSeparators ? 1u : 0u,
+    unsigned Len = llvm_apint_to_string_radix(
+        Tmp.getRawData(), Tmp.getNumWords(), Radix,
+        InsertSeparators ? Grouping : 1u, UpperCase ? 1u : 0u,
         Str.data() + Start, Cap);
     if (Len != 0) {
       Str.resize(Start + Len);

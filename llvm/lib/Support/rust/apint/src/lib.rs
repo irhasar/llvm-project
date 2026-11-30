@@ -10,7 +10,6 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unsafe { abort() }
 }
 
-const BASE: u64 = 1_000_000_000;
 const MAX_WORDS: usize = 16;
 
 /// Parses leading base-10 digits into little-endian APInt limbs.
@@ -77,20 +76,23 @@ pub unsafe extern "C" fn llvm_stringref_consume_integer_base10(
     consumed
 }
 
-/// Formats a non-negative little-endian APInt as base-10 digits.
+/// Formats a non-negative little-endian APInt in a supported radix.
 ///
-/// Returns the number of bytes written, or zero when the input is too wide or
-/// the output buffer is too small. The caller owns `out`.
+/// Returns the number of bytes written, or zero when the input is too wide,
+/// the radix is unsupported, or the output buffer is too small. The caller
+/// owns `out`.
 ///
 /// # Safety
 ///
 /// `words` must describe `words_len` readable words, and `out` must have room
 /// for `cap` writable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn llvm_apint_to_string_base10(
+pub unsafe extern "C" fn llvm_apint_to_string_radix(
     words: *const u64,
     words_len: usize,
-    separators: u32,
+    radix: u32,
+    grouping: u32,
+    upper: u32,
     out: *mut u8,
     cap: usize,
 ) -> usize {
@@ -101,7 +103,30 @@ pub unsafe extern "C" fn llvm_apint_to_string_base10(
     for (i, limb) in limbs.iter_mut().enumerate().take(words_len) {
         *limb = unsafe { *words.add(i) };
     }
+    match radix {
+        10 => unsafe {
+            format_limbs::<10, 1_000_000_000, 9>(&mut limbs, words_len, grouping, upper, out, cap)
+        },
+        36 => unsafe {
+            format_limbs::<36, 4_738_381_338_321_616_896, 12>(
+                &mut limbs, words_len, grouping, upper, out, cap,
+            )
+        },
+        _ => 0,
+    }
+}
 
+unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
+    limbs: &mut [u64; MAX_WORDS],
+    words_len: usize,
+    grouping: u32,
+    upper: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    const LOWER: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    const UPPER: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let digits = if upper != 0 { UPPER } else { LOWER };
     let mut reversed = [0u8; 512];
     let mut len = 0usize;
     loop {
@@ -117,9 +142,9 @@ pub unsafe extern "C" fn llvm_apint_to_string_base10(
             }
         }
         let mut v = rem;
-        for _ in 0..9 {
-            reversed[len] = b'0' + (v % 10) as u8;
-            v /= 10;
+        for _ in 0..CHUNK {
+            reversed[len] = digits[(v % RADIX as u64) as usize];
+            v /= RADIX as u64;
             len += 1;
         }
         if !nonzero {
@@ -135,8 +160,9 @@ pub unsafe extern "C" fn llvm_apint_to_string_base10(
         first += 1;
     }
     let digits_len = len - first;
-    let extra = if separators != 0 {
-        (digits_len - 1) / 3
+    let grouping = grouping.max(1) as usize;
+    let extra = if grouping > 1 {
+        (digits_len - 1) / grouping
     } else {
         0
     };
@@ -145,11 +171,11 @@ pub unsafe extern "C" fn llvm_apint_to_string_base10(
     }
     let mut o = 0usize;
     for i in 0..digits_len {
-        if separators != 0 && i > 0 && (digits_len - i) % 3 == 0 {
-            unsafe { *out.add(o) = b'\'' };
+        if grouping > 1 && i > 0 && (digits_len - i) % grouping == 0 {
+            *out.add(o) = b'\'';
             o += 1;
         }
-        unsafe { *out.add(o) = reversed[first + i] };
+        *out.add(o) = reversed[first + i];
         o += 1;
     }
     o

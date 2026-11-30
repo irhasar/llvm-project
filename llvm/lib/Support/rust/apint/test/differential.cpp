@@ -22,7 +22,11 @@ using namespace llvm;
 namespace {
 
 void refToString(const APInt &V, SmallVectorImpl<char> &Str, bool Signed,
-                 bool Separators) {
+                 bool Separators, unsigned Radix = 10, bool Upper = false) {
+  const char *Lower = "0123456789abcdefghijklmnopqrstuvwxyz";
+  const char *UpperDigits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const char *Digits = Upper ? UpperDigits : Lower;
+  unsigned Grouping = (Radix == 8 || Radix == 10) ? 3 : 4;
   APInt Tmp(V);
   if (Signed && V.isNegative()) {
     Tmp.negate();
@@ -32,10 +36,10 @@ void refToString(const APInt &V, SmallVectorImpl<char> &Str, bool Signed,
   int Pos = 0;
   while (Tmp.getBoolValue()) {
     uint64_t Digit;
-    APInt::udivrem(Tmp, 10, Tmp, Digit);
-    if (Separators && Pos % 3 == 0 && Pos > 0)
+    APInt::udivrem(Tmp, Radix, Tmp, Digit);
+    if (Separators && Pos % Grouping == 0 && Pos > 0)
       Str.push_back('\'');
-    Str.push_back('0' + Digit);
+    Str.push_back(Digits[Digit]);
     ++Pos;
   }
   std::reverse(Str.begin() + Start, Str.end());
@@ -96,11 +100,11 @@ bool checkParse(StringRef Input, size_t &Checks, size_t &Failures) {
 }
 
 bool check(const APInt &V, bool Signed, bool Separators, size_t &Checks,
-           size_t &Failures) {
+           size_t &Failures, unsigned Radix = 10, bool Upper = false) {
   SmallVector<char, 256> Ref;
   SmallVector<char, 256> Got;
-  refToString(V, Ref, Signed, Separators);
-  V.toString(Got, 10, Signed, false, false, Separators);
+  refToString(V, Ref, Signed, Separators, Radix, Upper);
+  V.toString(Got, Radix, Signed, false, Upper, Separators);
   ++Checks;
   if (Ref != Got) {
     ++Failures;
@@ -132,6 +136,8 @@ int main() {
       check(V, false, true, Checks, Failures);
       check(V, true, false, Checks, Failures);
       check(V, true, true, Checks, Failures);
+      check(V, false, false, Checks, Failures, 36, false);
+      check(V, true, true, Checks, Failures, 36, true);
     }
   }
   for (unsigned I = 0; I != 1000; ++I) {
@@ -151,15 +157,16 @@ int main() {
 
   std::printf("apint corpus: %zu checks, %zu mismatches\n", Checks, Failures);
 
-  auto Run = [](bool Rust, const APInt &V, bool Separators) {
+  auto Run = [](bool Rust, const APInt &V, bool Separators,
+               unsigned Radix = 10, bool Upper = false) {
     volatile size_t Sink = 0;
     auto Start = std::chrono::steady_clock::now();
     for (int R = 0; R != 2000; ++R) {
       SmallVector<char, 256> Str;
       if (Rust)
-        V.toString(Str, 10, false, false, false, Separators);
+        V.toString(Str, Radix, false, false, Upper, Separators);
       else
-        refToString(V, Str, false, Separators);
+        refToString(V, Str, false, Separators, Radix, Upper);
       Sink += Str.size();
     }
     auto End = std::chrono::steady_clock::now();
@@ -205,6 +212,18 @@ int main() {
     std::printf("benchmark parse len=%u: c++ %.2f ns rust %.2f ns speedup "
                 "%.2fx\n",
                 Len, Cpp, Rust, Cpp / Rust);
+  }
+  for (unsigned W : {256u, 512u}) {
+    unsigned N = APInt::getNumWords(W);
+    std::vector<uint64_t> Words(N);
+    for (auto &Word : Words)
+      Word = Rng();
+    APInt V(W, ArrayRef<uint64_t>(Words));
+    double Cpp = Run(false, V, false, 36, false);
+    double Rust = Run(true, V, false, 36, false);
+    std::printf("benchmark apint36 W=%u: c++ %.2f ns rust %.2f ns speedup "
+                "%.2fx\n",
+                W, Cpp, Rust, Cpp / Rust);
   }
   return Failures ? 1 : 0;
 }
