@@ -2577,6 +2577,28 @@ option-off build fully stripped (1,513,840 versus 1,239,504, 22.1%) and
 is 276,342 bytes. Option-off preprocessed `APInt.cpp` remains identical to the
 phase-42 baseline.
 
+## Forty-fourth port: APInt formatting to 65536 bits
+
+`APInt::toString` radix 10 and radix 36 now route through Rust up to 65536
+bits. The crate holds 1024 limbs and a 32768-byte digit buffer; widths above
+65536 keep the C++ divide-and-remainder path. Binary and hexadecimal remain
+capped at 16384 bits. The 65536-bit differential case uses one value and the
+focused benchmark uses ten iterations, because the C++ reference is quadratic.
+
+The differential corpus is 36,646 checks with zero mismatches on and off. A
+focused benchmark, five pinned runs on this Zen 4 host:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 65536 | 130,392,791.20 (129,716,620.30-131,088,636.30) | 10,010,701.80 (9,982,625.90-10,273,144.80) | 13.03x (12.76-13.08) |
+
+Binary size is unchanged from phase 43: the test binary is 274,336 bytes
+larger than the option-off build fully stripped (1,513,840 versus 1,239,504,
+22.1%) and 275,032 bytes larger with debug symbols stripped only (1,859,064
+versus 1,584,032, 17.4%); `.text` grows by 275,048 bytes. The stripped Rust
+archive is 275,958 bytes. Option-off preprocessed `APInt.cpp` remains identical
+to the phase-43 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

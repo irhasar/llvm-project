@@ -214,10 +214,10 @@ int main() {
   size_t Failures = 0;
   std::vector<unsigned> Widths = {65, 66, 96, 127, 128, 129, 191, 256,
                                   257, 384, 511, 512, 1024, 2048, 4096,
-                                  8192, 16384, 32768};
+                                  8192, 16384, 32768, 65536};
   for (unsigned W : Widths) {
     unsigned N = APInt::getNumWords(W);
-    unsigned Count = W >= 32768 ? 2 : 200;
+    unsigned Count = W >= 65536 ? 1 : (W >= 32768 ? 2 : 200);
     for (unsigned I = 0; I != Count; ++I) {
       std::vector<uint64_t> Words(N);
       for (auto &Word : Words)
@@ -324,7 +324,8 @@ int main() {
     auto RunLarge = [](bool Rust, const APInt &Value) {
       volatile size_t Sink = 0;
       auto Start = std::chrono::steady_clock::now();
-      for (int R = 0; R != 100; ++R) {
+      unsigned Iters = Value.getBitWidth() >= 65536 ? 10 : 100;
+      for (unsigned R = 0; R != Iters; ++R) {
         SmallVector<char, 256> Str;
         if (Rust)
           Value.toString(Str, 10, false, false, false, false);
@@ -334,7 +335,7 @@ int main() {
       }
       auto End = std::chrono::steady_clock::now();
       return std::chrono::duration<double, std::nano>(End - Start).count() /
-             100.0;
+             Iters;
     };
     double Cpp = W >= 8192 ? RunLarge(false, V) : Run(false, V, false);
     double Rust = W >= 8192 ? RunLarge(true, V) : Run(true, V, false);
@@ -531,7 +532,7 @@ int main() {
                   Radix, W, Cpp, Rust, Cpp / Rust);
     }
   }
-  for (unsigned W : {8192u, 16384u, 32768u}) {
+  for (unsigned W : {8192u, 16384u, 32768u, 65536u}) {
     unsigned N = APInt::getNumWords(W);
     std::vector<uint64_t> Words(N);
     for (auto &Word : Words)
