@@ -17,8 +17,26 @@
 
 using namespace llvm;
 
+#ifdef LLVM_RUST_ALLOCTOKEN
+extern "C" int32_t llvm_alloctoken_mode_from_string(const uint8_t *Name,
+                                                    size_t Len);
+extern "C" uint8_t llvm_alloctoken_mode_as_string(uint32_t Mode,
+                                                  const uint8_t **Name,
+                                                  size_t *Len);
+extern "C" uint8_t llvm_alloctoken_get(uint32_t Mode, const uint8_t *Name,
+                                       size_t Len, uint8_t ContainsPointer,
+                                       uint64_t MaxTokens, uint64_t *Out);
+#endif
+
 std::optional<AllocTokenMode>
 llvm::getAllocTokenModeFromString(StringRef Name) {
+#ifdef LLVM_RUST_ALLOCTOKEN
+  int32_t Mode = llvm_alloctoken_mode_from_string(
+      reinterpret_cast<const uint8_t *>(Name.data()), Name.size());
+  if (Mode < 0)
+    return std::nullopt;
+  return static_cast<AllocTokenMode>(Mode);
+#else
   return StringSwitch<std::optional<AllocTokenMode>>(Name)
       .Case("increment", AllocTokenMode::Increment)
       .Case("random", AllocTokenMode::Random)
@@ -26,9 +44,17 @@ llvm::getAllocTokenModeFromString(StringRef Name) {
       .Case("typehashpointersplit", AllocTokenMode::TypeHashPointerSplit)
       .Case("default", DefaultAllocTokenMode)
       .Default(std::nullopt);
+#endif
 }
 
 StringRef llvm::getAllocTokenModeAsString(AllocTokenMode Mode) {
+#ifdef LLVM_RUST_ALLOCTOKEN
+  const uint8_t *Name = nullptr;
+  size_t Len = 0;
+  if (!llvm_alloctoken_mode_as_string(static_cast<uint32_t>(Mode), &Name, &Len))
+    llvm_unreachable("Unknown AllocTokenMode");
+  return StringRef(reinterpret_cast<const char *>(Name), Len);
+#else
   switch (Mode) {
   case AllocTokenMode::Increment:
     return "increment";
@@ -40,18 +66,32 @@ StringRef llvm::getAllocTokenModeAsString(AllocTokenMode Mode) {
     return "typehashpointersplit";
   }
   llvm_unreachable("Unknown AllocTokenMode");
+#endif
 }
 
+#ifndef LLVM_RUST_ALLOCTOKEN
 static uint64_t getStableHash(const AllocTokenMetadata &Metadata,
                               uint64_t MaxTokens) {
   return getStableSipHash(Metadata.TypeName) % MaxTokens;
 }
+#endif
 
 std::optional<uint64_t> llvm::getAllocToken(AllocTokenMode Mode,
                                             const AllocTokenMetadata &Metadata,
                                             uint64_t MaxTokens) {
   assert(MaxTokens && "Must provide non-zero max tokens");
 
+#ifdef LLVM_RUST_ALLOCTOKEN
+  uint64_t Token = 0;
+  if (!llvm_alloctoken_get(static_cast<uint32_t>(Mode),
+                           reinterpret_cast<const uint8_t *>(
+                               Metadata.TypeName.data()),
+                           Metadata.TypeName.size(),
+                           Metadata.ContainsPointer ? 1 : 0, MaxTokens,
+                           &Token))
+    return std::nullopt;
+  return Token;
+#else
   switch (Mode) {
   case AllocTokenMode::Increment:
   case AllocTokenMode::Random:
@@ -73,4 +113,5 @@ std::optional<uint64_t> llvm::getAllocToken(AllocTokenMode Mode,
   }
 
   llvm_unreachable("");
+#endif
 }

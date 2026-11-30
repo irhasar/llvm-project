@@ -209,8 +209,9 @@ of `NativeFormatting.cpp` (`LLVM_ENABLE_RUST_NATIVEFORMATTING`), Unicode
 simple case folding (`LLVM_ENABLE_RUST_UNICODE`), and the StringExtras
 camel/snake case conversions, tokenization, and its escaped/HTML/lowercase/percent printers
 (`LLVM_ENABLE_RUST_STRINGEXTRAS`), plus `line_iterator::advance`
-(`LLVM_ENABLE_RUST_LINEITERATOR`) and the LEB128 size helpers
-(`LLVM_ENABLE_RUST_LEB128`).
+(`LLVM_ENABLE_RUST_LINEITERATOR`), the LEB128 size helpers
+(`LLVM_ENABLE_RUST_LEB128`), and allocation tokens
+(`LLVM_ENABLE_RUST_ALLOCTOKEN`).
 Selection criteria: small, deterministic,
 byte-buffer in / byte-buffer out, no LLVM types in the interface, existing unit
 tests.
@@ -409,6 +410,7 @@ generic x86-64 target unless noted:
 | StringExtras    | 3.0x camel-to-snake, 1.65x snake-to-camel, 1.8x getToken, 1.9x split, 2.9x escaped, 2.4x HTML, 3.8x lowercase, 3.3x percent |
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
+| AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1481,6 +1483,35 @@ Correctness and performance:
 * The staged archive is 1,492 bytes; the full crate archive is 5,046,218
   bytes. `LEB128.cpp` is 1,696 bytes with the option on. The stable test is
   16,184 bytes. No full LLVM build was run.
+
+## Sixteenth port: allocation tokens
+
+Implementation: `llvm/lib/Support/rust/alloctoken`, behind
+`LLVM_ENABLE_RUST_ALLOCTOKEN` (default `OFF`). All out-of-line functions in
+`AllocToken.cpp` dispatch to Rust when the option is on: mode-name lookup,
+canonical mode names, and stateless token calculation. The C++ class layout
+and public header are unchanged.
+
+The Rust crate contains an inlined, bit-compatible SipHash-2-4 using LLVM's
+fixed stable key, so the token calculation does not make the extra
+`getStableSipHash` and `getSipHash_2_4_64` calls used by the C++ path. It also
+uses a mask instead of a 64-bit modulo when `MaxTokens` is a power of two;
+the remainder path is unchanged for other sizes. Stateful modes still return
+`nullopt`.
+
+Correctness and performance:
+
+* Crate test covers the three stateless modes, the `MaxTokens == 1` case, and
+  stateful modes.
+* `llvm-rust-alloctoken-differential` checks 240,384 token and mode-name
+  comparisons: 0 mismatches.
+* `llvm-alloctoken-stable` exercises the public API through `LLVMSupport`.
+* On this host the full token path is 1.09x faster (33.89 ns to 30.97 ns).
+  The gain is modest because SipHash dominates; the modulo fast path removes
+  the only cheap win available without changing the ABI-stable hash.
+* The staged archive is 6,840 bytes; the full crate archive is 5,054,238
+  bytes. `AllocToken.cpp` is 2,448 bytes with the option on. The stable test
+  is 16,784 bytes. No full LLVM build was run.
 
 ## Resource measurements for EBCDIC, D, DJB, and Unicode
 

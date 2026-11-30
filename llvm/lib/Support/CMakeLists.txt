@@ -828,6 +828,32 @@ if(LLVM_ENABLE_RUST_LEB128)
     USES_TERMINAL)
 endif()
 
+if(LLVM_ENABLE_RUST_ALLOCTOKEN)
+  include(AddRustLibrary)
+  add_llvm_rust_staticlib(llvm_alloctoken
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/alloctoken/Cargo.toml"
+    STRIP_DEBUG PRUNE_ARCHIVE)
+  target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_ALLOCTOKEN)
+  target_link_libraries(LLVMSupport PRIVATE llvm_alloctoken)
+
+  add_executable(llvm-rust-alloctoken-differential EXCLUDE_FROM_ALL
+    rust/alloctoken/test/differential.cpp)
+  target_include_directories(llvm-rust-alloctoken-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-alloctoken-differential PRIVATE LLVMSupport)
+
+  add_executable(llvm-alloctoken-stable EXCLUDE_FROM_ALL
+    rust/alloctoken/test/stable.cpp)
+  target_link_libraries(llvm-alloctoken-stable PRIVATE LLVMSupport)
+
+  add_custom_target(check-llvm-rust-alloctoken
+    COMMAND llvm-rust-alloctoken-differential
+    COMMAND llvm-alloctoken-stable
+    DEPENDS llvm-rust-alloctoken-differential llvm-alloctoken-stable
+    USES_TERMINAL)
+endif()
+
 if(LLVM_ENABLE_RUST_STRINGEXTRAS)
   include(AddRustLibrary)
   add_llvm_rust_staticlib(llvm_stringextras
