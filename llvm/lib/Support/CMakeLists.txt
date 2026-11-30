@@ -477,12 +477,29 @@ endif()
 add_executable(llvm-base64-stable EXCLUDE_FROM_ALL rust/base64/test/stable.cpp)
 target_link_libraries(llvm-base64-stable PRIVATE LLVMSupport)
 
+add_executable(llvm-convertutf-stable EXCLUDE_FROM_ALL
+  rust/convertutf/test/stable.cpp)
+target_link_libraries(llvm-convertutf-stable PRIVATE LLVMSupport)
+
 if(LLVM_ENABLE_RUST_CONVERTUTF)
   include(AddRustLibrary)
   add_llvm_rust_staticlib(llvm_convertutf
     "${CMAKE_CURRENT_SOURCE_DIR}/rust/convertutf/Cargo.toml")
   target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_CONVERTUTF)
   target_link_libraries(LLVMSupport PRIVATE llvm_convertutf)
+
+  # Let stable.cpp observe which Rust entry point the public wrapper picks.
+  # --wrap works for the static support library on GNU and LLD linkers.
+  if(NOT MSVC AND NOT APPLE AND NOT BUILD_SHARED_LIBS
+     AND NOT LLVM_LINK_LLVM_DYLIB)
+    target_compile_definitions(llvm-convertutf-stable
+      PRIVATE LLVM_RUST_CONVERTUTF_WRAP)
+    target_link_options(llvm-convertutf-stable PRIVATE
+      "LINKER:--wrap=llvm_convertutf_utf16_to_utf32"
+      "LINKER:--wrap=llvm_convertutf_utf32_to_utf16"
+      "LINKER:--wrap=llvm_convertutf_utf16_to_utf32_large"
+      "LINKER:--wrap=llvm_convertutf_utf32_to_utf16_large")
+  endif()
 
   add_executable(llvm-rust-convertutf-differential EXCLUDE_FROM_ALL
     rust/convertutf/test/differential.cpp
@@ -498,10 +515,6 @@ if(LLVM_ENABLE_RUST_CONVERTUTF)
     DEPENDS llvm-rust-convertutf-differential llvm-convertutf-stable
     USES_TERMINAL)
 endif()
-
-add_executable(llvm-convertutf-stable EXCLUDE_FROM_ALL
-  rust/convertutf/test/stable.cpp)
-target_link_libraries(llvm-convertutf-stable PRIVATE LLVMSupport)
 
 # The standalone EBCDIC tests avoid linking LLVMSupport on 64-bit ELF by
 # providing the one SmallVector out-of-line symbol they can reach. Other

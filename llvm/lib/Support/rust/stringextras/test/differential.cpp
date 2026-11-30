@@ -214,7 +214,7 @@ void benchmark(const std::vector<std::string> &Corpus) {
   RunPrintBoth(stringextras_test::referencePercent, printPercentEncoded,
                "percent");
 
-  std::vector<std::string> TokenCorpus = Corpus;
+  std::vector<std::string> TokenCorpus;
   for (const std::string &Input : Corpus) {
     std::string Delimited;
     Delimited.reserve(Input.size() + Input.size() / 3 + 4);
@@ -234,20 +234,20 @@ void benchmark(const std::vector<std::string> &Corpus) {
     Delimited.resize(Len);
     TokenCorpus.push_back(std::move(Delimited));
   }
-  auto RunToken = [&](auto Fn) {
+  auto RunToken = [&](const std::vector<std::string> &Inputs, auto Fn) {
     auto Start = std::chrono::steady_clock::now();
     for (int R = 0; R < Rounds; ++R)
-      for (const std::string &Input : TokenCorpus) {
+      for (const std::string &Input : Inputs) {
         auto Pair = Fn(StringRef(Input), StringRef(" ,;"));
         Sink += Pair.first.size() + Pair.second.size();
       }
     auto End = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::nano>(End - Start).count();
   };
-  auto RunSplit = [&](auto Fn) {
+  auto RunSplit = [&](const std::vector<std::string> &Inputs, auto Fn) {
     auto Start = std::chrono::steady_clock::now();
     for (int R = 0; R < Rounds; ++R)
-      for (const std::string &Input : TokenCorpus) {
+      for (const std::string &Input : Inputs) {
         SmallVector<StringRef, 16> Tokens;
         Fn(StringRef(Input), Tokens, StringRef(" ,;"));
         Sink += Tokens.size();
@@ -255,37 +255,38 @@ void benchmark(const std::vector<std::string> &Corpus) {
     auto End = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::nano>(End - Start).count();
   };
-  auto CppToken = std::min(RunToken([](StringRef S, StringRef D) {
-                    return stringextras_test::referenceGetToken(S, D);
-                  }),
-                  RunToken([](StringRef S, StringRef D) {
-                    return stringextras_test::referenceGetToken(S, D);
-                  }));
-  auto RustToken = std::min(RunToken([](StringRef S, StringRef D) {
-                     return getToken(S, D);
-                   }),
-                   RunToken([](StringRef S, StringRef D) {
-                     return getToken(S, D);
-                   }));
-  auto CppSplit = std::min(RunSplit([](StringRef S, auto &Out, StringRef D) {
-                    stringextras_test::referenceSplit(S, Out, D);
-                  }),
-                  RunSplit([](StringRef S, auto &Out, StringRef D) {
-                    stringextras_test::referenceSplit(S, Out, D);
-                  }));
-  auto RustSplit = std::min(RunSplit([](StringRef S, auto &Out, StringRef D) {
-                     SplitString(S, Out, D);
-                   }),
-                   RunSplit([](StringRef S, auto &Out, StringRef D) {
-                     SplitString(S, Out, D);
-                   }));
-  double TokenCount = static_cast<double>(Rounds) * TokenCorpus.size();
-  std::printf("benchmark getToken: c++ %.2f ns rust %.2f ns speedup %.2fx\n",
-              CppToken / TokenCount, RustToken / TokenCount,
-              CppToken / RustToken);
-  std::printf("benchmark split: c++ %.2f ns rust %.2f ns speedup %.2fx\n",
-              CppSplit / TokenCount, RustSplit / TokenCount,
-              CppSplit / RustSplit);
+  auto ReportToken = [&](const char *Name,
+                         const std::vector<std::string> &Inputs, auto Ref,
+                         auto Rust) {
+    auto Cpp = std::min(RunToken(Inputs, Ref), RunToken(Inputs, Ref));
+    auto RustNs = std::min(RunToken(Inputs, Rust), RunToken(Inputs, Rust));
+    double Count = static_cast<double>(Rounds) * Inputs.size();
+    std::printf("benchmark %s: c++ %.2f ns rust %.2f ns speedup %.2fx\n", Name,
+                Cpp / Count, RustNs / Count, Cpp / RustNs);
+  };
+  auto ReportSplit = [&](const char *Name,
+                         const std::vector<std::string> &Inputs, auto Ref,
+                         auto Rust) {
+    auto Cpp = std::min(RunSplit(Inputs, Ref), RunSplit(Inputs, Ref));
+    auto RustNs = std::min(RunSplit(Inputs, Rust), RunSplit(Inputs, Rust));
+    double Count = static_cast<double>(Rounds) * Inputs.size();
+    std::printf("benchmark %s: c++ %.2f ns rust %.2f ns speedup %.2fx\n", Name,
+                Cpp / Count, RustNs / Count, Cpp / RustNs);
+  };
+  auto RefToken = [](StringRef S, StringRef D) {
+    return stringextras_test::referenceGetToken(S, D);
+  };
+  auto RustToken = [](StringRef S, StringRef D) { return getToken(S, D); };
+  auto RefSplit = [](StringRef S, auto &Out, StringRef D) {
+    stringextras_test::referenceSplit(S, Out, D);
+  };
+  auto RustSplit = [](StringRef S, auto &Out, StringRef D) {
+    SplitString(S, Out, D);
+  };
+  ReportToken("getToken plain", Corpus, RefToken, RustToken);
+  ReportToken("getToken delimited", TokenCorpus, RefToken, RustToken);
+  ReportSplit("split plain", Corpus, RefSplit, RustSplit);
+  ReportSplit("split delimited", TokenCorpus, RefSplit, RustSplit);
 }
 
 } // namespace
