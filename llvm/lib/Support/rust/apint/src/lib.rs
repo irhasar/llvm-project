@@ -30,7 +30,10 @@ pub unsafe extern "C" fn llvm_stringref_consume_integer_radix(
     words_len: usize,
 ) -> usize {
     let chunk_limit = match radix {
+        2 => 63usize,
+        8 => 21usize,
         10 => 9usize,
+        16 => 15usize,
         36 => 12usize,
         _ => return 0,
     };

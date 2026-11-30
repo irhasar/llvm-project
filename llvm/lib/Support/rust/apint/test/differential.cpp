@@ -85,6 +85,43 @@ bool refConsume(StringRef &Str, APInt &Result, unsigned Radix = 10) {
   return Str.size() == Original.size();
 }
 
+bool refConsumeShift(StringRef &Str, APInt &Result, unsigned Radix) {
+  StringRef Original = Str;
+  if (Original.empty())
+    return true;
+  Str = Str.ltrim('0');
+  if (Str.empty()) {
+    Result = APInt(64, 0);
+    return false;
+  }
+  unsigned Log2Radix = 0;
+  while ((1U << Log2Radix) < Radix)
+    ++Log2Radix;
+  unsigned BitWidth = Log2Radix * Str.size();
+  if (BitWidth < Result.getBitWidth())
+    BitWidth = Result.getBitWidth();
+  else if (BitWidth > Result.getBitWidth())
+    Result = Result.zext(BitWidth);
+  Result = 0;
+  while (!Str.empty()) {
+    unsigned CharVal;
+    if (Str[0] >= '0' && Str[0] <= '9')
+      CharVal = Str[0] - '0';
+    else if (Str[0] >= 'a' && Str[0] <= 'z')
+      CharVal = Str[0] - 'a' + 10;
+    else if (Str[0] >= 'A' && Str[0] <= 'Z')
+      CharVal = Str[0] - 'A' + 10;
+    else
+      break;
+    if (CharVal >= Radix)
+      break;
+    Result <<= Log2Radix;
+    Result += CharVal;
+    Str = Str.substr(1);
+  }
+  return Str.size() == Original.size();
+}
+
 bool checkParse(StringRef Input, size_t &Checks, size_t &Failures,
                 unsigned Radix = 10) {
   StringRef RefRem = Input;
@@ -175,6 +212,21 @@ int main() {
   }
   for (StringRef S : {"", "0", "0000", "abcXYZ", "123abc", "ABC", "!", "-1"})
     checkParse(S, Checks, Failures, 36);
+  const char *PowerDigits[] = {"01", "01234567", "0123456789abcdef"};
+  for (unsigned Radix : {2u, 8u, 16u}) {
+    const char *Alphabet = PowerDigits[Radix == 2 ? 0 : Radix == 8 ? 1 : 2];
+    unsigned Base = Radix;
+    for (unsigned I = 0; I != 200; ++I) {
+      unsigned Len = 1 + I % 300;
+      std::string S;
+      S.reserve(Len + 1);
+      for (unsigned J = 0; J != Len; ++J)
+        S.push_back(Alphabet[Rng() % Base]);
+      if (I % 5 == 0)
+        S.push_back('!');
+      checkParse(StringRef(S), Checks, Failures, Radix);
+    }
+  }
 
   std::printf("apint corpus: %zu checks, %zu mismatches\n", Checks, Failures);
 
@@ -257,6 +309,38 @@ int main() {
     std::printf("benchmark parse36 len=%u: c++ %.2f ns rust %.2f ns speedup "
                 "%.2fx\n",
                 Len, Cpp, Rust, Cpp / Rust);
+  }
+  auto RunParsePower = [](bool Rust, StringRef Input, unsigned Radix) {
+    volatile size_t Sink = 0;
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R != 2000; ++R) {
+      StringRef Rem = Input;
+      APInt Result(64, 0);
+      if (Rust)
+        Rem.consumeInteger(Radix, Result);
+      else
+        refConsumeShift(Rem, Result, Radix);
+      Sink += Rem.size() + Result.getActiveBits();
+    }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count() /
+           2000.0;
+  };
+  const char *PowerAlphabet[] = {"01", "01234567", "0123456789abcdef"};
+  for (unsigned Radix : {2u, 8u, 16u}) {
+    const char *Alphabet = PowerAlphabet[Radix == 2 ? 0 : Radix == 8 ? 1 : 2];
+    for (unsigned Len : {100u, 300u, 512u}) {
+      std::string S;
+      S.reserve(Len);
+      for (unsigned I = 0; I != Len; ++I)
+        S.push_back(Alphabet[Rng() % Radix]);
+      StringRef Input(S);
+      double Cpp = RunParsePower(false, Input, Radix);
+      double Rust = RunParsePower(true, Input, Radix);
+      std::printf("benchmark parsepow r=%u len=%u: c++ %.2f ns rust %.2f ns "
+                  "speedup %.2fx\n",
+                  Radix, Len, Cpp, Rust, Cpp / Rust);
+    }
   }
   return Failures ? 1 : 0;
 }

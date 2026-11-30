@@ -2359,6 +2359,38 @@ with debug symbols stripped only (1,578,640 versus 1,569,920, 0.556%); `.text`
 grows by 8,504 bytes. The stripped Rust archive is 7,502 bytes. Option-off
 preprocessed `StringRef.cpp` remains identical to the phase-34 baseline.
 
+## Thirty-sixth port: APInt power-of-two parsing
+
+`StringRef::consumeInteger` and `getAsInteger` now parse binary, octal, and
+hexadecimal input through the Rust APInt crate as well. Rust consumes up to 63
+binary digits, 21 octal digits, or 15 hexadecimal digits per chunk, multiplies
+the destination limbs by the matching power of the radix, and adds the chunk
+with `u128` carry propagation. The chunk sizes keep every multiplier in a
+`u64`, so the base-10 and base-36 paths keep their previous code shape.
+Leading-zero trimming, width estimation, signs, prefixes, overflow, and all
+other radices stay in C++; invalid input falls back to the existing APInt loop.
+
+The differential corpus is 16,516 checks: random decimal, base-36, binary,
+octal, and hexadecimal strings up to 300 digits, invalid suffixes, leading
+zeros, empty input, mixed case, and the formatting cases, with zero mismatches
+on and off. Five pinned runs on this Zen 4 host:
+
+| Radix | Digits | C++ ns | Rust ns | Speedup |
+|-------|--------|--------|---------|---------|
+| 2 | 100 | 1,013.16 (1,011.34-1,091.47) | 176.56 (167.40-189.74) | 5.82x (5.40-6.05) |
+| 2 | 512 | 8,184.42 (7,995.18-8,685.60) | 734.85 (731.07-745.71) | 11.15x (10.88-11.71) |
+| 8 | 100 | 1,295.32 (1,288.29-1,331.97) | 185.72 (184.53-189.00) | 7.01x (6.85-7.17) |
+| 8 | 512 | 17,919.64 (17,833.47-18,088.86) | 1,079.04 (1,076.58-1,139.04) | 16.64x (15.67-16.77) |
+| 16 | 100 | 1,574.32 (1,468.74-1,596.67) | 200.53 (194.43-207.81) | 7.80x (7.55-8.05) |
+| 16 | 512 | 24,636.70 (24,257.29-28,014.79) | 1,559.12 (1,502.17-2,629.70) | 15.80x (10.65-17.65) |
+
+The differential process takes 2,931.65 ms with 4.12 MiB peak RSS over five
+runs, dominated by the C++ references. The same test binary grows by 4,000
+bytes fully stripped (1,239,408 versus 1,235,408, 0.324%) and by 4,624 bytes
+with debug symbols stripped only (1,582,936 versus 1,578,312, 0.293%); `.text`
+grows by 8,512 bytes. The stripped Rust archive is 7,830 bytes. Option-off
+preprocessed `StringRef.cpp` remains identical to the phase-35 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

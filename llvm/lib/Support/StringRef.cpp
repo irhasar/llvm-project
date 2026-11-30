@@ -715,7 +715,8 @@ bool StringRef::consumeInteger(unsigned Radix, APInt &Result) {
     Result = Result.zext(BitWidth);
 
 #if defined(LLVM_RUST_APINT)
-  if (Radix == 10 || Radix == 36) {
+  if (Radix == 2 || Radix == 8 || Radix == 10 || Radix == 16 ||
+      Radix == 36) {
     SmallVector<uint64_t, 8> Words(Result.getNumWords());
     size_t Consumed = llvm_stringref_consume_integer_radix(
         Str.data(), Str.size(), Radix, Words.data(), Words.size());
