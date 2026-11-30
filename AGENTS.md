@@ -438,9 +438,9 @@ sets larger than eight bytes; small sets use a 16-byte scalar prologue, AVX2,
 then a scalar tail. Keep the prologue: it avoids SIMD setup for short or early
 matches. The phase 9 extension inverts the same masks for `find_first_not_of`
 and checks the final byte scalar before walking AVX2 blocks backwards for
-`find_last_of` and `find_last_not_of`; a 64-byte early hit at the final byte
-does not pay AVX2 setup, while a 64-byte miss uses both AVX2 blocks with no
-31-byte scalar tail. `From` on the last searches is exclusive, so
+`find_last_of` and `find_last_not_of`; a bounded early hit with a 32-64 byte
+searchable prefix does not pay AVX2 setup, while a 64-byte miss uses both AVX2
+blocks with no 31-byte scalar tail. `From` on the last searches is exclusive, so
 `From == 0` returns `npos`. The search cores take `&[u8]` and own the SIMD
 unsafe blocks; the C ABI adapters only convert pointers. The SSE2 case/search
 blocks were removed to meet the linked-size gate; non-AVX2 hosts use the scalar
@@ -465,17 +465,17 @@ corpora and timing loop; only the search function changes. The corpora include
 over 1,011,212 checks on 5,006 inputs, including all byte values, embedded
 NULs, eight character sets (empty, ASCII, NUL, high bytes, and mixed sets), and
 five `From` positions for every search. `test/stable.cpp` runs with the option
-on and off. Five pinned runs: lower 1.10x, upper 1.15x, `find_first_of` 9.64x,
-`find_first_not_of` 26.68x, `find_last_of` 21.17x, and `find_last_not_of`
+on and off. Five pinned runs: lower 1.06x, upper 1.14x, `find_first_of` 9.70x,
+`find_first_not_of` 27.02x, `find_last_of` 21.04x, and `find_last_not_of`
 21.51x on 4 KiB/64 KiB scans. Short 1-64 byte hits are call-bound and measure
-0.3-0.7x; the 64B early rows verify the final-byte scalar check avoids AVX2
-setup, while the 64B miss rows (4.31x and 4.35x) verify both AVX2 blocks run
-without a 31-byte scalar tail. Keep those rows visible. The crate uses
+0.3-0.7x; the 64B early and 63B-prefix rows verify the scalar check avoids
+AVX2 setup, while the 64B miss rows (4.33x and 4.35x) verify both AVX2 blocks
+run without a 31-byte scalar tail. Keep those rows visible. The crate uses
 `opt-level = "s"`; the staged archive is 7,632 bytes and the stripped stable
 binary is 3,872 bytes smaller than the C++ fallback (1,575,264 off, 1,571,392
-on). A full clean `LLVMSupport` build from empty directories, three runs with
-`ninja -j4`, measures C++ 54,554 ms vs Rust 52,691 ms (0.97x wall, 321.89 vs
-322.08 MiB peak RSS), so the clean compile and RSS gates pass. A weak
+on). A full clean `LLVMSupport` build from empty directories, five runs with
+`ninja -j4`, measures C++ 52,830 ms vs Rust 53,182 ms (1.01x wall, 322.04 vs
+322.19 MiB peak RSS), so the clean compile and RSS gates pass. A weak
 `rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
 working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
 build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`

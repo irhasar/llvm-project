@@ -253,11 +253,15 @@ void benchmark(BenchBackend Backend) {
   std::vector<std::string> ShortLastCorpus;
   std::vector<std::string> ShortLast64Corpus;
   std::vector<std::string> ShortLast64MissCorpus;
+  std::vector<std::string> ShortLast63PrefixCorpus;
   {
     std::string Last(64, ' ');
     Last[63] = 'x';
     ShortLast64Corpus.push_back(std::move(Last));
     ShortLast64MissCorpus.emplace_back(64, ' ');
+    std::string Prefix(64, ' ');
+    Prefix[62] = 'x';
+    ShortLast63PrefixCorpus.push_back(std::move(Prefix));
   }
   for (size_t Len : {1, 2, 4, 8, 16, 32, 64}) {
     std::string First(Len, ' ');
@@ -337,6 +341,16 @@ void benchmark(BenchBackend Backend) {
         [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
     std::printf("benchmark find_last_not_of 64B miss: c++ fallback %.2f ns\n",
                 LastNot64Miss);
+    double LastOf63Prefix = TimeFind(ShortLast63PrefixCorpus,
+        [](StringRef S, StringRef C) { return S.find_last_of(C, 63); }, "x");
+    std::printf("benchmark find_last_of 63B prefix early: c++ fallback %.2f ns\n",
+                LastOf63Prefix);
+    double LastNot63Prefix = TimeFind(ShortLast63PrefixCorpus,
+        [](StringRef S, StringRef C) { return S.find_last_not_of(C, 63); },
+        " ");
+    std::printf(
+        "benchmark find_last_not_of 63B prefix early: c++ fallback %.2f ns\n",
+        LastNot63Prefix);
     double FirstNotChar = TimeFind(ShortFirstCorpus,
         [](StringRef S, StringRef) { return S.find_first_not_of(' '); }, " ");
     std::printf("benchmark find_first_not_of char: c++ fallback %.2f ns\n",
@@ -452,6 +466,20 @@ void benchmark(BenchBackend Backend) {
              },
              [](StringRef S, StringRef C) { return S.find_last_not_of(C); },
              ShortLast64MissCorpus, " ");
+  ReportFind("find_last_of 63B prefix early",
+             [](StringRef S, StringRef C) {
+               return ref_find_last_of(S, C, 63);
+             },
+             [](StringRef S, StringRef C) { return S.find_last_of(C, 63); },
+             ShortLast63PrefixCorpus, "x");
+  ReportFind("find_last_not_of 63B prefix early",
+             [](StringRef S, StringRef C) {
+               return ref_find_last_not_of(S, C, 63);
+             },
+             [](StringRef S, StringRef C) {
+               return S.find_last_not_of(C, 63);
+             },
+             ShortLast63PrefixCorpus, " ");
   ReportFind("find_first_not_of char",
              [](StringRef S, StringRef) {
                return ref_find_first_not_of(S, ' ', 0);

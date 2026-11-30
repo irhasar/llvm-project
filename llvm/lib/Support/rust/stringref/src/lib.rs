@@ -299,7 +299,7 @@ fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize 
         return NONE;
     }
     let mut i = end;
-    if end >= 64 {
+    if end >= 32 {
         let last = end - 1;
         if bit_set(&bits, hay[last]) != invert {
             return last;
