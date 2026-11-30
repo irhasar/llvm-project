@@ -117,7 +117,7 @@ UnsignedDivisionByConstantInfo::get(const APInt &D, unsigned LeadingZeros,
   assert(D.getBitWidth() > 1 && "Does not work at smaller bitwidths.");
 
 #ifdef LLVM_RUST_DIVISION
-  if (D.getBitWidth() <= 64 && LeadingZeros == 0) {
+  if (D.getBitWidth() <= 64 && LeadingZeros < D.getBitWidth()) {
     LLVMRustUnsignedDivisionInfo Out;
     llvm_division_unsigned(D.getZExtValue(), D.getBitWidth(), LeadingZeros,
                            AllowEvenDivisorOptimization, AllowWidenOptimization,

@@ -160,10 +160,16 @@ int main() {
         Bits &= (1ull << W) - 1;
       if (Bits <= 1)
         Bits += 2;
-      unsigned Leading = 0;
+      unsigned Leading = I % W;
       bool AllowEven = (I & 1) != 0;
       bool AllowWiden = (I & 2) != 0;
       APInt D(W, Bits);
+      APInt AllOnes = APInt::getLowBitsSet(W, W - Leading);
+      APInt NC = AllOnes - (AllOnes + 1 - D).urem(D);
+      if (NC.isZero())
+        continue;
+      if (AllowEven && Leading + D.countr_zero() >= W)
+        continue;
       auto Ref = refUnsigned(D, Leading, AllowEven, AllowWiden);
       auto Got = UnsignedDivisionByConstantInfo::get(D, Leading, AllowEven,
                                                     AllowWiden);
@@ -273,6 +279,39 @@ int main() {
     double Cpp = RunUnsignedWiden(false, W, Values);
     double Rust = RunUnsignedWiden(true, W, Values);
     std::printf("benchmark unsigned widen W=%u: c++ %.2f ns rust %.2f ns "
+                "speedup %.2fx\n",
+                W, Cpp, Rust, Cpp / Rust);
+  }
+  auto RunUnsignedLeading = [](bool Rust, unsigned W, unsigned Leading,
+                                 const std::vector<uint64_t> &Values) {
+    volatile uint64_t Sink = 0;
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R != 200; ++R)
+      for (uint64_t V : Values) {
+        APInt D(W, V);
+        auto Info = Rust ? UnsignedDivisionByConstantInfo::get(D, Leading)
+                         : refUnsigned(D, Leading, true, false);
+        Sink += Info.Magic.getZExtValue();
+        Sink += Info.PostShift + Info.IsAdd + Info.PreShift;
+      }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count() /
+           (200.0 * Values.size());
+  };
+  for (unsigned W : {32u, 64u}) {
+    unsigned Leading = W / 4;
+    std::vector<uint64_t> Values;
+    for (unsigned I = 0; I != 128; ++I) {
+      uint64_t V = Rng();
+      if (W < 64)
+        V &= (1ull << W) - 1;
+      if (V <= 1)
+        V += 2;
+      Values.push_back(V);
+    }
+    double Cpp = RunUnsignedLeading(false, W, Leading, Values);
+    double Rust = RunUnsignedLeading(true, W, Leading, Values);
+    std::printf("benchmark unsigned leading W=%u: c++ %.2f ns rust %.2f ns "
                 "speedup %.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
   }

@@ -123,7 +123,8 @@ fn unsigned_get(
     };
     let signed_min = 1u64 << (width - 1);
     let signed_max = signed_min - 1;
-    let nc = all_ones.wrapping_sub(all_ones.wrapping_add(1).wrapping_sub(d) % d) & mask;
+    let diff = all_ones.wrapping_add(1).wrapping_sub(d) & mask;
+    let nc = all_ones.wrapping_sub(diff % d) & mask;
     if nc == 0 {
         return None;
     }
