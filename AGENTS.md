@@ -497,9 +497,9 @@ runs; `count` is 3.8-329x on the 64 KiB miss/hit rows; integer parsing is
 16-18x on 64 KiB zero runs; the integer-valued `getAsDouble` fast path is
 6.1-9.4x (64 KiB zeros 8.14x, small integers 8.86x, `1.23e2` 9.42x) with
 APFloat fallback for non-integers; APInt `toString` is 5.4-13.5x for base 10
-and 7.7-11.7x for base 36 from 128 to 4096 bits, parsing is 33-176x for base
-10, 47-334x for base 36, and 5.8-16.8x for base 2/8/16 at 100-512 digits;
-signed division magic is 5.8-6.2x for widths 3-64,
+and 7.7-11.7x for base 36 from 128 to 4096 bits, `fromString` is 298-519x,
+parsing is 33-176x for base 10, 47-334x for base 36, and 5.8-16.8x for base
+2/8/16 at 100-512 digits; signed division magic is 5.8-6.2x for widths 3-64,
 unsigned magic is 10.0-11.2x for widths 2-64, widened unsigned is 10.1-10.9x,
 and nonzero-leading-zero unsigned is 6.5-6.9x.
 The search benchmarks use `--bench=find`,

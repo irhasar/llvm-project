@@ -32,6 +32,9 @@
 extern "C" size_t llvm_apint_to_string_radix(const uint64_t *, size_t, unsigned,
                                              unsigned, unsigned, char *,
                                              size_t);
+extern "C" size_t llvm_stringref_consume_integer_radix(const char *, size_t,
+                                                      unsigned, uint64_t *,
+                                                      size_t);
 #endif
 
 using namespace llvm;
@@ -2177,6 +2180,23 @@ void APInt::fromString(unsigned numbits, StringRef str, uint8_t radix) {
     U.VAL = 0;
   else
     U.pVal = getClearedMemory(getNumWords());
+
+#if defined(LLVM_RUST_APINT)
+  if (radix == 2 || radix == 8 || radix == 10 || radix == 16 || radix == 36) {
+    SmallVector<uint64_t, 8> Words(getNumWords());
+    size_t Consumed = llvm_stringref_consume_integer_radix(
+        p, slen, radix, Words.data(), Words.size());
+    if (Consumed == slen) {
+      if (isSingleWord())
+        U.VAL = Words[0];
+      else
+        std::copy(Words.begin(), Words.end(), U.pVal);
+      if (isNeg)
+        negate();
+      return;
+    }
+  }
+#endif
 
   // Figure out if we can shift instead of multiply
   unsigned shift = (radix == 16 ? 4 : radix == 8 ? 3 : radix == 2 ? 1 : 0);

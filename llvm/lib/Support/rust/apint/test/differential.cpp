@@ -144,6 +144,25 @@ bool checkParse(StringRef Input, size_t &Checks, size_t &Failures,
   return true;
 }
 
+bool checkFromString(StringRef Input, unsigned Radix, size_t &Checks,
+                     size_t &Failures) {
+  constexpr unsigned W = 2048;
+  StringRef RefRem = Input;
+  APInt Ref(W, 0);
+  refConsume(RefRem, Ref, Radix);
+  Ref = Ref.zext(W);
+  APInt Got(W, Input, Radix);
+  ++Checks;
+  if (Ref != Got) {
+    ++Failures;
+    if (Failures <= 5)
+      std::printf("FAIL fromString R=%u '%.*s'\n", Radix, (int)Input.size(),
+                  Input.data());
+    return false;
+  }
+  return true;
+}
+
 bool check(const APInt &V, bool Signed, bool Separators, size_t &Checks,
            size_t &Failures, unsigned Radix = 10, bool Upper = false) {
   SmallVector<char, 256> Ref;
@@ -228,6 +247,25 @@ int main() {
     }
   }
 
+  for (unsigned Radix : {2u, 8u, 10u, 16u, 36u}) {
+    const char *Alphabet = PowerDigits[Radix == 2 ? 0 : Radix == 8 ? 1 :
+                                      Radix == 16 ? 2 : 0];
+    for (unsigned I = 0; I != 100; ++I) {
+      unsigned Len = 1 + I % 300;
+      std::string S;
+      S.reserve(Len);
+      for (unsigned J = 0; J != Len; ++J) {
+        unsigned D = Rng() % Radix;
+        if (Radix == 10)
+          S.push_back('0' + D);
+        else if (Radix == 36)
+          S.push_back(Base36Digits[D]);
+        else
+          S.push_back(Alphabet[D]);
+      }
+      checkFromString(StringRef(S), Radix, Checks, Failures);
+    }
+  }
   std::printf("apint corpus: %zu checks, %zu mismatches\n", Checks, Failures);
 
   auto Run = [](bool Rust, const APInt &V, bool Separators,
@@ -353,6 +391,42 @@ int main() {
     std::printf("benchmark apint W=%u: c++ %.2f ns rust %.2f ns speedup "
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
+  }
+  auto RunFromString = [](bool Rust, StringRef Input, unsigned Radix,
+                          unsigned W) {
+    volatile size_t Sink = 0;
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R != 1000; ++R) {
+      if (Rust) {
+        APInt V(W, Input, Radix);
+        Sink += V.getActiveBits();
+      } else {
+        StringRef Rem = Input;
+        APInt V(W, 0);
+        refConsume(Rem, V, Radix);
+        Sink += Rem.size() + V.getActiveBits();
+      }
+    }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count() /
+           1000.0;
+  };
+  for (unsigned Radix : {10u, 36u, 16u}) {
+    const char *Alphabet = Radix == 10 ? "0123456789" :
+                           Radix == 36 ? Base36Digits :
+                           "0123456789abcdef";
+    for (unsigned Len : {100u, 300u, 512u}) {
+      std::string S;
+      S.reserve(Len);
+      for (unsigned I = 0; I != Len; ++I)
+        S.push_back(Alphabet[Rng() % Radix]);
+      StringRef Input(S);
+      double Cpp = RunFromString(false, Input, Radix, 4096);
+      double Rust = RunFromString(true, Input, Radix, 4096);
+      std::printf("benchmark fromString r=%u len=%u: c++ %.2f ns rust %.2f "
+                  "ns speedup %.2fx\n",
+                  Radix, Len, Cpp, Rust, Cpp / Rust);
+    }
   }
   return Failures ? 1 : 0;
 }

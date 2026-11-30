@@ -2418,6 +2418,34 @@ versus 1,578,344, 0.293%); `.text` grows by 8,512 bytes. The stripped Rust
 archive is 7,830 bytes. Option-off preprocessed `APInt.cpp` remains identical
 to the phase-36 baseline.
 
+## Thirty-eighth port: APInt fromString
+
+The `APInt(unsigned, StringRef, radix)` constructor now parses through Rust for
+radices 2, 8, 10, 16, and 36. C++ keeps the sign, width assertions, single-word
+assignment, two's-complement negation, and invalid-character fallback. Rust
+writes the parsed limbs into a caller-owned buffer, so the constructor avoids
+the per-digit `APInt` multiply that the old fixed-width loop performed.
+
+The differential corpus is 20,616 checks: 500 constructor cases across all
+five radices plus the existing parse, format, and large-width cases, with zero
+mismatches on and off. Five pinned runs on this Zen 4 host:
+
+| Radix | Digits | C++ ns | Rust ns | Speedup |
+|-------|--------|--------|---------|---------|
+| 10 | 100 | 213,167.71 (212,784.78-233,058.30) | 720.71 (707.39-725.49) | 298.17x (293.61-323.37) |
+| 10 | 512 | 1,184,740.26 (1,161,640.07-1,208,909.86) | 3,238.73 (3,190.49-3,291.41) | 360.64x (355.00-373.54) |
+| 36 | 100 | 226,518.53 (223,541.02-226,981.24) | 587.44 (579.00-598.72) | 380.55x (378.34-387.13) |
+| 36 | 512 | 1,206,229.60 (1,199,399.77-1,273,435.10) | 2,628.21 (2,617.73-2,715.70) | 460.79x (441.65-484.53) |
+| 16 | 100 | 222,301.94 (217,623.75-237,675.64) | 510.38 (500.80-515.17) | 433.76x (432.32-474.59) |
+| 16 | 512 | 1,204,997.23 (1,172,702.19-1,230,170.66) | 2,317.40 (2,314.84-2,419.90) | 519.32x (488.77-530.84) |
+
+The differential process takes 11,743.23 ms with 4.12 MiB peak RSS over five
+runs, dominated by the C++ reference. The same test binary grows by 4,000
+bytes fully stripped (1,243,504 versus 1,239,504, 0.323%) and by 4,696 bytes
+with debug symbols stripped only (1,587,208 versus 1,582,512, 0.297%); `.text`
+grows by 8,536 bytes. The stripped Rust archive is 7,830 bytes. Option-off
+preprocessed `APInt.cpp` remains identical to the phase-37 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the
