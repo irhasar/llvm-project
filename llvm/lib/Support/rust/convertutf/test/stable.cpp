@@ -274,6 +274,59 @@ void testHelpers() {
   CHECK(getNumBytesForUTF8(0xFF) == 6);
 }
 
+void testLargeASCII() {
+  constexpr size_t N = 1024;
+  UTF16 W[N];
+  UTF32 U[N];
+  for (size_t I = 0; I != N; ++I) {
+    W[I] = 'a';
+    U[I] = 'a';
+  }
+
+  UTF32 To32[N] = {};
+  const UTF16 *P = W;
+  UTF32 *T = To32;
+  CHECK(ConvertUTF16toUTF32(&P, W + N, &T, To32 + N, strictConversion) ==
+        conversionOK);
+  CHECK(P == W + N);
+  CHECK(T == To32 + N);
+  for (size_t I = 0; I != N; ++I)
+    CHECK(To32[I] == 'a');
+
+  UTF16 To16[N] = {};
+  const UTF32 *Q = U;
+  UTF16 *S = To16;
+  CHECK(ConvertUTF32toUTF16(&Q, U + N, &S, To16 + N, strictConversion) ==
+        conversionOK);
+  CHECK(Q == U + N);
+  CHECK(S == To16 + N);
+  for (size_t I = 0; I != N; ++I)
+    CHECK(To16[I] == 'a');
+
+  P = W;
+  T = To32;
+  CHECK(ConvertUTF16toUTF32(&P, W + N, &T, To32 + N - 1, strictConversion) ==
+        targetExhausted);
+  CHECK(P == W + N - 1);
+  CHECK(T == To32 + N - 1);
+
+  W[700] = 0x20AC;
+  P = W;
+  T = To32;
+  CHECK(ConvertUTF16toUTF32(&P, W + N, &T, To32 + N, strictConversion) ==
+        conversionOK);
+  CHECK(To32[700] == 0x20AC);
+  CHECK(To32[701] == 'a');
+
+  U[700] = 0x20AC;
+  Q = U;
+  S = To16;
+  CHECK(ConvertUTF32toUTF16(&Q, U + N, &S, To16 + N, strictConversion) ==
+        conversionOK);
+  CHECK(To16[700] == 0x20AC);
+  CHECK(To16[701] == 'a');
+}
+
 } // namespace
 
 int main() {
@@ -282,6 +335,7 @@ int main() {
   testUTF16AndUTF32ToUTF8();
   testErrors();
   testHelpers();
+  testLargeASCII();
   if (Failures) {
     std::printf("%d failures\n", Failures);
     return 1;

@@ -35,13 +35,31 @@ unsigned llvm_convertutf_utf32_to_utf8(const UTF32 **, const UTF32 *, UTF8 **,
                                        UTF8 *, unsigned);
 unsigned llvm_convertutf_utf16_to_utf32(const UTF16 **, const UTF16 *, UTF32 **,
                                         UTF32 *, unsigned);
+unsigned llvm_convertutf_utf16_to_utf32_large(const UTF16 **, const UTF16 *,
+                                              UTF32 **, UTF32 *, unsigned);
 unsigned llvm_convertutf_utf32_to_utf16(const UTF32 **, const UTF32 *, UTF16 **,
                                         UTF16 *, unsigned);
+unsigned llvm_convertutf_utf32_to_utf16_large(const UTF32 **, const UTF32 *,
+                                              UTF16 **, UTF16 *, unsigned);
 unsigned char llvm_convertutf_is_legal_utf8_string(const UTF8 **, const UTF8 *);
 unsigned char llvm_convertutf_is_legal_utf8_sequence(const UTF8 *, const UTF8 *);
 unsigned llvm_convertutf_get_utf8_sequence_size(const UTF8 *, const UTF8 *);
 unsigned llvm_convertutf_find_maximal_subpart(const UTF8 *, const UTF8 *);
 unsigned llvm_convertutf_get_num_bytes_for_utf8(unsigned char);
+}
+
+unsigned rustConvertUTF16toUTF32(const UTF16 **S, const UTF16 *SE, UTF32 **T,
+                                UTF32 *TE) {
+  if (SE - *S >= 256)
+    return llvm_convertutf_utf16_to_utf32_large(S, SE, T, TE, 0);
+  return llvm_convertutf_utf16_to_utf32(S, SE, T, TE, 0);
+}
+
+unsigned rustConvertUTF32toUTF16(const UTF32 **S, const UTF32 *SE, UTF16 **T,
+                                UTF16 *TE) {
+  if (SE - *S >= 256)
+    return llvm_convertutf_utf32_to_utf16_large(S, SE, T, TE, 0);
+  return llvm_convertutf_utf32_to_utf16(S, SE, T, TE, 0);
 }
 
 namespace {
@@ -535,14 +553,14 @@ void benchmark() {
         ConvertUTF16toUTF32(S, SE, T, TE, strictConversion);
       },
       [](const UTF16 **S, const UTF16 *SE, UTF32 **T, UTF32 *TE) {
-        llvm_convertutf_utf16_to_utf32(S, SE, T, TE, 0);
+        rustConvertUTF16toUTF32(S, SE, T, TE);
       });
     benchOne<UTF16, UTF32>("u16->u32 mixed", M16, M16.size() + 4,
       [](const UTF16 **S, const UTF16 *SE, UTF32 **T, UTF32 *TE) {
         ConvertUTF16toUTF32(S, SE, T, TE, strictConversion);
       },
       [](const UTF16 **S, const UTF16 *SE, UTF32 **T, UTF32 *TE) {
-        llvm_convertutf_utf16_to_utf32(S, SE, T, TE, 0);
+        rustConvertUTF16toUTF32(S, SE, T, TE);
       });
 
     benchOne<UTF32, UTF16>("u32->u16 ascii", A32, A32.size() * 2 + 4,
@@ -550,14 +568,14 @@ void benchmark() {
         ConvertUTF32toUTF16(S, SE, T, TE, strictConversion);
       },
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
-        llvm_convertutf_utf32_to_utf16(S, SE, T, TE, 0);
+        rustConvertUTF32toUTF16(S, SE, T, TE);
       });
     benchOne<UTF32, UTF16>("u32->u16 mixed", M32, M32.size() * 2 + 4,
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
         ConvertUTF32toUTF16(S, SE, T, TE, strictConversion);
       },
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
-        llvm_convertutf_utf32_to_utf16(S, SE, T, TE, 0);
+        rustConvertUTF32toUTF16(S, SE, T, TE);
       });
     // Mixed input has 5 UTF-16 units per 4 code points; give the converter
     // exactly that much room so it cannot take the guaranteed-capacity path.
@@ -567,7 +585,7 @@ void benchmark() {
         ConvertUTF32toUTF16(S, SE, T, TE, strictConversion);
       },
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
-        llvm_convertutf_utf32_to_utf16(S, SE, T, TE, 0);
+        rustConvertUTF32toUTF16(S, SE, T, TE);
       });
 
     const UTF8 *SA = A8.data();
