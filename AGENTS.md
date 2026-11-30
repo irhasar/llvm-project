@@ -145,8 +145,9 @@ correctness-gated by `cargo test --workspace` and `tests/differential.sh`.
   `acquire`/`acq_rel`; both require an explicit alignment. Encode them with
   bitcode codes 41/45 and keep the non-atomic 20/44 paths unchanged.
 - `atomicrmw` syntax is `atomicrmw [volatile] <op> <ptrty> <ptr>, <valty>
-  <val> [syncscope(...)] <ordering>, align N`; it rejects `unordered`,
-  `not_atomic`, and missing alignment. Bitcode code 59 is `[ptr, val, op,
+  <val> [syncscope(...)] <ordering>, align N`; it rejects `unordered` and
+  `not_atomic`. When alignment is omitted, use the value type's store size,
+  matching LLVM's assembler. Bitcode code 59 is `[ptr, val, op,
   volatile, ordering, syncscope, align]` with LLVM's variable `pushValueAndType`
   encoding; operation codes are LLVM 19 `RMW_*` values 0..16.
 - `cmpxchg` syntax is `cmpxchg [weak] [volatile] <ptrty> <ptr>, <ty> <cmp>,
