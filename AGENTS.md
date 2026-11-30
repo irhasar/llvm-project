@@ -661,6 +661,10 @@ python3 llvm/utils/rust-migration/bench_metrics.py \
 `size`/`nm` report final linked and section sizes. A large static Rust archive
 is not the same as a large linked binary; report both.
 
+- APInt and DIVISION are documented size-gate exceptions: APInt's 256 KiB
+  hexadecimal table costs 274,336 linked bytes and DIVISION costs 4,032 bytes.
+  Both remain opt-in and are not gate-clearing defaults.
+
 - The crates link as a plain static archive, so the differential test can be
   built without CMake:
   `g++ -O3 test/differential.cpp -Ltarget/release -lllvm_sha256 -o /tmp/diff`

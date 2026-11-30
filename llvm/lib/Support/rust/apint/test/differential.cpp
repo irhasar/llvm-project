@@ -235,6 +235,20 @@ int main() {
       check(V, false, true, Checks, Failures, 16, true);
     }
   }
+  {
+    APInt V(65536, 1);
+    V.setBit(65534);
+    SmallVector<char, 64> Got;
+    SmallVector<char, 64> Want;
+    V.toString(Got, 10, false, false, false, false);
+    refToString(V, Want, false, false, 10, false);
+    ++Checks;
+    if (Got != Want) {
+      ++Failures;
+      std::printf("FAIL max-width decimal boundary got=%zu want=%zu\n",
+                  Got.size(), Want.size());
+    }
+  }
   for (unsigned I = 0; I != 1000; ++I) {
     unsigned Len = 1 + I % 300;
     std::string S;
@@ -299,11 +313,11 @@ int main() {
   }
   std::printf("apint corpus: %zu checks, %zu mismatches\n", Checks, Failures);
 
-  auto Run = [](bool Rust, const APInt &V, bool Separators,
-               unsigned Radix = 10, bool Upper = false) {
+  auto RunN = [](bool Rust, const APInt &V, bool Separators, unsigned Radix,
+                 bool Upper, unsigned Iterations) {
     volatile size_t Sink = 0;
     auto Start = std::chrono::steady_clock::now();
-    for (int R = 0; R != 2000; ++R) {
+    for (unsigned R = 0; R != Iterations; ++R) {
       SmallVector<char, 256> Str;
       if (Rust)
         V.toString(Str, Radix, false, false, Upper, Separators);
@@ -313,7 +327,11 @@ int main() {
     }
     auto End = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::nano>(End - Start).count() /
-           2000.0;
+           Iterations;
+  };
+  auto Run = [&](bool Rust, const APInt &V, bool Separators,
+                 unsigned Radix = 10, bool Upper = false) {
+    return RunN(Rust, V, Separators, Radix, Upper, 2000);
   };
   for (unsigned W : {128u, 256u, 512u}) {
     unsigned N = APInt::getNumWords(W);
@@ -321,24 +339,8 @@ int main() {
     for (auto &Word : Words)
       Word = Rng();
     APInt V(W, ArrayRef<uint64_t>(Words));
-    auto RunLarge = [](bool Rust, const APInt &Value) {
-      volatile size_t Sink = 0;
-      auto Start = std::chrono::steady_clock::now();
-      unsigned Iters = Value.getBitWidth() >= 65536 ? 10 : 100;
-      for (unsigned R = 0; R != Iters; ++R) {
-        SmallVector<char, 256> Str;
-        if (Rust)
-          Value.toString(Str, 10, false, false, false, false);
-        else
-          refToString(Value, Str, false, false, 10, false);
-        Sink += Str.size();
-      }
-      auto End = std::chrono::steady_clock::now();
-      return std::chrono::duration<double, std::nano>(End - Start).count() /
-             Iters;
-    };
-    double Cpp = W >= 8192 ? RunLarge(false, V) : Run(false, V, false);
-    double Rust = W >= 8192 ? RunLarge(true, V) : Run(true, V, false);
+    double Cpp = Run(false, V, false);
+    double Rust = Run(true, V, false);
     std::printf("benchmark apint W=%u: c++ %.2f ns rust %.2f ns speedup "
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
@@ -538,8 +540,9 @@ int main() {
     for (auto &Word : Words)
       Word = Rng();
     APInt V(W, ArrayRef<uint64_t>(Words));
-    double Cpp = Run(false, V, false);
-    double Rust = Run(true, V, false);
+    unsigned Iterations = W >= 65536 ? 10 : 100;
+    double Cpp = RunN(false, V, false, 10, false, Iterations);
+    double Rust = RunN(true, V, false, 10, false, Iterations);
     std::printf("benchmark apint W=%u: c++ %.2f ns rust %.2f ns speedup "
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);

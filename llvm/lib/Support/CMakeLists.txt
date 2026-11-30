@@ -1182,7 +1182,7 @@ set_property(TARGET LLVMSupport PROPERTY LLVM_SYSTEM_LIBS "${llvm_system_libs}")
 foreach(rust_port SIPHASH CRC MD5 SHA1 SHA256 BASE64 CONVERTUTF CONVERTEBCDIC
                   XXHASH RUSTDEMANGLE DLANG NATIVEFORMATTING UNICODE
                   STRINGEXTRAS LINEITERATOR LEB128 ALLOCTOKEN STRINGREF
-                  DIVISION)
+                  DIVISION APINT)
   if(LLVM_ENABLE_RUST_${rust_port})
     if(rust_port STREQUAL "DLANG")
       set(rust_port_lower "dlangdemangle")

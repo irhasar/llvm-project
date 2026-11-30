@@ -755,6 +755,7 @@ fn scalar_dp(
     if ptr.is_null() {
         unsafe { abort() };
     }
+    unsafe { ptr.write_bytes(0, count) };
     let row = unsafe { core::slice::from_raw_parts_mut(ptr, count) };
     let result = scalar_rows(
         pattern,
@@ -1050,12 +1051,12 @@ fn consume_unsigned_scalar(data: &[u8], radix: u32, result: &mut u64) -> (bool, 
         let (mul, overflow_mul) = result.overflowing_mul(radix as u64);
         let (add, overflow_add) = mul.overflowing_add(value as u64);
         *result = add;
-        if overflow_mul || overflow_add {
-            return (true, 0);
-        }
         consumed += 1;
+        if overflow_mul || overflow_add {
+            return (true, consumed);
+        }
     }
-    (consumed == 0, consumed)
+    (false, consumed)
 }
 
 fn consume_unsigned_raw(data: &[u8], radix: u32, result: &mut u64) -> (bool, usize) {
@@ -1108,12 +1109,9 @@ fn consume_unsigned_raw(data: &[u8], radix: u32, result: &mut u64) -> (bool, usi
             consumed += chunk_len;
         }
     }
-    let (failed, tail) = consume_unsigned_scalar(&data[consumed..], radix, result);
-    if failed {
-        if consumed == 0 {
-            return (true, 0);
-        }
-        return (false, consumed);
+    let (overflow, tail) = consume_unsigned_scalar(&data[consumed..], radix, result);
+    if overflow {
+        return (true, 0);
     }
     (consumed + tail == 0, consumed + tail)
 }
@@ -1252,17 +1250,12 @@ fn find_insensitive_char_core(hay: &[u8], from: usize, c: u8) -> usize {
     }
     let lower = lower_byte(c);
     let upper = c.to_ascii_uppercase();
-    let a = find_byte_core(hay, from, lower);
-    if lower == upper {
-        return a;
+    for (offset, &byte) in hay[from..].iter().enumerate() {
+        if byte == lower || byte == upper {
+            return from + offset;
+        }
     }
-    let b = find_byte_core(hay, from, upper);
-    match (a, b) {
-        (NONE, NONE) => NONE,
-        (NONE, _) => b,
-        (_, NONE) => a,
-        _ => a.min(b),
-    }
+    NONE
 }
 
 #[inline]

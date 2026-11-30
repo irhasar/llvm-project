@@ -275,7 +275,8 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
     const LOWER: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     const UPPER: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let digits = if upper != 0 { UPPER } else { LOWER };
-    let mut storage = core::mem::MaybeUninit::<[u8; 16384]>::uninit();
+    const SCRATCH_LEN: usize = 32768;
+    let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
     let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
     loop {
@@ -290,6 +291,9 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
                 nonzero = true;
             }
         }
+        if len + CHUNK > SCRATCH_LEN {
+            return 0;
+        }
         let mut v = rem;
         for _ in 0..CHUNK {
             *reversed_ptr.add(len) = digits[(v % RADIX as u64) as usize];
@@ -298,9 +302,6 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
         }
         if !nonzero {
             break;
-        }
-        if len > 32000 {
-            return 0;
         }
     }
     let reversed = core::slice::from_raw_parts_mut(reversed_ptr, len);
@@ -346,5 +347,26 @@ mod tests {
             llvm_apint_to_string_radix(words.as_ptr(), 32, 10, 1, 0, out.as_mut_ptr(), out.len())
         };
         assert!(n > 0);
+    }
+
+    #[test]
+    fn max_width_decimal_fits_scratch() {
+        let mut words = [0u64; MAX_WORDS];
+        words[0] = 1;
+        words[MAX_WORDS - 1] = 1u64 << 62;
+        let mut out = [0u8; 20000];
+        let n = unsafe {
+            llvm_apint_to_string_radix(
+                words.as_ptr(),
+                MAX_WORDS,
+                10,
+                1,
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n > 19000);
+        assert!(n < out.len());
     }
 }

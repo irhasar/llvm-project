@@ -575,6 +575,19 @@ void testInsensitiveFind(Counts &C) {
                       HayLen, NeedleLen, Got, Want);
       }
     }
+    {
+      std::string Dense(65536, 'a');
+      StringRef Hay(Dense);
+      ++C.Checks;
+      size_t Got = Hay.find_insensitive("ab", 0);
+      size_t Want = ref_find_insensitive(Hay, "ab", 0);
+      if (Got != Want) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL find_insensitive dense near miss got=%zu want=%zu\n",
+                      Got, Want);
+      }
+    }
   }
 }
 
@@ -804,6 +817,21 @@ void testParseInteger(Counts &C) {
       if (C.Failures <= 10)
         std::printf("FAIL autosense len=%zu\n", Len);
     }
+    for (auto [Input, Radix] :
+         {std::pair<StringRef, unsigned>("18446744073709551617", 10),
+          std::pair<StringRef, unsigned>("18446744073709551616", 10),
+          std::pair<StringRef, unsigned>("10000000000000000", 16)}) {
+      StringRef RefA(Input), GotA(Input);
+      unsigned long long RefU = 0, GotU = 0;
+      bool RefFail = ref_consume_unsigned(RefA, Radix, RefU);
+      bool GotFail = consumeUnsignedInteger(GotA, Radix, GotU);
+      ++C.Checks;
+      if (RefFail != GotFail || RefA != GotA || (!RefFail && RefU != GotU)) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL consume_unsigned overflow radix=%u\n", Radix);
+      }
+    }
   }
 }
 
@@ -940,6 +968,7 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
   std::vector<std::string> InsCharHit64K;
   std::vector<std::string> RInsCharHit64K;
   std::vector<std::string> Ins2Miss64K;
+  std::vector<std::string> InsDenseMiss64K;
   std::vector<std::string> Ins2Hit64K;
   std::vector<std::string> Ins16Miss64K;
   std::vector<std::string> Ins16Hit64K;
@@ -950,6 +979,7 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
   {
     InsCharMiss64K.emplace_back(65536, 'a');
     Ins2Miss64K.emplace_back(65536, 'a');
+    InsDenseMiss64K.emplace_back(65536, 'a');
     Ins16Miss64K.emplace_back(65536, 'a');
     RIns2Miss64K.emplace_back(65536, 'a');
     RIns16Miss64K.emplace_back(65536, 'a');
@@ -1086,109 +1116,17 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
     return Ns / (double(Rounds) * Set.size());
   };
 
-  if constexpr (!HasRustBackend) {
-    auto ReportFallback = [&](const char *Name, auto Fn) {
-      double Ns = Time(Fn);
-      std::printf("benchmark %s: c++ fallback %.2f ns\n", Name, Ns);
-    };
-    ReportFallback("lower", [](StringRef S) { return S.lower(); });
-    ReportFallback("upper", [](StringRef S) { return S.upper(); });
-    double FirstOf = TimeFind(FindCorpus,
-        [](StringRef S, StringRef C) { return S.find_first_of(C, 0); },
-        " ,;");
-    std::printf("benchmark find_first_of: c++ fallback %.2f ns\n", FirstOf);
-    double FirstNot = TimeFind(TrimCorpus,
-        [](StringRef S, StringRef C) { return S.find_first_not_of(C); }, " ");
-    std::printf("benchmark find_first_not_of: c++ fallback %.2f ns\n",
-                FirstNot);
-    double LastOf = TimeFind(TrimCorpus,
-        [](StringRef S, StringRef C) { return S.find_last_of(C); }, "x");
-    std::printf("benchmark find_last_of: c++ fallback %.2f ns\n", LastOf);
-    double LastNot = TimeFind(TrimCorpus,
-        [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
-    std::printf("benchmark find_last_not_of: c++ fallback %.2f ns\n",
-                LastNot);
-    double FirstOfEarly = TimeFind(ShortFirstCorpus,
-        [](StringRef S, StringRef C) { return S.find_first_of(C, 0); }, "x");
-    std::printf("benchmark find_first_of early: c++ fallback %.2f ns\n",
-                FirstOfEarly);
-    double FirstNotEarly = TimeFind(ShortFirstCorpus,
-        [](StringRef S, StringRef C) { return S.find_first_not_of(C); }, " ");
-    std::printf("benchmark find_first_not_of early: c++ fallback %.2f ns\n",
-                FirstNotEarly);
-    double LastOfEarly = TimeFind(ShortLastCorpus,
-        [](StringRef S, StringRef C) { return S.find_last_of(C); }, "x");
-    std::printf("benchmark find_last_of early: c++ fallback %.2f ns\n",
-                LastOfEarly);
-    double LastNotEarly = TimeFind(ShortLastCorpus,
-        [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
-    std::printf("benchmark find_last_not_of early: c++ fallback %.2f ns\n",
-                LastNotEarly);
-    double LastOf64 = TimeFind(ShortLast64Corpus,
-        [](StringRef S, StringRef C) { return S.find_last_of(C); }, "x");
-    std::printf("benchmark find_last_of 64B early: c++ fallback %.2f ns\n",
-                LastOf64);
-    double LastNot64 = TimeFind(ShortLast64Corpus,
-        [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
-    std::printf("benchmark find_last_not_of 64B early: c++ fallback %.2f ns\n",
-                LastNot64);
-    double LastOf64Miss = TimeFind(ShortLast64MissCorpus,
-        [](StringRef S, StringRef C) { return S.find_last_of(C); }, "x");
-    std::printf("benchmark find_last_of 64B miss: c++ fallback %.2f ns\n",
-                LastOf64Miss);
-    double LastNot64Miss = TimeFind(ShortLast64MissCorpus,
-        [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
-    std::printf("benchmark find_last_not_of 64B miss: c++ fallback %.2f ns\n",
-                LastNot64Miss);
-    double LastOf63Prefix = TimeFind(ShortLast63PrefixCorpus,
-        [](StringRef S, StringRef C) { return S.find_last_of(C, 63); }, "x");
-    std::printf("benchmark find_last_of 63B prefix early: c++ fallback %.2f ns\n",
-                LastOf63Prefix);
-    double LastNot63Prefix = TimeFind(ShortLast63PrefixCorpus,
-        [](StringRef S, StringRef C) { return S.find_last_not_of(C, 63); },
-        " ");
-    std::printf(
-        "benchmark find_last_not_of 63B prefix early: c++ fallback %.2f ns\n",
-        LastNot63Prefix);
-    double LastOf32To63Miss = TimeFind(ShortLast32To63MissCorpus,
-        [](StringRef S, StringRef C) { return S.find_last_of(C); }, "x");
-    std::printf("benchmark find_last_of 32-63B miss: c++ fallback %.2f ns\n",
-                LastOf32To63Miss);
-    double LastNot32To63Miss = TimeFind(ShortLast32To63MissCorpus,
-        [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
-    std::printf(
-        "benchmark find_last_not_of 32-63B miss: c++ fallback %.2f ns\n",
-        LastNot32To63Miss);
-    double FirstNotChar = TimeFind(ShortFirstCorpus,
-        [](StringRef S, StringRef) { return S.find_first_not_of(' '); }, " ");
-    std::printf("benchmark find_first_not_of char: c++ fallback %.2f ns\n",
-                FirstNotChar);
-    double LastNotChar = TimeFind(ShortLastCorpus,
-        [](StringRef S, StringRef) { return S.find_last_not_of(' '); }, " ");
-    std::printf("benchmark find_last_not_of char: c++ fallback %.2f ns\n",
-                LastNotChar);
-    auto ReportEditFallback = [&](const char *Name, const auto &Set,
-                                  bool Allow, bool Insensitive, unsigned Max) {
-      double Ns = TimeEdit(Set, ref_edit_distance, Allow, Insensitive, Max);
-      std::printf("benchmark %s: c++ fallback %.2f ns\n", Name, Ns);
-    };
-    ReportEditFallback("edit_distance 8B", Edit8, true, false, 0);
-    ReportEditFallback("edit_distance 16B", Edit16, true, false, 0);
-    ReportEditFallback("edit_distance 32B", Edit32, true, false, 0);
-    ReportEditFallback("edit_distance 64B", Edit64, true, false, 0);
-    ReportEditFallback("edit_distance no-replace 32B", Edit32, false, false, 0);
-    ReportEditFallback("edit_distance insensitive 32B", Edit32, true, true, 0);
-    ReportEditFallback("edit_distance max2 32B", Edit32, true, false, 2);
-    return;
-  }
-
   auto Report = [&](const char *Name, auto Ref, auto Rust) {
     double C = 0.0;
     double R = 0.0;
+    if (!HasRustBackend) {
+      C = Time(Rust);
+      std::printf("benchmark %s: c++ fallback %.2f ns\n", Name, C);
+      return;
+    }
     if (Backend != BenchBackend::Rust) {
       C = Time(Ref);
-      std::printf("benchmark %s: c++%s %.2f ns\n", Name,
-                  HasRustBackend ? "" : " fallback", C);
+      std::printf("benchmark %s: c++ %.2f ns\n", Name, C);
     }
     if (HasRustBackend && Backend != BenchBackend::Cpp) {
       R = Time(Rust);
@@ -1206,6 +1144,11 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
                         const std::vector<std::string> &Set, StringRef Chars) {
     double C = 0.0;
     double R = 0.0;
+    if (!HasRustBackend) {
+      C = TimeFind(Set, Rust, Chars);
+      std::printf("benchmark %s: c++ fallback %.2f ns\n", Name, C);
+      return;
+    }
     if (Backend != BenchBackend::Rust) {
       C = TimeFind(Set, Ref, Chars);
       std::printf("benchmark %s: c++ %.2f ns\n", Name, C);
@@ -1222,16 +1165,22 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
                         bool Insensitive, unsigned Max) {
     double C = 0.0;
     double R = 0.0;
+    auto PublicEdit = [](StringRef A, StringRef B, bool Allow,
+                         bool Insensitive, unsigned Max) {
+      return Insensitive ? A.edit_distance_insensitive(B, Allow, Max)
+                         : A.edit_distance(B, Allow, Max);
+    };
+    if (!HasRustBackend) {
+      C = TimeEdit(Set, PublicEdit, Allow, Insensitive, Max);
+      std::printf("benchmark %s: c++ fallback %.2f ns\n", Name, C);
+      return;
+    }
     if (Backend != BenchBackend::Rust) {
       C = TimeEdit(Set, ref_edit_distance, Allow, Insensitive, Max);
       std::printf("benchmark %s: c++ %.2f ns\n", Name, C);
     }
     if (Backend != BenchBackend::Cpp) {
-      R = TimeEdit(Set, [](StringRef A, StringRef B, bool Allow, bool Insensitive,
-                           unsigned Max) {
-        return Insensitive ? A.edit_distance_insensitive(B, Allow, Max)
-                           : A.edit_distance(B, Allow, Max);
-      }, Allow, Insensitive, Max);
+      R = TimeEdit(Set, PublicEdit, Allow, Insensitive, Max);
       std::printf("benchmark %s: rust %.2f ns\n", Name, R);
     }
     if (Backend == BenchBackend::Both)
@@ -1415,6 +1364,8 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
                   false);
     ReportInsChar("find_insensitive char hit 64K", InsCharHit64K, 'z', false);
     ReportInsString("find_insensitive 2B miss 64K", Ins2Miss64K, "Zq", false);
+    ReportInsString("find_insensitive dense near miss 64K", InsDenseMiss64K,
+                    "ab", false);
     ReportInsString("find_insensitive 2B hit 64K", Ins2Hit64K, "Zq", false);
     ReportInsString("find_insensitive 16B miss 64K", Ins16Miss64K,
                     "Zaaaaaaaaaaaaaa", false);

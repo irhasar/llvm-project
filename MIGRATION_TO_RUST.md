@@ -2585,7 +2585,7 @@ bits. The crate holds 1024 limbs and a 32768-byte digit buffer; widths above
 capped at 16384 bits. The 65536-bit differential case uses one value and the
 focused benchmark uses ten iterations, because the C++ reference is quadratic.
 
-The differential corpus is 36,646 checks with zero mismatches on and off. A
+The differential corpus is 36,647 checks with zero mismatches on and off. A
 focused benchmark, five pinned runs on this Zen 4 host:
 
 | Width | C++ ns | Rust ns | Speedup |
@@ -2594,10 +2594,16 @@ focused benchmark, five pinned runs on this Zen 4 host:
 
 Binary size is unchanged from phase 43: the test binary is 274,336 bytes
 larger than the option-off build fully stripped (1,513,840 versus 1,239,504,
-22.1%) and 275,032 bytes larger with debug symbols stripped only (1,859,064
-versus 1,584,032, 17.4%); `.text` grows by 275,048 bytes. The stripped Rust
-archive is 275,958 bytes. Option-off preprocessed `APInt.cpp` remains identical
+22.1%) and 275,032 bytes larger with debug symbols stripped only (1,858,816
+versus 1,583,784, 17.4%); `.text` grows by 274,568 bytes. The stripped Rust
+archive is 275,814 bytes. Option-off preprocessed `APInt.cpp` remains identical
 to the phase-43 baseline.
+
+Size-gate exception: the APInt and DIVISION ports are the two intentional
+exceptions to the no-linked-growth gate. APInt's 256 KiB hexadecimal table
+accounts for the 274,336-byte binary growth and buys the 4.0-616x hexadecimal
+formatting result; DIVISION's 4,032-byte growth buys 5.8-6.2x signed magic.
+Both remain opt-in and are not claimed as gate-clearing defaults.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
