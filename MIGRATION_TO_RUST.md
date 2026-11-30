@@ -2332,6 +2332,33 @@ versus 1,223,120, 0.997%) and by 12,824 bytes with debug symbols stripped only
 stripped Rust archive is 7,712 bytes. Option-off preprocessed `APInt.cpp`
 remains identical to the phase-33 baseline.
 
+## Thirty-fifth port: APInt base-36 parsing
+
+`StringRef::consumeInteger` and therefore `getAsInteger` now parse radix-36
+input through the Rust APInt crate as well as radix 10. Rust consumes up to
+twelve base-36 digits per chunk, multiplies the destination limbs by the
+matching power of 36, and adds the chunk with `u128` carry propagation.
+Leading-zero trimming, width estimation, signs, prefixes, overflow, and all
+other radices stay in C++; invalid input falls back to the existing APInt loop.
+
+The differential corpus is 15,916 checks: 1,000 random decimal strings up to
+300 digits, 500 random base-36 strings up to 300 digits, invalid suffixes,
+leading zeros, empty input, mixed case, and the formatting cases, with zero
+mismatches on and off. Five pinned runs on this Zen 4 host:
+
+| Digits | C++ ns | Rust ns | Speedup |
+|--------|--------|---------|---------|
+| 100 | 10,534.46 (10,439.42-14,025.94) | 261.18 (253.62-435.61) | 39.97x (32.20-43.54) |
+| 300 | 161,995.16 (159,771.90-163,001.86) | 947.03 (941.20-952.72) | 170.94x (168.28-173.19) |
+| 512 | 722,964.60 (712,391.49-750,563.64) | 2,201.80 (2,153.15-2,277.99) | 332.17x (319.39-334.43) |
+
+The differential process takes 2,749.53 ms with 4.12 MiB peak RSS over five
+runs, dominated by the C++ reference. The same test binary grows by 8,096
+bytes fully stripped (1,235,312 versus 1,227,216, 0.660%) and by 8,720 bytes
+with debug symbols stripped only (1,578,640 versus 1,569,920, 0.556%); `.text`
+grows by 8,504 bytes. The stripped Rust archive is 7,502 bytes. Option-off
+preprocessed `StringRef.cpp` remains identical to the phase-34 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

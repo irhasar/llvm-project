@@ -59,8 +59,9 @@ bool llvm_stringref_consume_signed(const char **, size_t *, unsigned,
 }
 
 #if defined(LLVM_RUST_APINT)
-extern "C" size_t llvm_stringref_consume_integer_base10(const char *, size_t,
-                                                       uint64_t *, size_t);
+extern "C" size_t llvm_stringref_consume_integer_radix(const char *, size_t,
+                                                      unsigned, uint64_t *,
+                                                      size_t);
 #endif
 #endif
 
@@ -714,10 +715,10 @@ bool StringRef::consumeInteger(unsigned Radix, APInt &Result) {
     Result = Result.zext(BitWidth);
 
 #if defined(LLVM_RUST_APINT)
-  if (Radix == 10) {
+  if (Radix == 10 || Radix == 36) {
     SmallVector<uint64_t, 8> Words(Result.getNumWords());
-    size_t Consumed = llvm_stringref_consume_integer_base10(
-        Str.data(), Str.size(), Words.data(), Words.size());
+    size_t Consumed = llvm_stringref_consume_integer_radix(
+        Str.data(), Str.size(), Radix, Words.data(), Words.size());
     if (Consumed != 0) {
       Result = APInt(BitWidth, ArrayRef<uint64_t>(Words));
       Str = Str.substr(Consumed);

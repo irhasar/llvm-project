@@ -12,7 +12,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 
 const MAX_WORDS: usize = 16;
 
-/// Parses leading base-10 digits into little-endian APInt limbs.
+/// Parses leading radix-10 or radix-36 digits into little-endian APInt limbs.
 ///
 /// Returns the number of digits consumed, or zero when the value overflows the
 /// destination. The caller supplies the destination width in words.
@@ -22,24 +22,18 @@ const MAX_WORDS: usize = 16;
 /// `src` must describe `src_len` readable bytes and `out` must have room for
 /// `words_len` writable words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn llvm_stringref_consume_integer_base10(
+pub unsafe extern "C" fn llvm_stringref_consume_integer_radix(
     src: *const u8,
     src_len: usize,
+    radix: u32,
     out: *mut u64,
     words_len: usize,
 ) -> usize {
-    const POW10: [u64; 10] = [
-        1,
-        10,
-        100,
-        1_000,
-        10_000,
-        100_000,
-        1_000_000,
-        10_000_000,
-        100_000_000,
-        1_000_000_000,
-    ];
+    let chunk_limit = match radix {
+        10 => 9usize,
+        36 => 12usize,
+        _ => return 0,
+    };
     if words_len == 0 {
         return 0;
     }
@@ -49,22 +43,31 @@ pub unsafe extern "C" fn llvm_stringref_consume_integer_base10(
     while pos < bytes.len() {
         let mut chunk = 0u64;
         let mut n = 0usize;
-        while n < 9 && pos < bytes.len() {
+        while n < chunk_limit && pos < bytes.len() {
             let b = bytes[pos];
-            if !b.is_ascii_digit() {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'z' => (b - b'a') as u32 + 10,
+                b'A'..=b'Z' => (b - b'A') as u32 + 10,
+                _ => break,
+            };
+            if digit >= radix {
                 break;
             }
-            chunk = chunk * 10 + (b - b'0') as u64;
+            chunk = chunk * radix as u64 + digit as u64;
             pos += 1;
             n += 1;
         }
         if n == 0 {
             break;
         }
-        let mul = POW10[n] as u128;
+        let mut mul = 1u64;
+        for _ in 0..n {
+            mul *= radix as u64;
+        }
         let mut carry = chunk as u128;
         for w in 0..words_len {
-            let cur = unsafe { *out.add(w) } as u128 * mul + carry;
+            let cur = unsafe { *out.add(w) } as u128 * mul as u128 + carry;
             unsafe { *out.add(w) = cur as u64 };
             carry = cur >> 64;
         }

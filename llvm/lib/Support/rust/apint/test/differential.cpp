@@ -45,7 +45,7 @@ void refToString(const APInt &V, SmallVectorImpl<char> &Str, bool Signed,
   std::reverse(Str.begin() + Start, Str.end());
 }
 
-bool refConsume(StringRef &Str, APInt &Result) {
+bool refConsume(StringRef &Str, APInt &Result, unsigned Radix = 10) {
   StringRef Original = Str;
   if (Original.empty())
     return true;
@@ -54,21 +54,28 @@ bool refConsume(StringRef &Str, APInt &Result) {
     Result = APInt(64, 0);
     return false;
   }
-  unsigned BitWidth = 4 * Str.size();
+  unsigned Log2Radix = 0;
+  while ((1U << Log2Radix) < Radix)
+    ++Log2Radix;
+  unsigned BitWidth = Log2Radix * Str.size();
   if (BitWidth < Result.getBitWidth())
     BitWidth = Result.getBitWidth();
   else if (BitWidth > Result.getBitWidth())
     Result = Result.zext(BitWidth);
-  APInt RadixAP(BitWidth, 10);
+  APInt RadixAP(BitWidth, Radix);
   APInt CharAP(BitWidth, 0);
   Result = 0;
   while (!Str.empty()) {
     unsigned CharVal;
     if (Str[0] >= '0' && Str[0] <= '9')
       CharVal = Str[0] - '0';
+    else if (Str[0] >= 'a' && Str[0] <= 'z')
+      CharVal = Str[0] - 'a' + 10;
+    else if (Str[0] >= 'A' && Str[0] <= 'Z')
+      CharVal = Str[0] - 'A' + 10;
     else
       break;
-    if (CharVal >= 10)
+    if (CharVal >= Radix)
       break;
     Result *= RadixAP;
     CharAP = CharVal;
@@ -78,13 +85,14 @@ bool refConsume(StringRef &Str, APInt &Result) {
   return Str.size() == Original.size();
 }
 
-bool checkParse(StringRef Input, size_t &Checks, size_t &Failures) {
+bool checkParse(StringRef Input, size_t &Checks, size_t &Failures,
+                unsigned Radix = 10) {
   StringRef RefRem = Input;
   StringRef GotRem = Input;
   APInt Ref(64, 0);
   APInt Got(64, 0);
-  bool RefFailed = refConsume(RefRem, Ref);
-  bool GotFailed = GotRem.consumeInteger(10, Got);
+  bool RefFailed = refConsume(RefRem, Ref, Radix);
+  bool GotFailed = GotRem.consumeInteger(Radix, Got);
   ++Checks;
   if (RefFailed != GotFailed || RefRem != GotRem || Ref != Got) {
     ++Failures;
@@ -154,6 +162,19 @@ int main() {
   }
   for (StringRef S : {"", "0", "0000", "123", "123abc", "abc", "-1", "+1"})
     checkParse(S, Checks, Failures);
+  const char *Base36Digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+  for (unsigned I = 0; I != 500; ++I) {
+    unsigned Len = 1 + I % 300;
+    std::string S;
+    S.reserve(Len + 1);
+    for (unsigned J = 0; J != Len; ++J)
+      S.push_back(Base36Digits[Rng() % 36]);
+    if (I % 5 == 0)
+      S.push_back('!');
+    checkParse(StringRef(S), Checks, Failures, 36);
+  }
+  for (StringRef S : {"", "0", "0000", "abcXYZ", "123abc", "ABC", "!", "-1"})
+    checkParse(S, Checks, Failures, 36);
 
   std::printf("apint corpus: %zu checks, %zu mismatches\n", Checks, Failures);
 
@@ -185,16 +206,16 @@ int main() {
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
   }
-  auto RunParse = [](bool Rust, StringRef Input) {
+  auto RunParse = [](bool Rust, StringRef Input, unsigned Radix = 10) {
     volatile size_t Sink = 0;
     auto Start = std::chrono::steady_clock::now();
     for (int R = 0; R != 2000; ++R) {
       StringRef Rem = Input;
       APInt Result(64, 0);
       if (Rust)
-        Rem.consumeInteger(10, Result);
+        Rem.consumeInteger(Radix, Result);
       else
-        refConsume(Rem, Result);
+        refConsume(Rem, Result, Radix);
       Sink += Rem.size() + Result.getActiveBits();
     }
     auto End = std::chrono::steady_clock::now();
@@ -224,6 +245,18 @@ int main() {
     std::printf("benchmark apint36 W=%u: c++ %.2f ns rust %.2f ns speedup "
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
+  }
+  for (unsigned Len : {100u, 300u, 512u}) {
+    std::string S;
+    S.reserve(Len);
+    for (unsigned I = 0; I != Len; ++I)
+      S.push_back(Base36Digits[Rng() % 36]);
+    StringRef Input(S);
+    double Cpp = RunParse(false, Input, 36);
+    double Rust = RunParse(true, Input, 36);
+    std::printf("benchmark parse36 len=%u: c++ %.2f ns rust %.2f ns speedup "
+                "%.2fx\n",
+                Len, Cpp, Rust, Cpp / Rust);
   }
   return Failures ? 1 : 0;
 }
