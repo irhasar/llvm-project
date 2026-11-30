@@ -29,6 +29,12 @@ size_t llvm_stringref_lower(const char *, size_t, char *);
 size_t llvm_stringref_upper(const char *, size_t, char *);
 size_t llvm_stringref_find_first_of(const char *, size_t, const char *, size_t,
                                     size_t);
+size_t llvm_stringref_find_first_not_of(const char *, size_t, const char *,
+                                        size_t, size_t);
+size_t llvm_stringref_find_last_of(const char *, size_t, const char *, size_t,
+                                   size_t);
+size_t llvm_stringref_find_last_not_of(const char *, size_t, const char *,
+                                       size_t, size_t);
 }
 #endif
 
@@ -277,7 +283,11 @@ StringRef::size_type StringRef::find_first_of(StringRef Chars,
 /// find_first_not_of - Find the first character in the string that is not
 /// \arg C or npos if not found.
 StringRef::size_type StringRef::find_first_not_of(char C, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_first_not_of(data(), size(), &C, 1, From);
+#else
   return std::string_view(*this).find_first_not_of(C, From);
+#endif
 }
 
 /// find_first_not_of - Find the first character in the string that is not
@@ -286,6 +296,10 @@ StringRef::size_type StringRef::find_first_not_of(char C, size_t From) const {
 /// Note: O(size() + Chars.size())
 StringRef::size_type StringRef::find_first_not_of(StringRef Chars,
                                                   size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_first_not_of(data(), size(), Chars.data(),
+                                          Chars.size(), From);
+#else
   std::bitset<1 << CHAR_BIT> CharBits;
   for (char C : Chars)
     CharBits.set((unsigned char)C);
@@ -294,6 +308,7 @@ StringRef::size_type StringRef::find_first_not_of(StringRef Chars,
     if (!CharBits.test((unsigned char)data()[i]))
       return i;
   return npos;
+#endif
 }
 
 /// find_last_of - Find the last character in the string that is in \arg C,
@@ -302,6 +317,10 @@ StringRef::size_type StringRef::find_first_not_of(StringRef Chars,
 /// Note: O(size() + Chars.size())
 StringRef::size_type StringRef::find_last_of(StringRef Chars,
                                              size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_last_of(data(), size(), Chars.data(),
+                                     Chars.size(), From);
+#else
   std::bitset<1 << CHAR_BIT> CharBits;
   for (char C : Chars)
     CharBits.set((unsigned char)C);
@@ -310,15 +329,20 @@ StringRef::size_type StringRef::find_last_of(StringRef Chars,
     if (CharBits.test((unsigned char)data()[i]))
       return i;
   return npos;
+#endif
 }
 
 /// find_last_not_of - Find the last character in the string that is not
 /// \arg C, or npos if not found.
 StringRef::size_type StringRef::find_last_not_of(char C, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_last_not_of(data(), size(), &C, 1, From);
+#else
   for (size_type i = std::min(From, size()) - 1, e = -1; i != e; --i)
     if (data()[i] != C)
       return i;
   return npos;
+#endif
 }
 
 /// find_last_not_of - Find the last character in the string that is not in
@@ -327,6 +351,10 @@ StringRef::size_type StringRef::find_last_not_of(char C, size_t From) const {
 /// Note: O(size() + Chars.size())
 StringRef::size_type StringRef::find_last_not_of(StringRef Chars,
                                                  size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_last_not_of(data(), size(), Chars.data(),
+                                         Chars.size(), From);
+#else
   std::bitset<1 << CHAR_BIT> CharBits;
   for (char C : Chars)
     CharBits.set((unsigned char)C);
@@ -335,6 +363,7 @@ StringRef::size_type StringRef::find_last_not_of(StringRef Chars,
     if (!CharBits.test((unsigned char)data()[i]))
       return i;
   return npos;
+#endif
 }
 
 void StringRef::split(SmallVectorImpl<StringRef> &A,

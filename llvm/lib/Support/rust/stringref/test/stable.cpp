@@ -34,6 +34,19 @@ int main() {
   OK &= StringRef("abc ,;xyz").find_first_of("z") == 8;
   OK &= StringRef("abc").find_first_of(" ,;") == StringRef::npos;
   OK &= StringRef("abc").find_first_of("") == StringRef::npos;
+  OK &= StringRef("  abc  ").find_first_not_of(' ') == 2;
+  OK &= StringRef("  abc  ").find_first_not_of(" ") == 2;
+  OK &= StringRef("  abc  ").find_last_not_of(' ') == 4;
+  OK &= StringRef("  abc  ").find_last_not_of(" ") == 4;
+  OK &= StringRef("  abc  ").find_last_of(' ') == 6;
+  OK &= StringRef("  abc  ").find_last_of(" ") == 6;
+  OK &= StringRef("  abc  ").find_last_of(" ", 4) == 1;
+  OK &= StringRef("  abc  ").find_last_not_of(" ", 4) == 3;
+  OK &= StringRef("    ").find_first_not_of(" ") == StringRef::npos;
+  OK &= StringRef("    ").find_last_not_of(" ") == StringRef::npos;
+  OK &= StringRef("abc").find_first_not_of("") == 0;
+  OK &= StringRef("abc").find_last_not_of("") == 2;
+  OK &= StringRef("abc").find_last_of("") == StringRef::npos;
   if (!OK)
     return 1;
   std::printf("stable OK\n");

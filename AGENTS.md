@@ -423,18 +423,22 @@ call. Both wrappers use branchless ASCII upper-casing.
 
 ## StringRef port
 
-`llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `upper`, and
-`find_first_of` behind `LLVM_ENABLE_RUST_STRINGREF` (default `OFF`). The public
-header and class layout do not change. Lower/upper keep the result
-`std::string` allocation in C++ and let Rust fill the bytes; `find_first_of`
-returns an index or `StringRef::npos`. Option `OFF` compiles the original
-`map_iterator` and `std::bitset` bodies.
+`llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `upper`,
+`find_first_of`, `find_first_not_of`, `find_last_of`, and `find_last_not_of`
+behind `LLVM_ENABLE_RUST_STRINGREF` (default `OFF`). The public header and class
+layout do not change. Lower/upper keep the result `std::string` allocation in
+C++ and let Rust fill the bytes; searches return an index or
+`StringRef::npos`. Option `OFF` compiles the original `map_iterator`,
+`std::string_view`, and `std::bitset` bodies.
 
 The crate is `no_std` and dependency-free. Lower/upper use SSE2 16-byte blocks
 and AVX2 32-byte blocks selected by CPUID/XGETBV, with a scalar tail.
 `find_first_of` uses a 256-bit bitmap for sets larger than eight bytes; small
 sets use a 16-byte scalar prologue, AVX2, SSE2, then a scalar tail. Keep the
-prologue: it avoids SIMD setup for short or early matches.
+prologue: it avoids SIMD setup for short or early matches. The phase 9
+extension inverts the same masks for `find_first_not_of` and walks AVX2/SSE2
+blocks backwards for `find_last_of` and `find_last_not_of`. `From` on the last
+searches is exclusive, so `From == 0` returns `npos`.
 
 ```sh
 (cd llvm/lib/Support/rust/stringref &&
@@ -451,14 +455,14 @@ the same target prints `rust` and the speedup. Both paths share the search
 corpus and timing loop; only the search function changes.
 
 `test/differential.cpp` compares public methods against exact C++ references
-over 210,252 checks on 5,006 inputs, including all byte values, embedded NULs,
-eight character sets (empty, ASCII, NUL, high bytes, and mixed sets), and five
-`From` positions for `find_first_of`. `test/stable.cpp` runs with the option on
-and off. Five pinned runs: lower 1.34x, upper 1.25x, and `find_first_of` 9.74x
-on 4 KiB/64 KiB delimiter-free scans. The crate uses `opt-level = "s"` so the
-staged archive is 5,402 bytes and the stripped stable binary has the same size
-as the C++ fallback (the bytes differ because the implementations differ); the
-unstripped binary is 96 bytes larger. A weak
+over 1,011,212 checks on 5,006 inputs, including all byte values, embedded
+NULs, eight character sets (empty, ASCII, NUL, high bytes, and mixed sets), and
+five `From` positions for every search. `test/stable.cpp` runs with the option
+on and off. Five pinned runs: lower 1.06x, upper 1.18x, `find_first_of` 8.35x,
+`find_first_not_of` 19.33x, `find_last_of` 21.13x, and `find_last_not_of`
+21.14x on 4 KiB/64 KiB scans. The crate uses `opt-level = "s"`; the staged
+archive is 9,538 bytes and the stripped stable binary grows by 264 bytes
+(1,575,264 off, 1,575,528 on). A weak
 `rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
 working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
 build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`

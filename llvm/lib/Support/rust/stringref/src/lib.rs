@@ -110,6 +110,7 @@ mod avx2 {
         len: usize,
         start: usize,
         chars: &[u8],
+        invert: bool,
     ) -> usize {
         use core::arch::x86_64::*;
         let mut masks = [_mm256_setzero_si256(); 8];
@@ -124,13 +125,50 @@ mod avx2 {
             for &mask in &masks[..count] {
                 found = _mm256_or_si256(found, _mm256_cmpeq_epi8(v, mask));
             }
-            let bits = _mm256_movemask_epi8(found) as u32;
+            let mut bits = _mm256_movemask_epi8(found) as u32;
+            if invert {
+                bits = !bits;
+            }
             if bits != 0 {
                 return i + bits.trailing_zeros() as usize;
             }
             i += 32;
         }
         i
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn find_last_of(
+        src: *const u8,
+        end: usize,
+        chars: &[u8],
+        invert: bool,
+    ) -> (usize, usize) {
+        use core::arch::x86_64::*;
+        let mut masks = [_mm256_setzero_si256(); 8];
+        let count = chars.len().min(masks.len());
+        for (slot, &byte) in masks.iter_mut().zip(chars) {
+            *slot = _mm256_set1_epi8(byte as i8);
+        }
+        let mut i = end;
+        while i >= 32 {
+            let start = i - 32;
+            let v = _mm256_loadu_si256(src.add(start).cast());
+            let mut found = _mm256_setzero_si256();
+            for &mask in &masks[..count] {
+                found = _mm256_or_si256(found, _mm256_cmpeq_epi8(v, mask));
+            }
+            let mut bits = _mm256_movemask_epi8(found) as u32;
+            if invert {
+                bits = !bits;
+            }
+            if bits != 0 {
+                return (start + (31 - bits.leading_zeros()) as usize, i);
+            }
+            i = start;
+        }
+        (super::NONE, i)
     }
 }
 
@@ -231,7 +269,7 @@ pub unsafe extern "C" fn llvm_stringref_find_first_of(
     #[cfg(target_arch = "x86_64")]
     {
         if hay.len() >= 64 && avx2::available() {
-            i = unsafe { avx2::find_first_of(hay.as_ptr(), hay.len(), i, chars) };
+            i = unsafe { avx2::find_first_of(hay.as_ptr(), hay.len(), i, chars, false) };
         }
         if i + 16 <= hay.len() {
             use core::arch::x86_64::*;
@@ -261,6 +299,179 @@ pub unsafe extern "C" fn llvm_stringref_find_first_of(
         i += 1;
     }
     NONE
+}
+
+/// Finds the first byte not in `chars`.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_find_first_not_of(
+    hay: *const u8,
+    hay_len: usize,
+    chars: *const u8,
+    chars_len: usize,
+    from: usize,
+) -> usize {
+    let hay = unsafe { bytes(hay, hay_len) };
+    let chars = unsafe { bytes(chars, chars_len) };
+    if from >= hay.len() {
+        return NONE;
+    }
+    let bits = build_bits(chars);
+    if chars.len() > 8 {
+        return hay
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find_map(|(i, &byte)| (!bit_set(&bits, byte)).then_some(i))
+            .unwrap_or(NONE);
+    }
+    let mut i = from;
+    let scalar_end = (i + 16).min(hay.len());
+    while i < scalar_end {
+        if !bit_set(&bits, hay[i]) {
+            return i;
+        }
+        i += 1;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hay.len() >= 64 && avx2::available() {
+            i = unsafe { avx2::find_first_of(hay.as_ptr(), hay.len(), i, chars, true) };
+        }
+        if i + 16 <= hay.len() {
+            use core::arch::x86_64::*;
+            let mut masks = [unsafe { _mm_setzero_si128() }; 8];
+            let count = chars.len().min(masks.len());
+            for (slot, &byte) in masks.iter_mut().zip(chars) {
+                *slot = unsafe { _mm_set1_epi8(byte as i8) };
+            }
+            while i + 16 <= hay.len() {
+                let v = unsafe { _mm_loadu_si128(hay.as_ptr().add(i).cast()) };
+                let mut found = unsafe { _mm_setzero_si128() };
+                for &mask in &masks[..count] {
+                    found = unsafe { _mm_or_si128(found, _mm_cmpeq_epi8(v, mask)) };
+                }
+                let bits = (!(unsafe { _mm_movemask_epi8(found) } as u32)) & 0xffff;
+                if bits != 0 {
+                    return i + bits.trailing_zeros() as usize;
+                }
+                i += 16;
+            }
+        }
+    }
+    while i < hay.len() {
+        if !bit_set(&bits, hay[i]) {
+            return i;
+        }
+        i += 1;
+    }
+    NONE
+}
+
+#[inline]
+unsafe fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize {
+    let end = from.min(hay.len());
+    if end == 0 {
+        return NONE;
+    }
+    let bits = build_bits(chars);
+    if chars.len() > 8 {
+        let mut i = end;
+        while i != 0 {
+            i -= 1;
+            if bit_set(&bits, hay[i]) != invert {
+                return i;
+            }
+        }
+        return NONE;
+    }
+    let mut i = end;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hay.len() >= 64 && avx2::available() {
+            let (found, boundary) = unsafe { avx2::find_last_of(hay.as_ptr(), end, chars, invert) };
+            if found != NONE {
+                return found;
+            }
+            i = boundary;
+        }
+        if i >= 16 {
+            use core::arch::x86_64::*;
+            let mut masks = [unsafe { _mm_setzero_si128() }; 8];
+            let count = chars.len().min(masks.len());
+            for (slot, &byte) in masks.iter_mut().zip(chars) {
+                *slot = unsafe { _mm_set1_epi8(byte as i8) };
+            }
+            while i >= 16 {
+                let start = i - 16;
+                let v = unsafe { _mm_loadu_si128(hay.as_ptr().add(start).cast()) };
+                let mut found = unsafe { _mm_setzero_si128() };
+                for &mask in &masks[..count] {
+                    found = unsafe { _mm_or_si128(found, _mm_cmpeq_epi8(v, mask)) };
+                }
+                let mut bits = unsafe { _mm_movemask_epi8(found) } as u32 & 0xffff;
+                if invert {
+                    bits = (!bits) & 0xffff;
+                }
+                if bits != 0 {
+                    return start + (31 - bits.leading_zeros()) as usize;
+                }
+                i = start;
+            }
+        }
+    }
+    while i != 0 {
+        i -= 1;
+        if bit_set(&bits, hay[i]) != invert {
+            return i;
+        }
+    }
+    NONE
+}
+
+/// Finds the last byte in `chars`.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_find_last_of(
+    hay: *const u8,
+    hay_len: usize,
+    chars: *const u8,
+    chars_len: usize,
+    from: usize,
+) -> usize {
+    let hay = unsafe { bytes(hay, hay_len) };
+    let chars = unsafe { bytes(chars, chars_len) };
+    if hay.is_empty() {
+        return NONE;
+    }
+    unsafe { find_last_impl(hay, chars, from, false) }
+}
+
+/// Finds the last byte not in `chars`.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_find_last_not_of(
+    hay: *const u8,
+    hay_len: usize,
+    chars: *const u8,
+    chars_len: usize,
+    from: usize,
+) -> usize {
+    let hay = unsafe { bytes(hay, hay_len) };
+    let chars = unsafe { bytes(chars, chars_len) };
+    if hay.is_empty() {
+        return NONE;
+    }
+    unsafe { find_last_impl(hay, chars, from, true) }
 }
 
 /// Writes the ASCII lowercase form of every byte.
@@ -357,6 +568,90 @@ mod tests {
             assert_eq!(
                 llvm_stringref_find_first_of(hay.as_ptr(), hay.len(), b"z".as_ptr(), 1, 0),
                 8
+            );
+        }
+    }
+
+    #[test]
+    fn find_not_and_last() {
+        let hay = b"  abc  ";
+        unsafe {
+            let space = b" ".as_ptr();
+            assert_eq!(
+                llvm_stringref_find_first_not_of(hay.as_ptr(), hay.len(), space, 1, 0),
+                2
+            );
+            assert_eq!(
+                llvm_stringref_find_first_not_of(hay.as_ptr(), hay.len(), space, 1, 5),
+                NONE
+            );
+            assert_eq!(
+                llvm_stringref_find_first_not_of(hay.as_ptr(), hay.len(), b"".as_ptr(), 0, 1),
+                1
+            );
+            assert_eq!(
+                llvm_stringref_find_last_not_of(hay.as_ptr(), hay.len(), space, 1, usize::MAX),
+                4
+            );
+            assert_eq!(
+                llvm_stringref_find_last_not_of(hay.as_ptr(), hay.len(), space, 1, 4),
+                3
+            );
+            assert_eq!(
+                llvm_stringref_find_last_not_of(
+                    hay.as_ptr(),
+                    hay.len(),
+                    b"".as_ptr(),
+                    0,
+                    usize::MAX
+                ),
+                6
+            );
+            assert_eq!(
+                llvm_stringref_find_last_of(hay.as_ptr(), hay.len(), space, 1, usize::MAX),
+                6
+            );
+            assert_eq!(
+                llvm_stringref_find_last_of(hay.as_ptr(), hay.len(), space, 1, 4),
+                1
+            );
+            assert_eq!(
+                llvm_stringref_find_last_of(hay.as_ptr(), hay.len(), b"".as_ptr(), 0, usize::MAX),
+                NONE
+            );
+            assert_eq!(
+                llvm_stringref_find_last_of(hay.as_ptr(), hay.len(), space, 1, 0),
+                NONE
+            );
+        }
+    }
+
+    #[test]
+    fn find_long_runs() {
+        let mut hay = [b' '; 4096];
+        hay[4095] = b'x';
+        unsafe {
+            let space = b" ".as_ptr();
+            assert_eq!(
+                llvm_stringref_find_first_not_of(hay.as_ptr(), hay.len(), space, 1, 0),
+                4095
+            );
+            assert_eq!(
+                llvm_stringref_find_last_not_of(hay.as_ptr(), hay.len(), space, 1, usize::MAX),
+                4095
+            );
+            assert_eq!(
+                llvm_stringref_find_last_of(hay.as_ptr(), hay.len(), space, 1, usize::MAX),
+                4094
+            );
+            hay[4095] = b' ';
+            assert_eq!(
+                llvm_stringref_find_first_not_of(hay.as_ptr(), hay.len(), space, 1, 0),
+                NONE
+            );
+            assert_eq!(
+                llvm_stringref_find_last_not_of(hay.as_ptr(), hay.len(), space, 1, usize::MAX),
+                NONE
             );
         }
     }

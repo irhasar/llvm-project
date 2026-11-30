@@ -219,7 +219,8 @@ camel/snake case conversions, tokenization, and its escaped/HTML/lowercase/perce
 (`LLVM_ENABLE_RUST_LINEITERATOR`), the LEB128 size helpers
 (`LLVM_ENABLE_RUST_LEB128`), allocation tokens
 (`LLVM_ENABLE_RUST_ALLOCTOKEN`), and `StringRef` ASCII case conversion plus
-`find_first_of` (`LLVM_ENABLE_RUST_STRINGREF`).
+`find_first_of`, `find_first_not_of`, `find_last_of`, and `find_last_not_of`
+(`LLVM_ENABLE_RUST_STRINGREF`).
 Selection criteria: small, deterministic,
 byte-buffer in / byte-buffer out, no LLVM types in the interface, existing unit
 tests.
@@ -1580,15 +1581,16 @@ Unix Makefiles tree: changing `strip_args` to remove `.eh_frame` restaged the
 LEB128 archive without `.eh_frame`, and restoring the recipe restaged it with
 the section present again.
 
-## Seventeenth port: StringRef ASCII case conversion and find_first_of
+## Seventeenth port: StringRef case conversion and character-set searches
 
 `llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `StringRef::upper`,
-and `StringRef::find_first_of` behind `LLVM_ENABLE_RUST_STRINGREF` (default
-`OFF`). `StringRef.h` and the class layout are unchanged. The lower/upper
-wrappers allocate the result `std::string` in C++ and let Rust fill the bytes;
-`find_first_of` returns the index or `StringRef::npos`. With the option off,
-`StringRef.cpp` compiles the original `map_iterator` and `std::bitset` bodies
-unchanged.
+`StringRef::find_first_of`, `find_first_not_of`, `find_last_of`, and
+`find_last_not_of` behind `LLVM_ENABLE_RUST_STRINGREF` (default `OFF`).
+`StringRef.h` and the class layout are unchanged. The lower/upper wrappers
+allocate the result `std::string` in C++ and let Rust fill the bytes; the search
+methods return an index or `StringRef::npos`. With the option off,
+`StringRef.cpp` compiles the original `map_iterator`, `std::string_view`, and
+`std::bitset` bodies unchanged.
 
 The crate is `no_std`, has no dependencies, and uses `panic = "abort"`. Lower
 and upper convert 16-byte SSE2 blocks and 32-byte AVX2 blocks selected by CPUID
@@ -1598,10 +1600,20 @@ bytes. Small sets use a 16-byte scalar prologue, then AVX2 32-byte blocks,
 SSE2 16-byte blocks, and a scalar tail. The prologue keeps short or early
 matches from paying SIMD setup.
 
+The phase 9 extension adds the complement and reverse searches. For small sets,
+`find_first_not_of` reuses the same compare masks and inverts the movemask;
+`find_last_of` and `find_last_not_of` walk 32-byte AVX2 or 16-byte SSE2 blocks
+backwards and take the highest set bit. Sets larger than eight bytes stay on the
+bitmap scalar loop, matching the original complexity. `find_last_of` and
+`find_last_not_of` preserve the C++ `From` contract: `From` is an exclusive
+upper bound, so `From == 0` returns `npos` and `From == npos` starts at the last
+byte. The char overloads pass a one-byte set to the same Rust entry points.
+
 `test/differential.cpp` compares the public methods with exact C++ references
-over 210,252 checks on 5,006 inputs, including all 256 byte values, embedded
+over 1,011,212 checks on 5,006 inputs, including all 256 byte values, embedded
 NULs, empty strings, eight character sets (empty, ASCII, NUL, high bytes, and
-mixed sets), and five `From` positions for `find_first_of`.
+mixed sets), and five `From` positions for every character-set search. It also
+checks the char overloads of `find_first_not_of` and `find_last_not_of`.
 `test/stable.cpp` checks golden vectors with the option on and off. A weak
 `rust_eh_personality` definition in `StringRef.cpp` covers checked Rust builds
 that retain core panic routines even though `panic = "abort"` never unwinds.
@@ -1612,25 +1624,29 @@ methods:
 
 | Operation | C++ ns | Rust ns | Speedup |
 |-----------|--------|---------|---------|
-| `lower` | 64.19 (57.40-96.57) | 47.97 (46.06-75.92) | 1.34x |
-| `upper` | 61.45 (57.34-94.89) | 49.16 (45.78-61.56) | 1.25x |
-| `find_first_of` | 19,308.79 (18,685.97-23,645.37) | 1,982.00 (1,959.86-2,283.94) | 9.74x |
+| `lower` | 60.93 | 55.48 | 1.06x |
+| `upper` | 60.12 | 51.23 | 1.18x |
+| `find_first_of` | 19,451.23 | 2,314.82 | 8.35x |
+| `find_first_not_of` | 19,159.43 | 983.92 | 19.33x |
+| `find_last_of` | 20,781.98 | 972.72 | 21.13x |
+| `find_last_not_of` | 20,713.51 | 979.59 | 21.14x |
 
-The `find_first_of` row scans 4 KiB and 64 KiB strings with no delimiter until
-the final byte; it exercises the AVX2 path rather than the early-match
-prologue. Compile time, peak RSS, object/archive bytes, and linked bytes are in
+The search rows scan 4 KiB and 64 KiB strings. `find_first_of` has no
+delimiter until the final byte; the not-of and reverse rows scan all-space
+strings, so they exercise the full AVX2/SSE2 block paths rather than an early
+match. The not-of and reverse rows are 19-21x faster; the 8.35x `find_first_of`
+row is the earlier phase's delimiter scan re-measured with the expanded
+benchmark. Compile time, peak RSS, object/archive bytes, and linked bytes are in
 the resource table below. Runtime process rows compare three separate
 executables: the option-off C++ fallback, the option-on binary running its C++
 path, and the option-on binary running its Rust path. That isolates both the
 linked-code RSS impact of enabling the port and the backend loop; the
-`--bench-backend` flag alone on one binary cannot do that. The crate uses
-`opt-level = "s"` to keep the linked size at parity;
-`opt-level = 3` measured 1.40x/1.27x/19.31x but added 4,096 stripped bytes.
-The staged archive is 5,402 bytes with `PRUNE_ARCHIVE` and `STRIP_DEBUG`. With
-all other Rust ports held equal, the stripped stable binary has the same size
-as the C++ fallback (1,227,192 bytes; the contents differ because the
-implementations differ), and the unstripped binary is 96 bytes larger
-(0.006%).
+`--bench-backend` flag alone on one binary cannot do that. The crate uses `opt-level = "s"` to keep the linked size close.
+The staged archive is 9,538 bytes with `PRUNE_ARCHIVE` and `STRIP_DEBUG`. With
+all other Rust ports held equal, the stripped stable binary is 1,575,264 bytes
+with the option off and 1,575,528 bytes with it on (+264 bytes, 0.017%); the
+unstripped binary is 1,580,776 versus 1,581,040 (+264 bytes). The contents
+differ because the implementations differ.
 `llvm-config --system-libs support` emits `-lllvm_stringref`; the archive
 installs with the `LLVMSupport` component. Build-tree and installed
 `find_package(LLVM)` consumers link `LLVMSupport` without adding a library
@@ -1677,10 +1693,10 @@ wrapper object. Linked bytes are the `*-stable` test binaries.
 | Unicode | C++ | incremental | 414.38 (410.34-429.75) | 348.12 (339.89-353.49) | 68.20 (61.96-79.04) | 96.00 (95.98-96.00) | 8,296 | 20,288 |
 | Unicode | Rust | clean | 141.77 (139.95-153.85) | 66.06 (62.53-68.27) | 79.98 (73.76-83.35) | 94.31 (94.13-94.31) | 6,304 + 1,592 | 16,408 |
 | Unicode | Rust | incremental | 336.84 (334.73-339.64) | 171.83 (168.70-179.48) | 165.42 (160.88-170.97) | 94.32 (94.19-94.32) | 6,304 + 1,592 | 16,408 |
-| StringRef | C++ | clean | 1,025.0 (1,006-1,089) | 912.0 (898-960) | 110.0 (107-121) | 152.04 (151.71-152.08) | 28,880 | 1,576,680 |
-| StringRef | C++ | incremental | 1,025.0 (1,006-1,089) | 912.0 (898-960) | 110.0 (107-121) | 152.04 (151.71-152.08) | 28,880 | 1,576,680 |
-| StringRef | Rust | clean | 1,179.0 (1,153-1,189) | 968.0 (960-995) | 199.0 (190-213) | 149.19 (149.02-149.45) | 5,402 + 28,880 | 1,576,776 |
-| StringRef | Rust | incremental | 1,004.0 (1,002-1,009) | 886.0 (875-891) | 117.0 (110-133) | 149.31 (149.17-149.43) | 5,402 + 28,880 | 1,576,776 |
+| StringRef | C++ | clean | 1,025.0 (1,006-1,089) | 912.0 (898-960) | 110.0 (107-121) | 152.04 (151.71-152.08) | 28,880 | 1,580,776 |
+| StringRef | C++ | incremental | 1,025.0 (1,006-1,089) | 912.0 (898-960) | 110.0 (107-121) | 152.04 (151.71-152.08) | 28,880 | 1,580,776 |
+| StringRef | Rust | clean | 1,179.0 (1,153-1,189) | 968.0 (960-995) | 199.0 (190-213) | 149.19 (149.02-149.45) | 9,538 + 28,880 | 1,581,040 |
+| StringRef | Rust | incremental | 1,004.0 (1,002-1,009) | 886.0 (875-891) | 117.0 (110-133) | 149.31 (149.17-149.43) | 9,538 + 28,880 | 1,581,040 |
 
 The Rust archive is about 5 MiB for EBCDIC, D, and DJB because `staticlib`
 carries `compiler_builtins` bitcode; the linked D stable binary is nevertheless
@@ -1709,9 +1725,9 @@ footprint is a prerequisite for changing that status.
 StringRef uses `opt-level = "s"` and fat LTO. Its serial clean sum is 1.15x
 the C++ object because it includes the cargo/rustc invocation and the C++
 wrapper; as with StringExtras, that serial sum is not the compile gate's build
-cost. The actual incremental Ninja build is 0.98x, peak RSS is 1.9% lower, the
-stripped linked binary has the same size, and the unstripped binary grows by
-96 bytes. The option stays opt-in.
+cost. The compile wall/RSS cells above are the phase 8 measurements; phase 9
+adds 4,136 archive bytes and 264 linked bytes while keeping the incremental
+build and RSS within the same gate. The option stays opt-in.
 
 Runtime process rows use `--no-checks --bench-backend=cpp|rust`, five pinned
 runs, and include startup plus the benchmark loop. StringRef's rows use
@@ -1729,9 +1745,9 @@ function changes. Throughput is the separate in-process measurement.
 | EBCDIC | Rust | 617.03 | 614.86 | 2.00 | 3.75 | 1.30x |
 | D | C++ | 68.78 | 67.16 | 1.01 | 3.88 | 1.00x |
 | D | Rust | 58.83 | 57.73 | 2.00 | 4.00 | 1.18x |
-| StringRef (option OFF) | C++ fallback | 79.0 (78-81) | 78.0 (77-81) | 1.0 (0-1) | 10.63 (10.50-10.75) | 1.00x |
-| StringRef (option ON) | C++ path | 78.0 (78-79) | 77.0 (76-78) | 1.0 (1-2) | 10.75 (10.50-10.75) | 1.00x |
-| StringRef (option ON) | Rust path | 11.0 (11-11) | 9.0 (9-10) | 1.0 (1-2) | 10.63 (10.50-10.75) | 1.34x/1.25x/9.74x |
+| StringRef (option OFF) | C++ fallback | 280.0 (276-290) | 277.0 (273-289) | 1.0 (1-3) | 10.63 (10.50-10.75) | 1.00x |
+| StringRef (option ON) | C++ path | 321.0 (319-338) | 319.0 (316-337) | 0.0 (0-3) | 10.63 (10.50-10.75) | 1.00x |
+| StringRef (option ON) | Rust path | 24.0 (24-26) | 24.0 (22-25) | 1.0 (0-2) | 10.63 (10.50-10.75) | 1.06x/1.18x/8.35x/19.33x/21.13x/21.14x |
 
 ## Risks and mitigations
 

@@ -32,6 +32,55 @@ namespace {
   return StringRef::npos;
 }
 
+[[gnu::noinline]] size_t ref_find_first_not_of(StringRef Hay, StringRef Chars,
+                                               size_t From) {
+  std::bitset<256> Bits;
+  for (char C : Chars)
+    Bits.set((unsigned char)C);
+  for (size_t I = std::min(From, Hay.size()), E = Hay.size(); I != E; ++I)
+    if (!Bits.test((unsigned char)Hay[I]))
+      return I;
+  return StringRef::npos;
+}
+
+[[gnu::noinline]] size_t ref_find_last_of(StringRef Hay, StringRef Chars,
+                                          size_t From) {
+  std::bitset<256> Bits;
+  for (char C : Chars)
+    Bits.set((unsigned char)C);
+  for (size_t I = std::min(From, Hay.size()); I-- > 0;)
+    if (Bits.test((unsigned char)Hay[I]))
+      return I;
+  return StringRef::npos;
+}
+
+[[gnu::noinline]] size_t ref_find_last_not_of(StringRef Hay, StringRef Chars,
+                                              size_t From) {
+  std::bitset<256> Bits;
+  for (char C : Chars)
+    Bits.set((unsigned char)C);
+  for (size_t I = std::min(From, Hay.size()); I-- > 0;)
+    if (!Bits.test((unsigned char)Hay[I]))
+      return I;
+  return StringRef::npos;
+}
+
+[[gnu::noinline]] size_t ref_find_first_not_of(StringRef Hay, char C,
+                                               size_t From) {
+  for (size_t I = std::min(From, Hay.size()), E = Hay.size(); I != E; ++I)
+    if (Hay[I] != C)
+      return I;
+  return StringRef::npos;
+}
+
+[[gnu::noinline]] size_t ref_find_last_not_of(StringRef Hay, char C,
+                                              size_t From) {
+  for (size_t I = std::min(From, Hay.size()); I-- > 0;)
+    if (Hay[I] != C)
+      return I;
+  return StringRef::npos;
+}
+
 [[gnu::noinline]] std::string cpp_lower(StringRef S) {
   return std::string(map_iterator(S.begin(), toLower),
                      map_iterator(S.end(), toLower));
@@ -91,13 +140,48 @@ void testCase(Counts &C, StringRef Hay) {
                           StringRef(HighBytes)}) {
     for (size_t From : {size_t(0), size_t(1), Hay.size() / 2, Hay.size(),
                         Hay.size() + 1}) {
+      struct Case {
+        const char *Name;
+        size_t Got;
+        size_t Want;
+      } Cases[] = {
+          {"find_first_of", Hay.find_first_of(Chars, From),
+           ref_find_first_of(Hay, Chars, From)},
+          {"find_first_not_of", Hay.find_first_not_of(Chars, From),
+           ref_find_first_not_of(Hay, Chars, From)},
+          {"find_last_of", Hay.find_last_of(Chars, From),
+           ref_find_last_of(Hay, Chars, From)},
+          {"find_last_not_of", Hay.find_last_not_of(Chars, From),
+           ref_find_last_not_of(Hay, Chars, From)},
+      };
+      for (const Case &Case : Cases) {
+        ++C.Checks;
+        if (Case.Got != Case.Want) {
+          ++C.Failures;
+          if (C.Failures <= 10)
+            std::printf("FAIL %s chars=%zu from %zu\n", Case.Name, Chars.size(),
+                        From);
+        }
+      }
+    }
+  }
+
+  for (char Char : {'a', 'A', '\0', static_cast<char>(0xff)}) {
+    for (size_t From : {size_t(0), size_t(1), Hay.size() / 2, Hay.size(),
+                        Hay.size() + 1}) {
       ++C.Checks;
-      if (Hay.find_first_of(Chars, From) !=
-          ref_find_first_of(Hay, Chars, From)) {
+      if (Hay.find_first_not_of(Char, From) !=
+          ref_find_first_not_of(Hay, Char, From)) {
         ++C.Failures;
         if (C.Failures <= 10)
-          std::printf("FAIL find_first_of chars=%zu from %zu\n", Chars.size(),
-                      From);
+          std::printf("FAIL find_first_not_of char from %zu\n", From);
+      }
+      ++C.Checks;
+      if (Hay.find_last_not_of(Char, From) !=
+          ref_find_last_not_of(Hay, Char, From)) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL find_last_not_of char from %zu\n", From);
       }
     }
   }
@@ -162,16 +246,23 @@ void benchmark(BenchBackend Backend) {
     S[Len - 1] = ';';
     FindCorpus.push_back(std::move(S));
   }
-  auto TimeFind = [&](auto Fn) {
+  std::vector<std::string> TrimCorpus;
+  for (size_t Len : {4096, 65536})
+    TrimCorpus.emplace_back(Len, ' ');
+  auto TimeFind = [&](const std::vector<std::string> &Set, auto Fn,
+                      StringRef Chars) {
     auto Start = std::chrono::steady_clock::now();
     unsigned long long Sink = 0;
     for (unsigned R = 0; R != Rounds; ++R)
-      for (const std::string &S : FindCorpus)
-        Sink += Fn(StringRef(S), StringRef(" ,;"));
+      for (const std::string &S : Set) {
+        size_t Pos = Fn(StringRef(S), Chars);
+        if (Pos != StringRef::npos)
+          Sink += Pos;
+      }
     auto End = std::chrono::steady_clock::now();
     double Ns = std::chrono::duration<double, std::nano>(End - Start).count();
     std::printf("  sink=%llu\n", Sink);
-    return Ns / (double(Rounds) * FindCorpus.size());
+    return Ns / (double(Rounds) * Set.size());
   };
 
   if constexpr (!HasRustBackend) {
@@ -181,9 +272,21 @@ void benchmark(BenchBackend Backend) {
     };
     ReportFallback("lower", [](StringRef S) { return S.lower(); });
     ReportFallback("upper", [](StringRef S) { return S.upper(); });
-    double FindNs = TimeFind(
-        [](StringRef S, StringRef C) { return S.find_first_of(C, 0); });
-    std::printf("benchmark find_first_of: c++ fallback %.2f ns\n", FindNs);
+    double FirstOf = TimeFind(FindCorpus,
+        [](StringRef S, StringRef C) { return S.find_first_of(C, 0); },
+        " ,;");
+    std::printf("benchmark find_first_of: c++ fallback %.2f ns\n", FirstOf);
+    double FirstNot = TimeFind(TrimCorpus,
+        [](StringRef S, StringRef C) { return S.find_first_not_of(C); }, " ");
+    std::printf("benchmark find_first_not_of: c++ fallback %.2f ns\n",
+                FirstNot);
+    double LastOf = TimeFind(TrimCorpus,
+        [](StringRef S, StringRef C) { return S.find_last_of(C); }, "x");
+    std::printf("benchmark find_last_of: c++ fallback %.2f ns\n", LastOf);
+    double LastNot = TimeFind(TrimCorpus,
+        [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
+    std::printf("benchmark find_last_not_of: c++ fallback %.2f ns\n",
+                LastNot);
     return;
   }
 
@@ -207,21 +310,44 @@ void benchmark(BenchBackend Backend) {
          [](StringRef S) { return S.lower(); });
   Report("upper", [](StringRef S) { return cpp_upper(S); },
          [](StringRef S) { return S.upper(); });
-  double FindC = 0.0;
-  double FindR = 0.0;
-  if (Backend != BenchBackend::Rust) {
-    FindC = TimeFind(
-        [](StringRef S, StringRef C) { return ref_find_first_of(S, C, 0); });
-    std::printf("benchmark find_first_of: c++%s %.2f ns\n",
-                HasRustBackend ? "" : " fallback", FindC);
-  }
-  if (HasRustBackend && Backend != BenchBackend::Cpp) {
-    FindR = TimeFind(
-        [](StringRef S, StringRef C) { return S.find_first_of(C, 0); });
-    std::printf("benchmark find_first_of: rust %.2f ns\n", FindR);
-  }
-  if (HasRustBackend && Backend == BenchBackend::Both)
-    std::printf("benchmark find_first_of: speedup %.2fx\n", FindC / FindR);
+  auto ReportFind = [&](const char *Name, auto Ref, auto Rust,
+                        const std::vector<std::string> &Set, StringRef Chars) {
+    double C = 0.0;
+    double R = 0.0;
+    if (Backend != BenchBackend::Rust) {
+      C = TimeFind(Set, Ref, Chars);
+      std::printf("benchmark %s: c++ %.2f ns\n", Name, C);
+    }
+    if (Backend != BenchBackend::Cpp) {
+      R = TimeFind(Set, Rust, Chars);
+      std::printf("benchmark %s: rust %.2f ns\n", Name, R);
+    }
+    if (Backend == BenchBackend::Both)
+      std::printf("benchmark %s: speedup %.2fx\n", Name, C / R);
+  };
+
+  ReportFind("find_first_of",
+             [](StringRef S, StringRef C) { return ref_find_first_of(S, C, 0); },
+             [](StringRef S, StringRef C) { return S.find_first_of(C, 0); },
+             FindCorpus, " ,;");
+  ReportFind("find_first_not_of",
+             [](StringRef S, StringRef C) {
+               return ref_find_first_not_of(S, C, 0);
+             },
+             [](StringRef S, StringRef C) { return S.find_first_not_of(C); },
+             TrimCorpus, " ");
+  ReportFind("find_last_of",
+             [](StringRef S, StringRef C) {
+               return ref_find_last_of(S, C, StringRef::npos);
+             },
+             [](StringRef S, StringRef C) { return S.find_last_of(C); },
+             TrimCorpus, "x");
+  ReportFind("find_last_not_of",
+             [](StringRef S, StringRef C) {
+               return ref_find_last_not_of(S, C, StringRef::npos);
+             },
+             [](StringRef S, StringRef C) { return S.find_last_not_of(C); },
+             TrimCorpus, " ");
 }
 
 } // namespace
