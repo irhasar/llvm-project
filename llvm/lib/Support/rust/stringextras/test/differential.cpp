@@ -25,6 +25,10 @@ void referenceEscaped(StringRef Input, raw_ostream &Out);
 void referenceHtml(StringRef Input, raw_ostream &Out);
 void referenceLower(StringRef Input, raw_ostream &Out);
 void referencePercent(StringRef Input, raw_ostream &Out);
+std::pair<StringRef, StringRef> referenceGetToken(StringRef Input,
+                                                  StringRef Delimiters);
+void referenceSplit(StringRef Input, SmallVectorImpl<StringRef> &Out,
+                    StringRef Delimiters);
 } // namespace stringextras_test
 
 namespace {
@@ -94,6 +98,35 @@ bool checkPrint(StringRef Input) {
       CppLower != RustLower || CppPercent != RustPercent) {
     std::fprintf(stderr, "print mismatch for %zu bytes\n", Input.size());
     return false;
+  }
+  return true;
+}
+
+bool checkTokenSplit(StringRef Input) {
+  static const StringRef Delimiters[] = {StringRef(), StringRef(" "),
+                                         StringRef(",;"), StringRef("\r\n"),
+                                         StringRef("\0", 1)};
+  for (StringRef Delims : Delimiters) {
+    auto Cpp = stringextras_test::referenceGetToken(Input, Delims);
+    auto Rust = getToken(Input, Delims);
+    if (Cpp.first != Rust.first || Cpp.second != Rust.second) {
+      std::fprintf(stderr, "getToken mismatch for %zu bytes\n", Input.size());
+      return false;
+    }
+
+    SmallVector<StringRef, 16> CppTokens, RustTokens;
+    stringextras_test::referenceSplit(Input, CppTokens, Delims);
+    SplitString(Input, RustTokens, Delims);
+    if (CppTokens.size() != RustTokens.size()) {
+      std::fprintf(stderr, "split size mismatch for %zu bytes\n", Input.size());
+      return false;
+    }
+    for (size_t I = 0; I != CppTokens.size(); ++I)
+      if (CppTokens[I] != RustTokens[I]) {
+        std::fprintf(stderr, "split token mismatch for %zu bytes\n",
+                     Input.size());
+        return false;
+      }
   }
   return true;
 }
@@ -178,6 +211,61 @@ void benchmark(const std::vector<std::string> &Corpus) {
   RunPrintBoth(stringextras_test::referenceLower, printLowerCase, "lower");
   RunPrintBoth(stringextras_test::referencePercent, printPercentEncoded,
                "percent");
+
+  std::vector<std::string> TokenCorpus(
+      Corpus.begin(), Corpus.begin() + std::min<size_t>(8192, Corpus.size()));
+  auto RunToken = [&](auto Fn) {
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R < Rounds; ++R)
+      for (const std::string &Input : TokenCorpus) {
+        auto Pair = Fn(StringRef(Input), StringRef(" ,;"));
+        Sink += Pair.first.size() + Pair.second.size();
+      }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count();
+  };
+  auto RunSplit = [&](auto Fn) {
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R < Rounds; ++R)
+      for (const std::string &Input : TokenCorpus) {
+        SmallVector<StringRef, 16> Tokens;
+        Fn(StringRef(Input), Tokens, StringRef(" ,;"));
+        Sink += Tokens.size();
+      }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count();
+  };
+  auto CppToken = std::min(RunToken([](StringRef S, StringRef D) {
+                    return stringextras_test::referenceGetToken(S, D);
+                  }),
+                  RunToken([](StringRef S, StringRef D) {
+                    return stringextras_test::referenceGetToken(S, D);
+                  }));
+  auto RustToken = std::min(RunToken([](StringRef S, StringRef D) {
+                     return getToken(S, D);
+                   }),
+                   RunToken([](StringRef S, StringRef D) {
+                     return getToken(S, D);
+                   }));
+  auto CppSplit = std::min(RunSplit([](StringRef S, auto &Out, StringRef D) {
+                    stringextras_test::referenceSplit(S, Out, D);
+                  }),
+                  RunSplit([](StringRef S, auto &Out, StringRef D) {
+                    stringextras_test::referenceSplit(S, Out, D);
+                  }));
+  auto RustSplit = std::min(RunSplit([](StringRef S, auto &Out, StringRef D) {
+                     SplitString(S, Out, D);
+                   }),
+                   RunSplit([](StringRef S, auto &Out, StringRef D) {
+                     SplitString(S, Out, D);
+                   }));
+  double TokenCount = static_cast<double>(Rounds) * TokenCorpus.size();
+  std::printf("benchmark getToken: c++ %.2f ns rust %.2f ns speedup %.2fx\n",
+              CppToken / TokenCount, RustToken / TokenCount,
+              CppToken / RustToken);
+  std::printf("benchmark split: c++ %.2f ns rust %.2f ns speedup %.2fx\n",
+              CppSplit / TokenCount, RustSplit / TokenCount,
+              CppSplit / RustSplit);
 }
 
 } // namespace
@@ -202,9 +290,10 @@ int main() {
   for (unsigned Byte = 0; Byte != 256; ++Byte) {
     std::string Input(1, static_cast<char>(Byte));
     if (!checkSnake(Input) || !checkCamel(Input, false) ||
-        !checkCamel(Input, true) || !checkPrint(Input))
+        !checkCamel(Input, true) || !checkPrint(Input) ||
+        !checkTokenSplit(Input))
       return 1;
-    Checks += 4;
+    Checks += 5;
   }
 
   uint64_t State = 0x9e3779b97f4a7c15ULL;
@@ -245,9 +334,10 @@ int main() {
 
   for (const std::string &Input : Corpus) {
     if (!checkSnake(Input) || !checkCamel(Input, false) ||
-        !checkCamel(Input, true) || !checkPrint(Input))
+        !checkCamel(Input, true) || !checkPrint(Input) ||
+        !checkTokenSplit(Input))
       return 1;
-    Checks += 4;
+    Checks += 5;
   }
 
   std::printf("corpus: %zu inputs, 0 mismatches\n", Checks);

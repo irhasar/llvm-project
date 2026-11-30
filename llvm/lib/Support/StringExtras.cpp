@@ -28,6 +28,16 @@ extern "C" size_t llvm_stringextras_print_lower(const uint8_t *Src,
 extern "C" size_t llvm_stringextras_print_percent(const uint8_t *Src,
                                                   size_t SrcLen,
                                                   uint8_t *Dst);
+extern "C" void llvm_stringextras_get_token(const uint8_t *Src, size_t SrcLen,
+                                            const uint8_t *Delims,
+                                            size_t DelimsLen,
+                                            size_t *TokenStart,
+                                            size_t *TokenLen,
+                                            size_t *TailStart);
+extern "C" size_t llvm_stringextras_split(const uint8_t *Src, size_t SrcLen,
+                                          const uint8_t *Delims,
+                                          size_t DelimsLen, size_t *Out,
+                                          size_t OutCap);
 #endif
 
 /// getToken - This function extracts one token from source, ignoring any
@@ -38,6 +48,14 @@ extern "C" size_t llvm_stringextras_print_percent(const uint8_t *Src,
 /// remaining tail string.
 std::pair<StringRef, StringRef> llvm::getToken(StringRef Source,
                                                StringRef Delimiters) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  size_t Start, Len, Tail;
+  llvm_stringextras_get_token(
+      reinterpret_cast<const uint8_t *>(Source.data()), Source.size(),
+      reinterpret_cast<const uint8_t *>(Delimiters.data()), Delimiters.size(),
+      &Start, &Len, &Tail);
+  return {Source.substr(Start, Len), Source.substr(Tail)};
+#else
   // Figure out where the token starts.
   StringRef::size_type Start = Source.find_first_not_of(Delimiters);
 
@@ -45,6 +63,7 @@ std::pair<StringRef, StringRef> llvm::getToken(StringRef Source,
   StringRef::size_type End = Source.find_first_of(Delimiters, Start);
 
   return {Source.slice(Start, End), Source.substr(End)};
+#endif
 }
 
 /// SplitString - Split up the specified string according to the specified
@@ -52,11 +71,31 @@ std::pair<StringRef, StringRef> llvm::getToken(StringRef Source,
 void llvm::SplitString(StringRef Source,
                        SmallVectorImpl<StringRef> &OutFragments,
                        StringRef Delimiters) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  SmallVector<size_t, 64> Ranges;
+  Ranges.resize_for_overwrite((Source.size() + 1) * 2);
+  size_t Count = llvm_stringextras_split(
+      reinterpret_cast<const uint8_t *>(Source.data()), Source.size(),
+      reinterpret_cast<const uint8_t *>(Delimiters.data()), Delimiters.size(),
+      Ranges.data(), Ranges.size());
+  if (Count == size_t(-1)) {
+    std::pair<StringRef, StringRef> S = getToken(Source, Delimiters);
+    while (!S.first.empty()) {
+      OutFragments.push_back(S.first);
+      S = getToken(S.second, Delimiters);
+    }
+    return;
+  }
+  for (size_t I = 0; I != Count; ++I)
+    OutFragments.push_back(
+        StringRef(Source.data() + Ranges[2 * I], Ranges[2 * I + 1]));
+#else
   std::pair<StringRef, StringRef> S = getToken(Source, Delimiters);
   while (!S.first.empty()) {
     OutFragments.push_back(S.first);
     S = getToken(S.second, Delimiters);
   }
+#endif
 }
 
 void llvm::printEscapedString(StringRef Name, raw_ostream &Out) {

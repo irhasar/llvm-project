@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -66,6 +67,22 @@ int main() {
       !checkCamel("_foo", false, "_foo") ||
       !checkCamel("foo_bar_baz", true, "FooBarBaz"))
     return 1;
+
+  {
+    auto Token = getToken("  alpha,beta ", " ,");
+    if (Token.first != "alpha" || Token.second != ",beta ")
+      return 1;
+
+    SmallVector<StringRef, 4> Tokens;
+    SplitString("  alpha,beta ", Tokens, " ,");
+    if (Tokens.size() != 2 || Tokens[0] != "alpha" || Tokens[1] != "beta")
+      return 1;
+
+    Tokens.clear();
+    SplitString(StringRef("a\0b", 3), Tokens, StringRef("\0", 1));
+    if (Tokens.size() != 2 || Tokens[0] != "a" || Tokens[1] != "b")
+      return 1;
+  }
 
   if (!checkPrint("a\\b\"\x01", "a\\\\b\\22\\01", printEscapedString) ||
       !checkPrint("<a&\"'>", "&lt;a&amp;&quot;&apos;&gt;",

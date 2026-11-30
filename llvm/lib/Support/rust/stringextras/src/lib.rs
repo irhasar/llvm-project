@@ -396,6 +396,116 @@ pub unsafe extern "C" fn llvm_stringextras_print_percent(
     written
 }
 
+#[inline(always)]
+fn delimiter_table(delims: &[u8]) -> [u64; 4] {
+    let mut table = [0u64; 4];
+    for &byte in delims {
+        table[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+    }
+    table
+}
+
+#[inline(always)]
+fn is_delimiter(table: &[u64; 4], byte: u8) -> bool {
+    table[(byte >> 6) as usize] & (1u64 << (byte & 63)) != 0
+}
+
+/// Extracts one token, matching `llvm::getToken`.
+///
+/// # Safety
+///
+/// `src` and `delims` must be readable for their lengths. The three output
+/// pointers must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringextras_get_token(
+    src: *const u8,
+    src_len: usize,
+    delims: *const u8,
+    delims_len: usize,
+    token_start: *mut usize,
+    token_len: *mut usize,
+    tail_start: *mut usize,
+) {
+    let input = if src_len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(src, src_len) }
+    };
+    let delimiters = if delims_len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(delims, delims_len) }
+    };
+    let table = delimiter_table(delimiters);
+    let mut start = 0;
+    while start < input.len() && is_delimiter(&table, input[start]) {
+        start += 1;
+    }
+    let mut end = start;
+    while end < input.len() && !is_delimiter(&table, input[end]) {
+        end += 1;
+    }
+    unsafe {
+        *token_start = start;
+        *token_len = end - start;
+        *tail_start = end;
+    }
+}
+
+/// Splits a string on delimiters, matching `llvm::SplitString`.
+///
+/// The output receives `(start, length)` pairs. Returns the number of tokens,
+/// or `usize::MAX` when `out_cap` is too small.
+///
+/// # Safety
+///
+/// `src` and `delims` must be readable for their lengths. `out` must be
+/// writable for `out_cap` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringextras_split(
+    src: *const u8,
+    src_len: usize,
+    delims: *const u8,
+    delims_len: usize,
+    out: *mut usize,
+    out_cap: usize,
+) -> usize {
+    let input = if src_len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(src, src_len) }
+    };
+    let delimiters = if delims_len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(delims, delims_len) }
+    };
+    let table = delimiter_table(delimiters);
+    let mut pos = 0;
+    let mut count = 0;
+    while pos < input.len() {
+        while pos < input.len() && is_delimiter(&table, input[pos]) {
+            pos += 1;
+        }
+        if pos == input.len() {
+            break;
+        }
+        let start = pos;
+        while pos < input.len() && !is_delimiter(&table, input[pos]) {
+            pos += 1;
+        }
+        if count > (out_cap / 2).saturating_sub(1) {
+            return usize::MAX;
+        }
+        unsafe {
+            *out.add(count * 2) = start;
+            *out.add(count * 2 + 1) = pos - start;
+        }
+        count += 1;
+    }
+    count
+}
+
 /// Converts a camelCase or PascalCase ASCII string to snake_case.
 ///
 /// # Safety
@@ -508,6 +618,55 @@ mod tests {
         };
         output.truncate(written);
         output
+    }
+
+    fn token(input: &[u8], delims: &[u8]) -> (usize, usize, usize) {
+        let mut start = 0;
+        let mut len = 0;
+        let mut tail = 0;
+        unsafe {
+            llvm_stringextras_get_token(
+                input.as_ptr(),
+                input.len(),
+                delims.as_ptr(),
+                delims.len(),
+                &mut start,
+                &mut len,
+                &mut tail,
+            )
+        };
+        (start, len, tail)
+    }
+
+    fn split(input: &[u8], delims: &[u8]) -> Vec<(usize, usize)> {
+        let mut ranges = vec![0usize; (input.len() + 1) * 2];
+        let count = unsafe {
+            llvm_stringextras_split(
+                input.as_ptr(),
+                input.len(),
+                delims.as_ptr(),
+                delims.len(),
+                ranges.as_mut_ptr(),
+                ranges.len(),
+            )
+        };
+        assert_ne!(count, usize::MAX);
+        ranges.truncate(count * 2);
+        ranges
+            .chunks_exact(2)
+            .map(|pair| (pair[0], pair[1]))
+            .collect()
+    }
+
+    #[test]
+    fn token_and_split_match_llvm_rules() {
+        assert_eq!(token(b"  alpha,beta ", b" ,"), (2, 5, 7));
+        assert_eq!(token(b",;", b",;"), (2, 0, 2));
+        assert_eq!(token(b"", b" ,"), (0, 0, 0));
+        assert_eq!(split(b"  alpha,beta ", b" ,"), vec![(2, 5), (8, 4)]);
+        assert_eq!(split(b",;", b",;"), Vec::new());
+        assert_eq!(split(b"a\0b", b"\0"), vec![(0, 1), (2, 1)]);
+        assert_eq!(split(b"", b" ,"), Vec::new());
     }
 
     #[test]

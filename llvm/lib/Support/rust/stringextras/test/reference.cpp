@@ -8,6 +8,7 @@
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <string>
@@ -97,6 +98,22 @@ void referencePercent(StringRef input, raw_ostream &Out) {
       Out << C;
     else
       Out << '%' << hexdigit(C >> 4) << hexdigit(C & 0x0F);
+  }
+}
+
+std::pair<StringRef, StringRef> referenceGetToken(StringRef Source,
+                                                  StringRef Delimiters) {
+  StringRef::size_type Start = Source.find_first_not_of(Delimiters);
+  StringRef::size_type End = Source.find_first_of(Delimiters, Start);
+  return {Source.slice(Start, End), Source.substr(End)};
+}
+
+void referenceSplit(StringRef Source, SmallVectorImpl<StringRef> &OutFragments,
+                    StringRef Delimiters) {
+  std::pair<StringRef, StringRef> S = referenceGetToken(Source, Delimiters);
+  while (!S.first.empty()) {
+    OutFragments.push_back(S.first);
+    S = referenceGetToken(S.second, Delimiters);
   }
 }
 
