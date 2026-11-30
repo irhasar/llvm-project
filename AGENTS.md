@@ -43,7 +43,7 @@ cmake -S llvm -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_ENABLE_RUST_XXHASH=ON -DLLVM_ENABLE_RUST_DJB=ON \
   -DLLVM_ENABLE_RUST_VERSIONTUPLE=ON -DLLVM_ENABLE_RUST_OPTIONSTRCMP=ON \
   -DLLVM_ENABLE_RUST_NATIVEFORMATTING=ON -DLLVM_ENABLE_RUST_UNICODE=ON \
-  -DLLVM_ENABLE_RUST_STRINGEXTRAS=ON \
+  -DLLVM_ENABLE_RUST_STRINGEXTRAS=ON -DLLVM_ENABLE_RUST_STRINGREF=ON \
   -DLLVM_ENABLE_RUST_RUSTDEMANGLE=ON -DLLVM_ENABLE_RUST_DLANG=ON \
   -DLLVM_TARGETS_TO_BUILD=X86 \
   -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_TERMINFO=OFF \
@@ -58,7 +58,8 @@ ninja -C build LLVMSupport llvm-sha1-stable llvm-sha256-stable \
   llvm-rustdemangle-stable llvm-dlang-stable llvm-unicode-stable \
   llvm-rust-rustdemangle-differential llvm-rust-dlang-differential \
   llvm-rust-djb-differential llvm-rust-versiontuple-differential \
-  llvm-rust-optionstrcmp-differential llvm-rust-unicode-differential llc
+  llvm-rust-optionstrcmp-differential llvm-rust-unicode-differential \
+  llvm-stringref-stable llvm-rust-stringref-differential llc
 ```
 
 Full LLVM builds are large; prefer building `LLVMSupport` and the specific
@@ -419,6 +420,39 @@ There are no unchecked loads or stores and no one-past-the-end write. The
 wrapper writes short snake results into a stack buffer instead of zero-filling
 a `2 * size` string, and handles underscore-free camel input without a Rust
 call. Both wrappers use branchless ASCII upper-casing.
+
+## StringRef port
+
+`llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `upper`, and
+`find_first_of` behind `LLVM_ENABLE_RUST_STRINGREF` (default `OFF`). The public
+header and class layout do not change. Lower/upper keep the result
+`std::string` allocation in C++ and let Rust fill the bytes; `find_first_of`
+returns an index or `StringRef::npos`. Option `OFF` compiles the original
+`map_iterator` and `std::bitset` bodies.
+
+The crate is `no_std` and dependency-free. Lower/upper use SSE2 16-byte blocks
+and AVX2 32-byte blocks selected by CPUID/XGETBV, with a scalar tail.
+`find_first_of` uses a 256-bit bitmap for sets larger than eight bytes; small
+sets use a 16-byte scalar prologue, AVX2, SSE2, then a scalar tail. Keep the
+prologue: it avoids SIMD setup for short or early matches.
+
+```sh
+(cd llvm/lib/Support/rust/stringref &&
+  cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test &&
+  cargo build --release --locked)
+
+ninja -C build check-llvm-rust-stringref
+```
+
+`test/differential.cpp` compares public methods against exact C++ references
+over 135,162 checks on 5,006 inputs, including all byte values, embedded NULs,
+five character sets (including bytes above 127), and five `From` positions for
+`find_first_of`. `test/stable.cpp` runs with the
+option on and off. Five pinned runs: lower 1.40x, upper 1.27x, and
+`find_first_of` 19.31x on 4 KiB/64 KiB delimiter-free scans. The staged archive
+is 8,098 bytes; the unstripped stable binary grows 1.45%, and the stripped
+binary 1.35%. `llvm-config --system-libs support` emits `-lllvm_stringref`,
+and `cmake --install --component LLVMSupport` installs the archive.
 
 ## Demangler port
 

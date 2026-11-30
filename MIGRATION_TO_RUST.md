@@ -216,8 +216,9 @@ simple case folding (`LLVM_ENABLE_RUST_UNICODE`), and the StringExtras
 camel/snake case conversions, tokenization, and its escaped/HTML/lowercase/percent printers
 (`LLVM_ENABLE_RUST_STRINGEXTRAS`), plus `line_iterator::advance`
 (`LLVM_ENABLE_RUST_LINEITERATOR`), the LEB128 size helpers
-(`LLVM_ENABLE_RUST_LEB128`), and allocation tokens
-(`LLVM_ENABLE_RUST_ALLOCTOKEN`).
+(`LLVM_ENABLE_RUST_LEB128`), allocation tokens
+(`LLVM_ENABLE_RUST_ALLOCTOKEN`), and `StringRef` ASCII case conversion plus
+`find_first_of` (`LLVM_ENABLE_RUST_STRINGREF`).
 Selection criteria: small, deterministic,
 byte-buffer in / byte-buffer out, no LLVM types in the interface, existing unit
 tests.
@@ -417,6 +418,7 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
+| StringRef       | 1.40x lower, 1.27x upper, 19.3x `find_first_of` on long delimiter-free scans |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1576,6 +1578,57 @@ archive instead of leaving the old archive staged. This was checked with a
 Unix Makefiles tree: changing `strip_args` to remove `.eh_frame` restaged the
 LEB128 archive without `.eh_frame`, and restoring the recipe restaged it with
 the section present again.
+
+## Seventeenth port: StringRef ASCII case conversion and find_first_of
+
+`llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `StringRef::upper`,
+and `StringRef::find_first_of` behind `LLVM_ENABLE_RUST_STRINGREF` (default
+`OFF`). `StringRef.h` and the class layout are unchanged. The lower/upper
+wrappers allocate the result `std::string` in C++ and let Rust fill the bytes;
+`find_first_of` returns the index or `StringRef::npos`. With the option off,
+`StringRef.cpp` compiles the original `map_iterator` and `std::bitset` bodies
+unchanged.
+
+The crate is `no_std`, has no dependencies, and uses `panic = "abort"`. Lower
+and upper convert 16-byte SSE2 blocks and 32-byte AVX2 blocks selected by CPUID
+and XGETBV, with a scalar tail; bytes outside `A-Z`/`a-z` are unchanged.
+`find_first_of` builds a 256-bit bitmap for character sets larger than eight
+bytes. Small sets use a 16-byte scalar prologue, then AVX2 32-byte blocks,
+SSE2 16-byte blocks, and a scalar tail. The prologue keeps short or early
+matches from paying SIMD setup.
+
+`test/differential.cpp` compares the public methods with exact C++ references
+over 135,162 checks on 5,006 inputs, including all 256 byte values, embedded
+NULs, empty strings, five character sets (including bytes above 127), and five
+`From` positions for `find_first_of`.
+`test/stable.cpp` checks golden vectors with the option on and off.
+
+Five pinned runs on this Zen 4 host compare the exact C++ bodies (`map_iterator`
+with `toLower`/`toUpper`, and the `std::bitset` search) with the Rust public
+methods:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `lower` | 59.98 (58.26-115.48) | 42.95 (41.79-74.45) | 1.40x |
+| `upper` | 58.30 (58.12-115.30) | 45.89 (43.00-63.59) | 1.27x |
+| `find_first_of` | 19,147.18 (18,983.95-19,282.63) | 991.62 (985.76-1,020.92) | 19.31x |
+
+The `find_first_of` row scans 4 KiB and 64 KiB strings with no delimiter until
+the final byte; it exercises the AVX2 path rather than the early-match
+prologue. The staged archive is 8,098 bytes with `PRUNE_ARCHIVE` and
+`STRIP_DEBUG`. The unstripped stable binary grows by 22,568 bytes (1.45%);
+after `strip` it grows by 16,392 bytes (1.35%). `llvm-config --system-libs
+support` emits `-lllvm_stringref`, the archive installs with the `LLVMSupport`
+component, and a downstream `g++` consumer built through `llvm-config` prints
+`abc ABC`.
+
+```sh
+(cd llvm/lib/Support/rust/stringref &&
+  cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test &&
+  cargo build --release --locked)
+
+ninja -C build check-llvm-rust-stringref
+```
 
 ## Resource measurements for EBCDIC, D, DJB, and Unicode
 

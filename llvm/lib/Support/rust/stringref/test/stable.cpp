@@ -1,0 +1,41 @@
+//===-- stable.cpp - StringRef case conversion golden test ------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "llvm/ADT/StringRef.h"
+#include <cstdio>
+
+using namespace llvm;
+
+static bool check(StringRef Input, StringRef Lower, StringRef Upper) {
+  if (Input.lower() != Lower || Input.upper() != Upper) {
+    std::printf("FAIL: input size %zu\n", Input.size());
+    return false;
+  }
+  return true;
+}
+
+int main() {
+  bool OK = true;
+  OK &= check("", "", "");
+  OK &= check("Hello, World! 123 {abcXYZ}", "hello, world! 123 {abcxyz}",
+              "HELLO, WORLD! 123 {ABCXYZ}");
+  OK &= check("ABC", "abc", "ABC");
+  OK &= check("abc", "abc", "ABC");
+  OK &= check("@[`{", "@[`{", "@[`{");
+  OK &= check(StringRef("\0A\0z\0", 5), StringRef("\0a\0z\0", 5),
+              StringRef("\0A\0Z\0", 5));
+  OK &= StringRef("abc ,;xyz").find_first_of(" ,;") == 3;
+  OK &= StringRef("abc ,;xyz").find_first_of(" ,;", 4) == 4;
+  OK &= StringRef("abc ,;xyz").find_first_of("z") == 8;
+  OK &= StringRef("abc").find_first_of(" ,;") == StringRef::npos;
+  OK &= StringRef("abc").find_first_of("") == StringRef::npos;
+  if (!OK)
+    return 1;
+  std::printf("stable OK\n");
+  return 0;
+}
