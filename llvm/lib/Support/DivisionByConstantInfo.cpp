@@ -24,6 +24,7 @@ struct LLVMRustSignedDivisionInfo {
 };
 struct LLVMRustUnsignedDivisionInfo {
   uint64_t Magic;
+  uint64_t MagicHi;
   uint32_t IsAdd;
   uint32_t PostShift;
   uint32_t PreShift;
@@ -34,6 +35,7 @@ void llvm_division_signed(uint64_t D, uint32_t Width,
                           LLVMRustSignedDivisionInfo *Out);
 void llvm_division_unsigned(uint64_t D, uint32_t Width,
                             uint32_t LeadingZeros, uint32_t AllowEven,
+                            uint32_t AllowWiden,
                             LLVMRustUnsignedDivisionInfo *Out);
 }
 #endif
@@ -115,14 +117,17 @@ UnsignedDivisionByConstantInfo::get(const APInt &D, unsigned LeadingZeros,
   assert(D.getBitWidth() > 1 && "Does not work at smaller bitwidths.");
 
 #ifdef LLVM_RUST_DIVISION
-  if (D.getBitWidth() <= 64 && !AllowWidenOptimization &&
-      LeadingZeros == 0) {
+  if (D.getBitWidth() <= 64 && LeadingZeros == 0) {
     LLVMRustUnsignedDivisionInfo Out;
     llvm_division_unsigned(D.getZExtValue(), D.getBitWidth(), LeadingZeros,
-                           AllowEvenDivisorOptimization, &Out);
+                           AllowEvenDivisorOptimization, AllowWidenOptimization,
+                           &Out);
     if (Out.Ok) {
       UnsignedDivisionByConstantInfo Retval;
-      Retval.Magic = APInt(D.getBitWidth(), Out.Magic);
+      unsigned MagicBits = Out.Widen ? D.getBitWidth() * 2 : D.getBitWidth();
+      Retval.Magic = APInt(MagicBits, Out.Magic);
+      if (Out.MagicHi)
+        Retval.Magic |= APInt(MagicBits, Out.MagicHi).shl(64);
       Retval.IsAdd = Out.IsAdd;
       Retval.PostShift = Out.PostShift;
       Retval.PreShift = Out.PreShift;

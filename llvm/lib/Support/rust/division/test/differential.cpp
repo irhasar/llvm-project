@@ -56,7 +56,7 @@ SignedDivisionByConstantInfo refSigned(const APInt &D) {
 
 UnsignedDivisionByConstantInfo refUnsigned(const APInt &D,
                                            unsigned LeadingZeros,
-                                           bool AllowEven) {
+                                           bool AllowEven, bool AllowWiden) {
   APInt Delta;
   UnsignedDivisionByConstantInfo Retval;
   Retval.IsAdd = false;
@@ -104,7 +104,7 @@ UnsignedDivisionByConstantInfo refUnsigned(const APInt &D,
   if (Retval.IsAdd && !D[0] && AllowEven) {
     unsigned PreShift = D.countr_zero();
     APInt ShiftedD = D.lshr(PreShift);
-    Retval = refUnsigned(ShiftedD, LeadingZeros + PreShift, true);
+    Retval = refUnsigned(ShiftedD, LeadingZeros + PreShift, true, false);
     Retval.PreShift = PreShift;
     return Retval;
   }
@@ -114,6 +114,15 @@ UnsignedDivisionByConstantInfo refUnsigned(const APInt &D,
   if (Retval.IsAdd)
     Retval.PostShift -= 1;
   Retval.PreShift = 0;
+  if (Retval.IsAdd && AllowWiden) {
+    unsigned W = D.getBitWidth();
+    unsigned OriginalShift = Retval.PostShift + W + 1;
+    Retval.Magic = (APInt::getOneBitSet(W * 2, W) + Retval.Magic.zext(W * 2))
+                       .shl(W * 2 - OriginalShift);
+    Retval.IsAdd = false;
+    Retval.PostShift = 0;
+    Retval.Widen = true;
+  }
   return Retval;
 }
 
@@ -153,19 +162,20 @@ int main() {
         Bits += 2;
       unsigned Leading = 0;
       bool AllowEven = (I & 1) != 0;
+      bool AllowWiden = (I & 2) != 0;
       APInt D(W, Bits);
-      auto Ref = refUnsigned(D, Leading, AllowEven);
+      auto Ref = refUnsigned(D, Leading, AllowEven, AllowWiden);
       auto Got = UnsignedDivisionByConstantInfo::get(D, Leading, AllowEven,
-                                                    false);
+                                                    AllowWiden);
       ++Checks;
       if (Ref.Magic != Got.Magic || Ref.IsAdd != Got.IsAdd ||
           Ref.PostShift != Got.PostShift || Ref.PreShift != Got.PreShift ||
           Ref.Widen != Got.Widen) {
         ++Failures;
         if (Failures <= 5)
-          std::printf("FAIL unsigned W=%u D=%llu leading=%u even=%d\n", W,
-                      static_cast<unsigned long long>(Bits), Leading,
-                      AllowEven);
+          std::printf("FAIL unsigned W=%u D=%llu leading=%u even=%d widen=%d\n",
+                      W, static_cast<unsigned long long>(Bits), Leading,
+                      AllowEven, AllowWiden);
       }
     }
   }
@@ -210,7 +220,7 @@ int main() {
       for (uint64_t V : Values) {
         APInt D(W, V);
         auto Info = Rust ? UnsignedDivisionByConstantInfo::get(D)
-                         : refUnsigned(D, 0, true);
+                         : refUnsigned(D, 0, true, false);
         Sink += Info.Magic.getZExtValue();
         Sink += Info.PostShift + Info.IsAdd + Info.PreShift;
       }
@@ -232,6 +242,38 @@ int main() {
     double Rust = RunUnsigned(true, W, Values);
     std::printf("benchmark unsigned W=%u: c++ %.2f ns rust %.2f ns speedup "
                 "%.2fx\n",
+                W, Cpp, Rust, Cpp / Rust);
+  }
+  auto RunUnsignedWiden = [](bool Rust, unsigned W,
+                              const std::vector<uint64_t> &Values) {
+    volatile uint64_t Sink = 0;
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R != 200; ++R)
+      for (uint64_t V : Values) {
+        APInt D(W, V);
+        auto Info = Rust ? UnsignedDivisionByConstantInfo::get(D, 0, true, true)
+                         : refUnsigned(D, 0, true, true);
+        Sink += Info.Magic.getZExtValue();
+        Sink += Info.PostShift + Info.IsAdd + Info.PreShift + Info.Widen;
+      }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count() /
+           (200.0 * Values.size());
+  };
+  for (unsigned W : {32u, 64u}) {
+    std::vector<uint64_t> Values;
+    for (unsigned I = 0; I != 128; ++I) {
+      uint64_t V = Rng();
+      if (W < 64)
+        V &= (1ull << W) - 1;
+      if (V <= 1)
+        V += 2;
+      Values.push_back(V);
+    }
+    double Cpp = RunUnsignedWiden(false, W, Values);
+    double Rust = RunUnsignedWiden(true, W, Values);
+    std::printf("benchmark unsigned widen W=%u: c++ %.2f ns rust %.2f ns "
+                "speedup %.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
   }
   return Failures ? 1 : 0;

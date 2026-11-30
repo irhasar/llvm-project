@@ -92,6 +92,7 @@ fn signed_get(d: u64, width: u32) -> Option<SignedOut> {
 #[repr(C)]
 pub struct UnsignedOut {
     pub magic: u64,
+    pub magic_hi: u64,
     pub is_add: u32,
     pub post_shift: u32,
     pub pre_shift: u32,
@@ -99,7 +100,13 @@ pub struct UnsignedOut {
     pub ok: u32,
 }
 
-fn unsigned_get(d: u64, width: u32, leading_zeros: u32, allow_even: bool) -> Option<UnsignedOut> {
+fn unsigned_get(
+    d: u64,
+    width: u32,
+    leading_zeros: u32,
+    allow_even: bool,
+    allow_widen: bool,
+) -> Option<UnsignedOut> {
     if !(2..=64).contains(&width) || leading_zeros >= width {
         return None;
     }
@@ -156,7 +163,7 @@ fn unsigned_get(d: u64, width: u32, leading_zeros: u32, allow_even: bool) -> Opt
     if is_add && d & 1 == 0 && allow_even {
         let pre = d.trailing_zeros();
         let shifted = d >> pre;
-        let mut inner = unsigned_get(shifted, width, leading_zeros + pre, true)?;
+        let mut inner = unsigned_get(shifted, width, leading_zeros + pre, true, false)?;
         if inner.is_add != 0 || inner.pre_shift != 0 {
             return None;
         }
@@ -171,8 +178,27 @@ fn unsigned_get(d: u64, width: u32, leading_zeros: u32, allow_even: bool) -> Opt
         }
         post -= 1;
     }
+    if is_add && allow_widen {
+        let bits = width * 2;
+        let original_shift = post + width + 1;
+        let mut wide = (1u128 << width) | magic as u128;
+        wide <<= bits - original_shift;
+        if bits < 128 {
+            wide &= (1u128 << bits) - 1;
+        }
+        return Some(UnsignedOut {
+            magic: wide as u64,
+            magic_hi: (wide >> 64) as u64,
+            is_add: 0,
+            post_shift: 0,
+            pre_shift: 0,
+            widen: 1,
+            ok: 1,
+        });
+    }
     Some(UnsignedOut {
         magic,
+        magic_hi: 0,
         is_add: is_add as u32,
         post_shift: post,
         pre_shift: 0,
@@ -192,16 +218,20 @@ pub unsafe extern "C" fn llvm_division_unsigned(
     width: u32,
     leading_zeros: u32,
     allow_even: u32,
+    allow_widen: u32,
     out: *mut UnsignedOut,
 ) {
-    let value = unsigned_get(d, width, leading_zeros, allow_even != 0).unwrap_or(UnsignedOut {
-        magic: 0,
-        is_add: 0,
-        post_shift: 0,
-        pre_shift: 0,
-        widen: 0,
-        ok: 0,
-    });
+    let value = unsigned_get(d, width, leading_zeros, allow_even != 0, allow_widen != 0).unwrap_or(
+        UnsignedOut {
+            magic: 0,
+            magic_hi: 0,
+            is_add: 0,
+            post_shift: 0,
+            pre_shift: 0,
+            widen: 0,
+            ok: 0,
+        },
+    );
     unsafe { *out = value };
 }
 
@@ -236,11 +266,11 @@ mod tests {
 
     #[test]
     fn unsigned_known_values() {
-        let out = unsigned_get(3, 32, 0, true).unwrap();
+        let out = unsigned_get(3, 32, 0, true, false).unwrap();
         assert_eq!(out.magic, 0xAAAAAAAB);
         assert_eq!(out.post_shift, 1);
         assert_eq!(out.is_add, 0);
-        let out = unsigned_get(7, 32, 0, true).unwrap();
+        let out = unsigned_get(7, 32, 0, true, false).unwrap();
         assert_eq!(out.magic, 0x24924925);
         assert_eq!(out.post_shift, 2);
         assert_eq!(out.is_add, 1);
