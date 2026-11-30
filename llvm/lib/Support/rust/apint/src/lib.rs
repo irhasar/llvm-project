@@ -110,6 +110,7 @@ pub unsafe extern "C" fn llvm_apint_to_string_radix(
         *limb = unsafe { *words.add(i) };
     }
     match radix {
+        2 => unsafe { format_binary(&limbs, words_len, grouping, out, cap) },
         10 => unsafe {
             format_limbs::<10, 1_000_000_000, 9>(&mut limbs, words_len, grouping, upper, out, cap)
         },
@@ -120,6 +121,71 @@ pub unsafe extern "C" fn llvm_apint_to_string_radix(
         },
         _ => 0,
     }
+}
+
+const fn make_binary_table() -> [u64; 256] {
+    let mut table = [0u64; 256];
+    let mut value = 0usize;
+    while value < 256 {
+        let mut bits = 0u64;
+        let mut bit = 0usize;
+        while bit < 8 {
+            let digit = if value & (1 << bit) != 0 { b'1' } else { b'0' };
+            bits |= (digit as u64) << (bit * 8);
+            bit += 1;
+        }
+        table[value] = bits;
+        value += 1;
+    }
+    table
+}
+
+static BINARY_TABLE: [u64; 256] = make_binary_table();
+
+unsafe fn format_binary(
+    limbs: &[u64; MAX_WORDS],
+    words_len: usize,
+    grouping: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let mut reversed = [0u8; 8192];
+    let mut len = 0usize;
+    for word in limbs.iter().take(words_len) {
+        let mut byte = 0usize;
+        while byte < 8 {
+            let value = ((word >> (byte * 8)) & 0xff) as usize;
+            let digits = BINARY_TABLE[value].to_le_bytes();
+            core::ptr::copy_nonoverlapping(digits.as_ptr(), reversed.as_mut_ptr().add(len), 8);
+            len += 8;
+            byte += 1;
+        }
+    }
+    reversed[..len].reverse();
+    let mut first = 0usize;
+    while first + 1 < len && reversed[first] == b'0' {
+        first += 1;
+    }
+    let digits_len = len - first;
+    let grouping = grouping.max(1) as usize;
+    let extra = if grouping > 1 {
+        (digits_len - 1) / grouping
+    } else {
+        0
+    };
+    if digits_len + extra > cap {
+        return 0;
+    }
+    let mut o = 0usize;
+    for i in 0..digits_len {
+        if grouping > 1 && i > 0 && (digits_len - i) % grouping == 0 {
+            *out.add(o) = b'\'';
+            o += 1;
+        }
+        *out.add(o) = reversed[first + i];
+        o += 1;
+    }
+    o
 }
 
 unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(

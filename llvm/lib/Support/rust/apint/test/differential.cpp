@@ -163,6 +163,31 @@ bool checkFromString(StringRef Input, unsigned Radix, size_t &Checks,
   return true;
 }
 
+void refToStringShift(const APInt &V, SmallVectorImpl<char> &Str, bool Signed,
+                      bool Separators, unsigned Radix, bool Upper) {
+  const char *Lower = "0123456789abcdefghijklmnopqrstuvwxyz";
+  const char *UpperDigits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const char *Digits = Upper ? UpperDigits : Lower;
+  APInt Tmp(V);
+  if (Signed && V.isNegative()) {
+    Tmp.negate();
+    Str.push_back('-');
+  }
+  unsigned Start = Str.size();
+  unsigned ShiftAmt = Radix == 16 ? 4 : (Radix == 8 ? 3 : 1);
+  unsigned MaskAmt = Radix - 1;
+  int Pos = 0;
+  while (Tmp.getBoolValue()) {
+    unsigned Digit = unsigned(Tmp.getRawData()[0]) & MaskAmt;
+    if (Separators && Pos % 4 == 0 && Pos > 0)
+      Str.push_back('\'');
+    Str.push_back(Digits[Digit]);
+    Tmp.lshrInPlace(ShiftAmt);
+    ++Pos;
+  }
+  std::reverse(Str.begin() + Start, Str.end());
+}
+
 bool check(const APInt &V, bool Signed, bool Separators, size_t &Checks,
            size_t &Failures, unsigned Radix = 10, bool Upper = false) {
   SmallVector<char, 256> Ref;
@@ -202,6 +227,8 @@ int main() {
       check(V, true, true, Checks, Failures);
       check(V, false, false, Checks, Failures, 36, false);
       check(V, true, true, Checks, Failures, 36, true);
+      check(V, false, false, Checks, Failures, 2, false);
+      check(V, false, true, Checks, Failures, 2, false);
     }
   }
   for (unsigned I = 0; I != 1000; ++I) {
@@ -427,6 +454,33 @@ int main() {
                   "ns speedup %.2fx\n",
                   Radix, Len, Cpp, Rust, Cpp / Rust);
     }
+  }
+  auto RunBinary = [](bool Rust, const APInt &V) {
+    volatile size_t Sink = 0;
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R != 2000; ++R) {
+      SmallVector<char, 4096> Str;
+      if (Rust)
+        V.toString(Str, 2, false, false, false, false);
+      else
+        refToStringShift(V, Str, false, false, 2, false);
+      Sink += Str.size();
+    }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count() /
+           2000.0;
+  };
+  for (unsigned W : {256u, 512u, 1024u, 4096u}) {
+    unsigned N = APInt::getNumWords(W);
+    std::vector<uint64_t> Words(N);
+    for (auto &Word : Words)
+      Word = Rng();
+    APInt V(W, ArrayRef<uint64_t>(Words));
+    double Cpp = RunBinary(false, V);
+    double Rust = RunBinary(true, V);
+    std::printf("benchmark binary W=%u: c++ %.2f ns rust %.2f ns speedup "
+                "%.2fx\n",
+                W, Cpp, Rust, Cpp / Rust);
   }
   return Failures ? 1 : 0;
 }
