@@ -846,6 +846,217 @@ pub unsafe extern "C" fn llvm_stringref_count(
     count_core(hay, needle)
 }
 
+fn autosense_radix(data: &[u8]) -> (u32, usize) {
+    if data.is_empty() {
+        return (10, 0);
+    }
+    if data.len() >= 2 && data[0] == b'0' && (data[1] == b'x' || data[1] == b'X') {
+        return (16, 2);
+    }
+    if data.len() >= 2 && data[0] == b'0' && (data[1] == b'b' || data[1] == b'B') {
+        return (2, 2);
+    }
+    if data.len() >= 2 && data[0] == b'0' && data[1] == b'o' {
+        return (8, 2);
+    }
+    if data.len() > 1 && data[0] == b'0' && data[1].is_ascii_digit() {
+        return (8, 1);
+    }
+    (10, 0)
+}
+
+#[inline]
+fn digit_value(byte: u8) -> u32 {
+    match byte {
+        b'0'..=b'9' => (byte - b'0') as u32,
+        b'a'..=b'z' => (byte - b'a') as u32 + 10,
+        b'A'..=b'Z' => (byte - b'A') as u32 + 10,
+        _ => 36,
+    }
+}
+
+fn consume_unsigned_scalar(data: &[u8], radix: u32, result: &mut u64) -> (bool, usize) {
+    let mut consumed = 0;
+    while consumed < data.len() {
+        let value = digit_value(data[consumed]);
+        if value >= radix {
+            break;
+        }
+        let (mul, overflow_mul) = result.overflowing_mul(radix as u64);
+        let (add, overflow_add) = mul.overflowing_add(value as u64);
+        *result = add;
+        if overflow_mul || overflow_add {
+            return (true, 0);
+        }
+        consumed += 1;
+    }
+    (consumed == 0, consumed)
+}
+
+fn consume_unsigned_raw(data: &[u8], radix: u32, result: &mut u64) -> (bool, usize) {
+    *result = 0;
+    let chunk_len = match radix {
+        10 | 16 => 8,
+        _ => 0,
+    };
+    let mut consumed = 0;
+    if chunk_len != 0 {
+        let multiplier = if radix == 10 { 100_000_000 } else { 1u64 << 32 };
+        while consumed + chunk_len <= data.len() {
+            let word = u64::from_le_bytes(
+                data[consumed..consumed + 8]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            if word == 0x3030_3030_3030_3030 {
+                let (mul, overflow_mul) = result.overflowing_mul(multiplier);
+                if overflow_mul {
+                    let (_, _) = consume_unsigned_scalar(&data[consumed..], radix, result);
+                    return (true, 0);
+                }
+                *result = mul;
+                consumed += chunk_len;
+                continue;
+            }
+            let mut chunk = 0u64;
+            let mut valid = true;
+            for k in 0..chunk_len {
+                let value = digit_value(data[consumed + k]);
+                if value >= radix {
+                    valid = false;
+                    break;
+                }
+                chunk = chunk * radix as u64 + value as u64;
+            }
+            if !valid {
+                break;
+            }
+            let base = *result;
+            let (mul, overflow_mul) = base.overflowing_mul(multiplier);
+            let (add, overflow_add) = mul.overflowing_add(chunk);
+            if overflow_mul || overflow_add {
+                *result = base;
+                let (_, _) = consume_unsigned_scalar(&data[consumed..], radix, result);
+                return (true, 0);
+            }
+            *result = add;
+            consumed += chunk_len;
+        }
+    }
+    let (failed, tail) = consume_unsigned_scalar(&data[consumed..], radix, result);
+    if failed {
+        if consumed == 0 {
+            return (true, 0);
+        }
+        return (false, consumed);
+    }
+    (consumed + tail == 0, consumed + tail)
+}
+
+/// Autosenses the radix and advances past a base prefix.
+///
+/// # Safety
+///
+/// The pointer/length pair must describe a readable byte range.
+#[unsafe(no_mangle)]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe extern "C" fn llvm_stringref_autosense(data: *mut *const u8, len: *mut usize) -> u32 {
+    let input = unsafe { bytes(*data, *len) };
+    let (radix, skip) = autosense_radix(input);
+    unsafe {
+        *data = (*data).cast::<u8>().add(skip);
+        *len -= skip;
+    }
+    radix
+}
+
+/// Parses an unsigned integer, advancing past the consumed bytes.
+///
+/// # Safety
+///
+/// The pointer/length pair must describe a readable byte range.
+#[unsafe(no_mangle)]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe extern "C" fn llvm_stringref_consume_unsigned(
+    data: *mut *const u8,
+    len: *mut usize,
+    radix: u32,
+    result: *mut u64,
+) -> bool {
+    let mut input = unsafe { bytes(*data, *len) };
+    let mut radix = radix;
+    if radix == 0 {
+        let (detected, skip) = autosense_radix(input);
+        radix = detected;
+        input = &input[skip..];
+        unsafe {
+            *data = (*data).cast::<u8>().add(skip);
+            *len -= skip;
+        }
+    }
+    if input.is_empty() {
+        return true;
+    }
+    let mut value = 0;
+    let (failed, consumed) = consume_unsigned_raw(input, radix, &mut value);
+    unsafe { *result = value };
+    if failed {
+        return true;
+    }
+    unsafe {
+        *data = (*data).cast::<u8>().add(consumed);
+        *len -= consumed;
+    }
+    false
+}
+
+/// Parses a signed integer, advancing past the consumed bytes.
+///
+/// # Safety
+///
+/// The pointer/length pair must describe a readable byte range.
+#[unsafe(no_mangle)]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe extern "C" fn llvm_stringref_consume_signed(
+    data: *mut *const u8,
+    len: *mut usize,
+    radix: u32,
+    result: *mut i64,
+) -> bool {
+    let input = unsafe { bytes(*data, *len) };
+    if !input.starts_with(b"-") {
+        let mut data2 = *data;
+        let mut len2 = *len;
+        let mut value = 0u64;
+        let failed =
+            unsafe { llvm_stringref_consume_unsigned(&mut data2, &mut len2, radix, &mut value) };
+        unsafe {
+            *data = data2;
+            *len = len2;
+            *result = value as i64;
+        }
+        if failed || (value as i64) < 0 {
+            return true;
+        }
+        return false;
+    }
+    let mut data2: *const u8 = unsafe { (*data).cast::<u8>().add(1) };
+    let mut len2 = *len - 1;
+    let mut value = 0u64;
+    let failed =
+        unsafe { llvm_stringref_consume_unsigned(&mut data2, &mut len2, radix, &mut value) };
+    let signed = (value as i128).wrapping_neg() as i64;
+    unsafe { *result = signed };
+    if failed || signed > 0 {
+        return true;
+    }
+    unsafe {
+        *data = data2;
+        *len = len2;
+    }
+    false
+}
+
 /// Finds the first occurrence of `needle` in `hay` at or after `from`.
 ///
 /// # Safety
@@ -1559,6 +1770,59 @@ mod tests {
                 want,
                 "hay={hay:?} needle={needle:?}"
             );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn parse_unsigned_matches_cases() {
+        let cases: &[(&[u8], u32, Option<(u64, usize)>)] = &[
+            (b"", 10, None),
+            (b"0", 10, Some((0, 1))),
+            (b"42", 10, Some((42, 2))),
+            (b"0x2a", 0, Some((42, 4))),
+            (b"0X2A", 0, Some((42, 4))),
+            (b"052", 0, Some((42, 3))),
+            (b"0b101", 0, Some((5, 5))),
+            (b"0o52", 0, Some((42, 4))),
+            (b"2a", 16, Some((42, 2))),
+            (b"2A", 16, Some((42, 2))),
+            (b"42x", 10, Some((42, 2))),
+            (b"x", 10, None),
+            (b"2", 2, None),
+        ];
+        for &(input, radix, expected) in cases {
+            let mut data = input.as_ptr();
+            let mut len = input.len();
+            let mut value = 0u64;
+            let failed =
+                unsafe { llvm_stringref_consume_unsigned(&mut data, &mut len, radix, &mut value) };
+            let got = if failed {
+                None
+            } else {
+                Some((value, input.len() - len))
+            };
+            assert_eq!(got, expected, "input={input:?} radix={radix}");
+        }
+    }
+
+    #[test]
+    fn parse_signed_matches_cases() {
+        let cases: &[(&[u8], i64, usize)] = &[
+            (b"42", 42, 2),
+            (b"-42", -42, 3),
+            (b"-0", 0, 2),
+            (b"-9223372036854775808", i64::MIN, 20),
+        ];
+        for &(input, want, consumed) in cases {
+            let mut data = input.as_ptr();
+            let mut len = input.len();
+            let mut value = 0i64;
+            let failed =
+                unsafe { llvm_stringref_consume_signed(&mut data, &mut len, 10, &mut value) };
+            assert!(!failed, "input={input:?}");
+            assert_eq!(value, want, "input={input:?}");
+            assert_eq!(input.len() - len, consumed, "input={input:?}");
         }
     }
 

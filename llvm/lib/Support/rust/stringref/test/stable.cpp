@@ -101,6 +101,17 @@ int main() {
   OK &= StringRef("abc").count("") == 0;
   OK &= StringRef("abc").count("z") == 0;
   OK &= StringRef("abc").count("abcd") == 0;
+  {
+    unsigned long long U = 0;
+    OK &= !getAsUnsignedInteger("0x2a", 0, U) && U == 42;
+    OK &= getAsUnsignedInteger("42x", 10, U);
+    StringRef Rest("42x");
+    OK &= !consumeUnsignedInteger(Rest, 10, U) && U == 42 && Rest == "x";
+    long long I = 0;
+    OK &= !getAsSignedInteger("-42", 10, I) && I == -42;
+    StringRef Prefix("0b101");
+    OK &= getAutoSenseRadix(Prefix) == 2 && Prefix == "101";
+  }
   if (!OK)
     return 1;
   std::printf("stable OK\n");

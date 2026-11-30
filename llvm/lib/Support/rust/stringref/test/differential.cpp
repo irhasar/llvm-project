@@ -243,6 +243,83 @@ namespace {
   return Count;
 }
 
+[[gnu::noinline]] unsigned ref_autosense(StringRef &Str) {
+  if (Str.empty())
+    return 10;
+  if (Str.consume_front_insensitive("0x"))
+    return 16;
+  if (Str.consume_front_insensitive("0b"))
+    return 2;
+  if (Str.consume_front("0o"))
+    return 8;
+  if (Str[0] == '0' && Str.size() > 1 && isDigit(Str[1])) {
+    Str = Str.substr(1);
+    return 8;
+  }
+  return 10;
+}
+
+[[gnu::noinline]] bool ref_consume_unsigned(StringRef &Str, unsigned Radix,
+                                           unsigned long long &Result) {
+  if (Radix == 0)
+    Radix = ref_autosense(Str);
+  if (Str.empty())
+    return true;
+  StringRef Str2 = Str;
+  Result = 0;
+  while (!Str2.empty()) {
+    unsigned CharVal;
+    if (Str2[0] >= '0' && Str2[0] <= '9')
+      CharVal = Str2[0] - '0';
+    else if (Str2[0] >= 'a' && Str2[0] <= 'z')
+      CharVal = Str2[0] - 'a' + 10;
+    else if (Str2[0] >= 'A' && Str2[0] <= 'Z')
+      CharVal = Str2[0] - 'A' + 10;
+    else
+      break;
+    if (CharVal >= Radix)
+      break;
+    unsigned long long Prev = Result;
+    Result = Result * Radix + CharVal;
+    if (Result / Radix < Prev)
+      return true;
+    Str2 = Str2.substr(1);
+  }
+  if (Str.size() == Str2.size())
+    return true;
+  Str = Str2;
+  return false;
+}
+
+[[gnu::noinline]] bool ref_consume_signed(StringRef &Str, unsigned Radix,
+                                         long long &Result) {
+  unsigned long long ULLVal;
+  if (!Str.starts_with("-")) {
+    if (ref_consume_unsigned(Str, Radix, ULLVal) ||
+        (long long)ULLVal < 0)
+      return true;
+    Result = ULLVal;
+    return false;
+  }
+  StringRef Str2 = Str.drop_front(1);
+  if (ref_consume_unsigned(Str2, Radix, ULLVal) ||
+      (long long)-ULLVal > 0)
+    return true;
+  Str = Str2;
+  Result = -ULLVal;
+  return false;
+}
+
+[[gnu::noinline]] bool ref_get_unsigned(StringRef Str, unsigned Radix,
+                                        unsigned long long &Result) {
+  return ref_consume_unsigned(Str, Radix, Result) || !Str.empty();
+}
+
+[[gnu::noinline]] bool ref_get_signed(StringRef Str, unsigned Radix,
+                                      long long &Result) {
+  return ref_consume_signed(Str, Radix, Result) || !Str.empty();
+}
+
 [[gnu::noinline]] std::string cpp_lower(StringRef S) {
   return std::string(map_iterator(S.begin(), toLower),
                      map_iterator(S.end(), toLower));
@@ -658,6 +735,78 @@ void testCount(Counts &C) {
   }
 }
 
+void testParseInteger(Counts &C) {
+  std::mt19937_64 Rng(0x0badf00d);
+  const unsigned Radixes[] = {0, 2, 8, 10, 16, 36};
+  for (unsigned Case = 0; Case != 4000; ++Case) {
+    size_t Len = Case < 32 ? Case : Rng() % 256;
+    std::string Input(Len, '0');
+    for (char &Byte : Input) {
+      unsigned V = Rng() % 20;
+      Byte = V < 10 ? static_cast<char>('0' + V)
+                    : "abcXYZ+-_ "[V - 10];
+    }
+    if ((Case & 3) == 0 && Len > 0)
+      Input[0] = '-';
+    if ((Case & 7) == 0)
+      Input.insert(0, "0x");
+    if ((Case & 15) == 0)
+      Input.insert(0, "0b");
+    for (unsigned Radix : Radixes) {
+      StringRef RefA(Input), GotA(Input);
+      unsigned long long RefU = 0, GotU = 0;
+      bool RefFail = ref_consume_unsigned(RefA, Radix, RefU);
+      bool GotFail = consumeUnsignedInteger(GotA, Radix, GotU);
+      ++C.Checks;
+      if (RefFail != GotFail || RefA != GotA || (!RefFail && RefU != GotU)) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL consume_unsigned radix=%u len=%zu\n", Radix, Len);
+      }
+
+      StringRef RefS(Input), GotS(Input);
+      long long RefI = 0, GotI = 0;
+      bool RefSFail = ref_consume_signed(RefS, Radix, RefI);
+      bool GotSFail = consumeSignedInteger(GotS, Radix, GotI);
+      ++C.Checks;
+      if (RefSFail != GotSFail || RefS != GotS || (!RefSFail && RefI != GotI)) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL consume_signed radix=%u len=%zu\n", Radix, Len);
+      }
+
+      unsigned long long RefGU = 0, GotGU = 0;
+      bool RefGFail = ref_get_unsigned(Input, Radix, RefGU);
+      bool GotGFail = getAsUnsignedInteger(Input, Radix, GotGU);
+      ++C.Checks;
+      if (RefGFail != GotGFail || (!RefGFail && RefGU != GotGU)) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL get_unsigned radix=%u len=%zu\n", Radix, Len);
+      }
+
+      long long RefGI = 0, GotGI = 0;
+      bool RefGIFail = ref_get_signed(Input, Radix, RefGI);
+      bool GotGIFail = getAsSignedInteger(Input, Radix, GotGI);
+      ++C.Checks;
+      if (RefGIFail != GotGIFail || (!RefGIFail && RefGI != GotGI)) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL get_signed radix=%u len=%zu\n", Radix, Len);
+      }
+    }
+    StringRef RefR(Input), GotR(Input);
+    unsigned RefRadix = ref_autosense(RefR);
+    unsigned GotRadix = getAutoSenseRadix(GotR);
+    ++C.Checks;
+    if (RefRadix != GotRadix || RefR != GotR) {
+      ++C.Failures;
+      if (C.Failures <= 10)
+        std::printf("FAIL autosense len=%zu\n", Len);
+    }
+  }
+}
+
 void testEditDistance(Counts &C) {
   std::mt19937_64 Rng(0x5eed1234);
   for (unsigned Case = 0; Case != 5000; ++Case) {
@@ -720,7 +869,7 @@ constexpr bool HasRustBackend = true;
 constexpr bool HasRustBackend = false;
 #endif
 
-void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly, bool CompareOnly, bool RfindOnly, bool NumericOnly, bool CountOnly) {
+void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly, bool CompareOnly, bool RfindOnly, bool NumericOnly, bool CountOnly, bool ParseOnly) {
   constexpr unsigned Rounds = 2000;
   std::vector<std::string> Corpus;
   for (size_t Len : {32, 64, 256, 1024, 4096}) {
@@ -872,6 +1021,10 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
       Hit16 += "Zaaaaaaaaaaaaaa";
     Count16Hit64K.push_back(std::move(Hit16));
   }
+  std::vector<std::string> ParseDecCorpus;
+  std::vector<std::string> ParseHexCorpus;
+  ParseDecCorpus.emplace_back(65536, '0');
+  ParseHexCorpus.emplace_back(65536, '0');
   std::vector<std::string> CmpCorpus;
   std::string CmpAll(65536, 'a');
   std::string CmpLast(65536, 'a');
@@ -1165,6 +1318,37 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
         [](StringRef S, StringRef C) { return S.count(C); }, Set, Needle);
   };
 
+  auto ReportParse = [&](const char *Name,
+                           const std::vector<std::string> &Set,
+                           unsigned Radix, bool Signed) {
+    ReportFind(
+        Name, [Radix, Signed](StringRef S, StringRef) {
+          if (Signed) {
+            long long Value = 0;
+            return ref_get_signed(S, Radix, Value)
+                       ? size_t(0)
+                       : static_cast<size_t>(Value);
+          }
+          unsigned long long Value = 0;
+          return ref_get_unsigned(S, Radix, Value)
+                     ? size_t(0)
+                     : static_cast<size_t>(Value);
+        },
+        [Radix, Signed](StringRef S, StringRef) {
+          if (Signed) {
+            long long Value = 0;
+            return getAsSignedInteger(S, Radix, Value)
+                       ? size_t(0)
+                       : static_cast<size_t>(Value);
+          }
+          unsigned long long Value = 0;
+          return getAsUnsignedInteger(S, Radix, Value)
+                     ? size_t(0)
+                     : static_cast<size_t>(Value);
+        },
+        Set, StringRef());
+  };
+
   auto ReportInsString = [&](const char *Name,
                              const std::vector<std::string> &Set,
                              StringRef Needle, bool Reverse) {
@@ -1183,6 +1367,13 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
           [](StringRef S, StringRef C) { return S.find_insensitive(C, 0); },
           Set, Needle);
   };
+
+  if (ParseOnly) {
+    ReportParse("parse unsigned dec zeros 64K", ParseDecCorpus, 10, false);
+    ReportParse("parse unsigned hex zeros 64K", ParseHexCorpus, 16, false);
+    ReportParse("parse signed dec zeros 64K", ParseDecCorpus, 10, true);
+    return;
+  }
 
   if (CountOnly) {
     ReportCount("count 2B miss 64K", Count2Miss64K, "zq");
@@ -1432,6 +1623,9 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
   ReportCount("count 2B hit 64K", Count2Hit64K, "zq");
   ReportCount("count 16B miss 64K", Count16Miss64K, "Zaaaaaaaaaaaaaa");
   ReportCount("count 16B hit 64K", Count16Hit64K, "Zaaaaaaaaaaaaaa");
+  ReportParse("parse unsigned dec zeros 64K", ParseDecCorpus, 10, false);
+  ReportParse("parse unsigned hex zeros 64K", ParseHexCorpus, 16, false);
+  ReportParse("parse signed dec zeros 64K", ParseDecCorpus, 10, true);
 }
 
 } // namespace
@@ -1445,6 +1639,7 @@ int main(int Argc, char **Argv) {
   bool RfindOnly = false;
   bool NumericOnly = false;
   bool CountOnly = false;
+  bool ParseOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   for (int I = 1; I != Argc; ++I) {
     StringRef Arg(Argv[I]);
@@ -1468,6 +1663,8 @@ int main(int Argc, char **Argv) {
       NumericOnly = true;
     } else if (Arg == "--bench=count") {
       CountOnly = true;
+    } else if (Arg == "--bench=parse") {
+      ParseOnly = true;
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", Argv[I]);
       return 2;
@@ -1489,13 +1686,14 @@ int main(int Argc, char **Argv) {
     testRfindString(C);
     testCompareNumeric(C);
     testCount(C);
+    testParseInteger(C);
     testEditDistance(C);
     std::printf("corpus: %llu checks, %llu mismatches\n", C.Checks,
                 C.Failures);
     if (C.Failures)
       return 1;
   }
-  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly, CompareOnly, RfindOnly, NumericOnly, CountOnly);
+  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly, CompareOnly, RfindOnly, NumericOnly, CountOnly, ParseOnly);
   if (!NoChecks)
     std::printf("OK: Rust StringRef case conversion matches C++\n");
   return 0;

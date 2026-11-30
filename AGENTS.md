@@ -472,13 +472,13 @@ corpora and timing loop; only the search function changes. The corpora include
 4 KiB/64 KiB full scans, 1-64 byte early hits, and single-byte searches.
 
 `test/differential.cpp` compares public methods against exact C++ references
-over 1,850,206 checks on 5,006 search inputs, 3,000 find cases, 3,000 reverse
+over 1,950,206 checks on 5,006 search inputs, 3,000 find cases, 3,000 reverse
 search cases, 3,000 count cases, 3,000 case-insensitive search cases, 4,000
-case-insensitive compare cases, 4,000 numeric compare cases, and 5,000
-edit-distance pairs, including all byte values, embedded NULs, eight character
-sets (empty, ASCII, NUL, high bytes, and mixed sets), five `From` positions for
-every search, both replacement modes, insensitive mode, and seven
-`MaxEditDistance` values.
+case-insensitive compare cases, 4,000 numeric compare cases, 4,000 integer
+parse cases, and 5,000 edit-distance pairs, including all byte values,
+embedded NULs, eight character sets (empty, ASCII, NUL, high bytes, and mixed
+sets), five `From` positions for every search, both replacement modes,
+insensitive mode, and seven `MaxEditDistance` values.
 `test/stable.cpp` runs with the option on and off. Five pinned runs: lower
 1.08x, upper 1.12x, `find_first_of` 9.57x, `find_first_not_of` 23.57x,
 `find_last_of` 21.10x, and `find_last_not_of` 20.97x on 4 KiB/64 KiB scans;
@@ -492,17 +492,18 @@ visible as the documented exception. `find` is 31-37x for two-byte needles and
 `rfind_insensitive` 15.9-56.7x; case-insensitive compare/prefix/suffix is
 32.6-34.3x; `rfind` is 89-99x on long misses and hits near the start, with
 call-bound hits at the end at 0.88x; `compare_numeric` is 14-21x on long digit
-runs; `count` is 3.8-329x on the 64 KiB miss/hit rows. The search benchmarks
-use `--bench=find`, `--bench=insensitive`, `--bench=compare`, `--bench=rfind`,
-`--bench=numeric`, and `--bench=count`. Short 1-64 byte hits
+runs; `count` is 3.8-329x on the 64 KiB miss/hit rows; integer parsing is
+16-18x on 64 KiB zero runs. The search benchmarks use `--bench=find`,
+`--bench=insensitive`, `--bench=compare`, `--bench=rfind`, `--bench=numeric`,
+`--bench=count`, and `--bench=parse`. Short 1-64 byte hits
 are call-bound and measure
 0.3-0.7x; the 64B early and 63B-prefix rows verify the scalar check avoids
 AVX2 dispatch, while the 64B miss rows (4.34x and 4.35x) verify both AVX2
 blocks run without a 31-byte scalar tail. The 32-63B miss rows verify the
 scalar path checks the final byte once. Keep those rows visible. The crate uses
-`opt-level = "s"`; the stripped Rust archive is 2,494,542 bytes. Fully
+`opt-level = "s"`; the stripped Rust archive is 2,497,386 bytes. Fully
 stripped, the stable binary is 64 bytes smaller than C++ (1,218,992 off,
-1,218,928 on); with debug symbols stripped only it is 408 bytes (0.026%)
+1,218,928 on); with debug symbols stripped only it is 400 bytes (0.026%)
 larger because of Rust symbol/unwind metadata. Edit-only process rows are C++
 1,581.57 ms / 4.12 MiB and Rust 384.95 ms / 4.25 MiB; find-only rows are C++
 1,948.74 ms / 4.25 MiB and Rust 14.28 ms / 4.38 MiB; insensitive-only rows are
@@ -510,9 +511,10 @@ C++ 2,686.60 ms / 5.38 MiB and Rust 49.19 ms / 5.50 MiB; compare-only rows are
 C++ 757.82 ms / 5.27 MiB and Rust 27.12 ms / 5.28 MiB; reverse-only rows are
 C++ 1,591.30 ms / 5.34 MiB and Rust 20.27 ms / 5.47 MiB; numeric-only rows are
 C++ 306.90 ms / 5.40 MiB and Rust 24.14 ms / 5.62 MiB; count-only rows are C++
-726.17 ms / 5.75 MiB and Rust 71.28 ms / 5.88 MiB, with RSS ranges touching at
-one page. A clean `LLVMSupport` sample is C++ 53,969.07 ms / 321.93 MiB versus
-Rust 53,659.80 ms / 322.06 MiB. A weak
+726.17 ms / 5.75 MiB and Rust 71.28 ms / 5.88 MiB; parse-only rows are C++
+816.48 ms / 5.75 MiB and Rust 53.37 ms / 6.00 MiB, with RSS ranges touching at
+one page. A clean `LLVMSupport` sample is C++ 53,980.84 ms / 322.04 MiB versus
+Rust 53,816.50 ms / 322.11 MiB. A weak
 `rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
 working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
 build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`

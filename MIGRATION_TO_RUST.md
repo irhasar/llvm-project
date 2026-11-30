@@ -420,7 +420,7 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
-| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind`; 32.6-34.3x case-insensitive compare/prefix/suffix; 89-99x `rfind` on long misses/starts; 14-21x `compare_numeric` on long digit runs; 3.8-329x `count` on 64 KiB corpora |
+| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind`; 32.6-34.3x case-insensitive compare/prefix/suffix; 89-99x `rfind` on long misses/starts; 14-21x `compare_numeric` on long digit runs; 3.8-329x `count`; 16-18x integer parsing on 64 KiB zero runs |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -2006,6 +2006,42 @@ versus 1,560,232 (408 bytes, 0.026%, larger). The stripped Rust archive is
 2,494,542 bytes. A clean `LLVMSupport` sample is C++ 53,969.07 ms / 321.93 MiB
 versus Rust 53,659.80 ms / 322.06 MiB; option-off preprocessed `StringRef.cpp`
 remains identical to the phase-23 baseline.
+
+## Twenty-fifth port: unsigned and signed integer parsing
+
+`getAutoSenseRadix`, `consumeUnsignedInteger`, and `consumeSignedInteger` are
+now ported behind `LLVM_ENABLE_RUST_STRINGREF`; `getAsUnsignedInteger` and
+`getAsSignedInteger` call the Rust consumers and keep their whole-string check
+in C++. Rust preserves the C++ autosense prefixes (`0x`, `0b`, `0o`, leading
+zero octal), leaves the input unchanged on overflow, and reproduces the
+wrapped result the C++ loop would have produced. Radix 10 and 16 consume eight
+digits per iteration, with a `u64` "00000000" fast path; overflow falls back to
+the scalar loop at the same digit so the failure result is unchanged.
+
+The differential corpus grows to 1,950,206 checks with zero mismatches on and
+off, including 4,000 parse cases over radices 0/2/8/10/16/36, signs, prefixes,
+invalid characters, 0-255 byte inputs, and overflow. The stable test adds
+`0x2a`, `42x`, `-42`, and `0b101` goldens. Seventeen crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `getAsUnsignedInteger` dec zeros, 64 KiB | 135,103.73 (135,033.10-135,475.11) | 7,645.28 (7,594.93-7,834.70) | 17.66x (17.24-17.83) |
+| `getAsUnsignedInteger` hex zeros, 64 KiB | 135,307.17 (134,854.39-135,676.42) | 8,268.66 (7,762.66-9,216.31) | 16.40x (14.72-17.40) |
+| `getAsSignedInteger` dec zeros, 64 KiB | 134,982.59 (134,966.61-135,892.87) | 7,637.65 (7,601.49-7,820.34) | 17.67x (17.31-17.88) |
+
+Parse-only process rows over five pinned runs are C++ 816.48 ms and 5.75 MiB
+median peak RSS (range 5.75-5.88), Rust 53.37 ms and 6.00 MiB (range
+5.75-6.12); the RSS ranges touch at one page.
+
+Fully stripped, the stable binary remains 64 bytes smaller than C++
+(1,218,992 off, 1,218,928 on); with debug symbols only stripped it is 1,560,632
+versus 1,560,232 (400 bytes, 0.026%, larger). The stripped Rust archive is
+2,497,386 bytes. A clean `LLVMSupport` sample is C++ 53,980.84 ms / 322.04 MiB
+versus Rust 53,816.50 ms / 322.11 MiB; option-off preprocessed `StringRef.cpp`
+remains identical to the phase-24 baseline.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 

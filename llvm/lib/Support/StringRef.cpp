@@ -50,6 +50,11 @@ int llvm_stringref_compare_insensitive(const char *, size_t, const char *,
 size_t llvm_stringref_rfind(const char *, size_t, const char *, size_t);
 int llvm_stringref_compare_numeric(const char *, size_t, const char *, size_t);
 size_t llvm_stringref_count(const char *, size_t, const char *, size_t);
+unsigned llvm_stringref_autosense(const char **, size_t *);
+bool llvm_stringref_consume_unsigned(const char **, size_t *, unsigned,
+                                     unsigned long long *);
+bool llvm_stringref_consume_signed(const char **, size_t *, unsigned,
+                                   long long *);
 }
 #endif
 
@@ -526,6 +531,13 @@ size_t StringRef::count(StringRef Str) const {
 }
 
 unsigned llvm::getAutoSenseRadix(StringRef &Str) {
+#ifdef LLVM_RUST_STRINGREF
+  const char *Data = Str.data();
+  size_t Len = Str.size();
+  unsigned Radix = llvm_stringref_autosense(&Data, &Len);
+  Str = StringRef(Data, Len);
+  return Radix;
+#else
   if (Str.empty())
     return 10;
 
@@ -544,10 +556,18 @@ unsigned llvm::getAutoSenseRadix(StringRef &Str) {
   }
 
   return 10;
+#endif
 }
 
 bool llvm::consumeUnsignedInteger(StringRef &Str, unsigned Radix,
                                   unsigned long long &Result) {
+#ifdef LLVM_RUST_STRINGREF
+  const char *Data = Str.data();
+  size_t Len = Str.size();
+  bool Failed = llvm_stringref_consume_unsigned(&Data, &Len, Radix, &Result);
+  Str = StringRef(Data, Len);
+  return Failed;
+#else
   // Autosense radix if not specified.
   if (Radix == 0)
     Radix = getAutoSenseRadix(Str);
@@ -592,10 +612,18 @@ bool llvm::consumeUnsignedInteger(StringRef &Str, unsigned Radix,
 
   Str = Str2;
   return false;
+#endif
 }
 
 bool llvm::consumeSignedInteger(StringRef &Str, unsigned Radix,
                                 long long &Result) {
+#ifdef LLVM_RUST_STRINGREF
+  const char *Data = Str.data();
+  size_t Len = Str.size();
+  bool Failed = llvm_stringref_consume_signed(&Data, &Len, Radix, &Result);
+  Str = StringRef(Data, Len);
+  return Failed;
+#else
   unsigned long long ULLVal;
 
   // Handle positive strings first.
@@ -620,6 +648,7 @@ bool llvm::consumeSignedInteger(StringRef &Str, unsigned Radix,
   Str = Str2;
   Result = -ULLVal;
   return false;
+#endif
 }
 
 /// GetAsUnsignedInteger - Workhorse method that converts a integer character
