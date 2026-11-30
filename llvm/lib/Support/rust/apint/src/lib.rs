@@ -114,6 +114,7 @@ pub unsafe extern "C" fn llvm_apint_to_string_radix(
         10 => unsafe {
             format_limbs::<10, 1_000_000_000, 9>(&mut limbs, words_len, grouping, upper, out, cap)
         },
+        16 => unsafe { format_hex(&limbs, words_len, grouping, upper, out, cap) },
         36 => unsafe {
             format_limbs::<36, 4_738_381_338_321_616_896, 12>(
                 &mut limbs, words_len, grouping, upper, out, cap,
@@ -121,6 +122,77 @@ pub unsafe extern "C" fn llvm_apint_to_string_radix(
         },
         _ => 0,
     }
+}
+
+const fn make_hex_table() -> [u32; 65536] {
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let mut table = [0u32; 65536];
+    let mut value = 0usize;
+    while value < 65536 {
+        let mut bytes = [0u8; 4];
+        let mut v = value;
+        let mut i = 0usize;
+        while i < 4 {
+            bytes[i] = LOWER[v & 0xf];
+            v >>= 4;
+            i += 1;
+        }
+        table[value] = u32::from_le_bytes(bytes);
+        value += 1;
+    }
+    table
+}
+
+static HEX_TABLE: [u32; 65536] = make_hex_table();
+
+unsafe fn format_hex(
+    limbs: &[u64; MAX_WORDS],
+    words_len: usize,
+    grouping: u32,
+    upper: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let mut reversed = [0u8; 8192];
+    let mut len = 0usize;
+    for word in limbs.iter().take(words_len) {
+        let mut shift = 0usize;
+        while shift < 64 {
+            let digits = HEX_TABLE[((word >> shift) & 0xffff) as usize].to_le_bytes();
+            core::ptr::copy_nonoverlapping(digits.as_ptr(), reversed.as_mut_ptr().add(len), 4);
+            len += 4;
+            shift += 16;
+        }
+    }
+    reversed[..len].reverse();
+    let mut first = 0usize;
+    while first + 1 < len && reversed[first] == b'0' {
+        first += 1;
+    }
+    let digits_len = len - first;
+    let grouping = grouping.max(1) as usize;
+    let extra = if grouping > 1 {
+        (digits_len - 1) / grouping
+    } else {
+        0
+    };
+    if digits_len + extra > cap {
+        return 0;
+    }
+    let mut o = 0usize;
+    for i in 0..digits_len {
+        if grouping > 1 && i > 0 && (digits_len - i) % grouping == 0 {
+            *out.add(o) = b'\'';
+            o += 1;
+        }
+        let mut c = reversed[first + i];
+        if upper != 0 && c > b'9' {
+            c -= 32;
+        }
+        *out.add(o) = c;
+        o += 1;
+    }
+    o
 }
 
 const fn make_binary_table() -> [u64; 256] {

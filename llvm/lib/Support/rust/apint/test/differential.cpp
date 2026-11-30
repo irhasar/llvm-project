@@ -229,6 +229,8 @@ int main() {
       check(V, true, true, Checks, Failures, 36, true);
       check(V, false, false, Checks, Failures, 2, false);
       check(V, false, true, Checks, Failures, 2, false);
+      check(V, true, false, Checks, Failures, 16, false);
+      check(V, false, true, Checks, Failures, 16, true);
     }
   }
   for (unsigned I = 0; I != 1000; ++I) {
@@ -481,6 +483,36 @@ int main() {
     std::printf("benchmark binary W=%u: c++ %.2f ns rust %.2f ns speedup "
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
+  }
+  auto RunPowFormat = [](bool Rust, const APInt &V, unsigned Radix,
+                         bool Upper) {
+    volatile size_t Sink = 0;
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R != 2000; ++R) {
+      SmallVector<char, 4096> Str;
+      if (Rust)
+        V.toString(Str, Radix, false, false, Upper, false);
+      else
+        refToStringShift(V, Str, false, false, Radix, Upper);
+      Sink += Str.size();
+    }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count() /
+           2000.0;
+  };
+  for (unsigned W : {256u, 512u, 1024u, 4096u}) {
+    unsigned N = APInt::getNumWords(W);
+    std::vector<uint64_t> Words(N);
+    for (auto &Word : Words)
+      Word = Rng();
+    APInt V(W, ArrayRef<uint64_t>(Words));
+    for (unsigned Radix : {16u}) {
+      double Cpp = RunPowFormat(false, V, Radix, false);
+      double Rust = RunPowFormat(true, V, Radix, false);
+      std::printf("benchmark powfmt r=%u W=%u: c++ %.2f ns rust %.2f ns "
+                  "speedup %.2fx\n",
+                  Radix, W, Cpp, Rust, Cpp / Rust);
+    }
   }
   return Failures ? 1 : 0;
 }

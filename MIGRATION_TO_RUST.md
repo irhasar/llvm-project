@@ -2474,6 +2474,34 @@ with debug symbols stripped only (1,595,672 versus 1,582,784, 0.814%); `.text`
 grows by 11,680 bytes. The stripped Rust archive is 11,230 bytes. Option-off
 preprocessed `APInt.cpp` remains identical to the phase-38 baseline.
 
+## Fortieth port: APInt hexadecimal formatting
+
+`APInt::toString` radix 16 now formats through Rust for widths 65 through 4096.
+Rust looks up each 16-bit chunk in a 65536-entry table that packs four
+lower-case hex digits into a `u32`, writes four bytes per lookup, reverses the
+digit buffer, trims leading zeros, applies upper-case conversion, and inserts
+four-digit separators. C++ keeps signed negation, prefixes, the single-word
+path, widths above 4096, and the other radices.
+
+The differential corpus is 32,616 checks, including hexadecimal formatting at
+every tested width, with zero mismatches on and off. Five pinned runs on this
+Zen 4 host:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 256 | 534.59 (530.55-554.36) | 140.00 (126.05-152.56) | 3.96x (3.48-4.24) |
+| 512 | 1,560.59 (1,500.44-1,781.12) | 162.75 (145.55-213.84) | 9.47x (8.33-11.86) |
+| 1024 | 4,843.46 (4,784.92-5,499.99) | 181.04 (173.71-205.73) | 26.82x (23.26-30.41) |
+| 4096 | 62,248.17 (61,813.12-63,630.65) | 439.75 (426.74-445.87) | 141.52x (139.61-149.11) |
+
+The differential process takes 13,698.54 ms with 4.50 MiB peak RSS over five
+runs, dominated by the C++ reference. The 65536-entry table dominates binary
+size: the test binary grows by 274,336 bytes fully stripped (1,513,840 versus
+1,239,504, 22.1%) and by 275,032 bytes with debug symbols stripped only
+(1,858,304 versus 1,583,272, 17.4%); `.text` grows by 275,144 bytes. The
+stripped Rust archive is 276,254 bytes. Option-off preprocessed `APInt.cpp`
+remains identical to the phase-39 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the
