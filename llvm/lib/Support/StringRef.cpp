@@ -25,8 +25,7 @@ extern "C" __attribute__((weak)) void rust_eh_personality() {}
 
 #ifdef LLVM_RUST_STRINGREF
 extern "C" {
-size_t llvm_stringref_lower(const char *, size_t, char *);
-size_t llvm_stringref_upper(const char *, size_t, char *);
+size_t llvm_stringref_case_convert(const char *, size_t, char *, bool);
 size_t llvm_stringref_find_first_of(const char *, size_t, const char *, size_t,
                                     size_t);
 size_t llvm_stringref_find_first_not_of(const char *, size_t, const char *,
@@ -128,7 +127,7 @@ unsigned llvm::StringRef::edit_distance_insensitive(
 std::string StringRef::lower() const {
 #ifdef LLVM_RUST_STRINGREF
   std::string Result(size(), '\0');
-  llvm_stringref_lower(data(), size(), Result.data());
+  llvm_stringref_case_convert(data(), size(), Result.data(), false);
   return Result;
 #else
   return std::string(map_iterator(begin(), toLower),
@@ -139,7 +138,7 @@ std::string StringRef::lower() const {
 std::string StringRef::upper() const {
 #ifdef LLVM_RUST_STRINGREF
   std::string Result(size(), '\0');
-  llvm_stringref_upper(data(), size(), Result.data());
+  llvm_stringref_case_convert(data(), size(), Result.data(), true);
   return Result;
 #else
   return std::string(map_iterator(begin(), toUpper),

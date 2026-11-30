@@ -249,6 +249,16 @@ void benchmark(BenchBackend Backend) {
   std::vector<std::string> TrimCorpus;
   for (size_t Len : {4096, 65536})
     TrimCorpus.emplace_back(Len, ' ');
+  std::vector<std::string> ShortFirstCorpus;
+  std::vector<std::string> ShortLastCorpus;
+  for (size_t Len : {1, 2, 4, 8, 16, 32, 64}) {
+    std::string First(Len, ' ');
+    First[Len > 1 ? 1 : 0] = 'x';
+    ShortFirstCorpus.push_back(std::move(First));
+    std::string Last(Len, ' ');
+    Last[Len - 1] = 'x';
+    ShortLastCorpus.push_back(std::move(Last));
+  }
   auto TimeFind = [&](const std::vector<std::string> &Set, auto Fn,
                       StringRef Chars) {
     auto Start = std::chrono::steady_clock::now();
@@ -287,6 +297,30 @@ void benchmark(BenchBackend Backend) {
         [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
     std::printf("benchmark find_last_not_of: c++ fallback %.2f ns\n",
                 LastNot);
+    double FirstOfEarly = TimeFind(ShortFirstCorpus,
+        [](StringRef S, StringRef C) { return S.find_first_of(C, 0); }, "x");
+    std::printf("benchmark find_first_of early: c++ fallback %.2f ns\n",
+                FirstOfEarly);
+    double FirstNotEarly = TimeFind(ShortFirstCorpus,
+        [](StringRef S, StringRef C) { return S.find_first_not_of(C); }, " ");
+    std::printf("benchmark find_first_not_of early: c++ fallback %.2f ns\n",
+                FirstNotEarly);
+    double LastOfEarly = TimeFind(ShortLastCorpus,
+        [](StringRef S, StringRef C) { return S.find_last_of(C); }, "x");
+    std::printf("benchmark find_last_of early: c++ fallback %.2f ns\n",
+                LastOfEarly);
+    double LastNotEarly = TimeFind(ShortLastCorpus,
+        [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
+    std::printf("benchmark find_last_not_of early: c++ fallback %.2f ns\n",
+                LastNotEarly);
+    double FirstNotChar = TimeFind(ShortFirstCorpus,
+        [](StringRef S, StringRef) { return S.find_first_not_of(' '); }, " ");
+    std::printf("benchmark find_first_not_of char: c++ fallback %.2f ns\n",
+                FirstNotChar);
+    double LastNotChar = TimeFind(ShortLastCorpus,
+        [](StringRef S, StringRef) { return S.find_last_not_of(' '); }, " ");
+    std::printf("benchmark find_last_not_of char: c++ fallback %.2f ns\n",
+                LastNotChar);
     return;
   }
 
@@ -348,6 +382,40 @@ void benchmark(BenchBackend Backend) {
              },
              [](StringRef S, StringRef C) { return S.find_last_not_of(C); },
              TrimCorpus, " ");
+  ReportFind("find_first_of early",
+             [](StringRef S, StringRef C) { return ref_find_first_of(S, C, 0); },
+             [](StringRef S, StringRef C) { return S.find_first_of(C, 0); },
+             ShortFirstCorpus, "x");
+  ReportFind("find_first_not_of early",
+             [](StringRef S, StringRef C) {
+               return ref_find_first_not_of(S, C, 0);
+             },
+             [](StringRef S, StringRef C) { return S.find_first_not_of(C); },
+             ShortFirstCorpus, " ");
+  ReportFind("find_last_of early",
+             [](StringRef S, StringRef C) {
+               return ref_find_last_of(S, C, StringRef::npos);
+             },
+             [](StringRef S, StringRef C) { return S.find_last_of(C); },
+             ShortLastCorpus, "x");
+  ReportFind("find_last_not_of early",
+             [](StringRef S, StringRef C) {
+               return ref_find_last_not_of(S, C, StringRef::npos);
+             },
+             [](StringRef S, StringRef C) { return S.find_last_not_of(C); },
+             ShortLastCorpus, " ");
+  ReportFind("find_first_not_of char",
+             [](StringRef S, StringRef) {
+               return ref_find_first_not_of(S, ' ', 0);
+             },
+             [](StringRef S, StringRef) { return S.find_first_not_of(' '); },
+             ShortFirstCorpus, " ");
+  ReportFind("find_last_not_of char",
+             [](StringRef S, StringRef) {
+               return ref_find_last_not_of(S, ' ', StringRef::npos);
+             },
+             [](StringRef S, StringRef) { return S.find_last_not_of(' '); },
+             ShortLastCorpus, " ");
 }
 
 } // namespace

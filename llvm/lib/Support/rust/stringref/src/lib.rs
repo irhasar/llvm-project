@@ -175,34 +175,9 @@ mod avx2 {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn case_convert(src: &[u8], dst: *mut u8, upper: bool) -> usize {
-    use core::arch::x86_64::*;
     let mut i = 0;
     if src.len() >= 32 && avx2::available() {
         i = unsafe { avx2::case_convert(src.as_ptr(), src.len(), dst, upper) };
-    }
-    let lower_bound = unsafe {
-        _mm_set1_epi8(if upper {
-            b'a' as i8 - 1
-        } else {
-            b'A' as i8 - 1
-        })
-    };
-    let upper_bound = unsafe {
-        _mm_set1_epi8(if upper {
-            b'z' as i8 + 1
-        } else {
-            b'Z' as i8 + 1
-        })
-    };
-    let delta = unsafe { _mm_set1_epi8(if upper { -32 } else { 32 }) };
-    while i + 16 <= src.len() {
-        let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i).cast()) };
-        let above_lower = unsafe { _mm_cmpgt_epi8(v, lower_bound) };
-        let below_upper = unsafe { _mm_cmpgt_epi8(upper_bound, v) };
-        let in_range = unsafe { _mm_and_si128(above_lower, below_upper) };
-        let converted = unsafe { _mm_add_epi8(v, _mm_and_si128(in_range, delta)) };
-        unsafe { _mm_storeu_si128(dst.add(i).cast(), converted) };
-        i += 16;
     }
     while i < src.len() {
         let byte = src[i];
@@ -230,6 +205,46 @@ unsafe fn case_convert(src: &[u8], dst: *mut u8, upper: bool) -> usize {
     src.len()
 }
 
+#[inline]
+fn find_first_of_core(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize {
+    if from >= hay.len() {
+        return NONE;
+    }
+    if chars.is_empty() {
+        return if invert { from } else { NONE };
+    }
+    let bits = build_bits(chars);
+    if chars.len() > 8 {
+        return hay
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find_map(|(i, &byte)| (bit_set(&bits, byte) != invert).then_some(i))
+            .unwrap_or(NONE);
+    }
+    let mut i = from;
+    let scalar_end = (i + 16).min(hay.len());
+    while i < scalar_end {
+        if bit_set(&bits, hay[i]) != invert {
+            return i;
+        }
+        i += 1;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hay.len() >= 64 && avx2::available() {
+            i = unsafe { avx2::find_first_of(hay.as_ptr(), hay.len(), i, chars, invert) };
+        }
+    }
+    while i < hay.len() {
+        if bit_set(&bits, hay[i]) != invert {
+            return i;
+        }
+        i += 1;
+    }
+    NONE
+}
+
 /// Finds the first byte in `chars`.
 ///
 /// # Safety
@@ -245,60 +260,7 @@ pub unsafe extern "C" fn llvm_stringref_find_first_of(
 ) -> usize {
     let hay = unsafe { bytes(hay, hay_len) };
     let chars = unsafe { bytes(chars, chars_len) };
-    if chars.is_empty() || from >= hay.len() {
-        return NONE;
-    }
-    if chars.len() > 8 {
-        let bits = build_bits(chars);
-        return hay
-            .iter()
-            .enumerate()
-            .skip(from)
-            .find_map(|(i, &byte)| bit_set(&bits, byte).then_some(i))
-            .unwrap_or(NONE);
-    }
-    let mut i = from;
-    let bits = build_bits(chars);
-    let scalar_end = (i + 16).min(hay.len());
-    while i < scalar_end {
-        if bit_set(&bits, hay[i]) {
-            return i;
-        }
-        i += 1;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if hay.len() >= 64 && avx2::available() {
-            i = unsafe { avx2::find_first_of(hay.as_ptr(), hay.len(), i, chars, false) };
-        }
-        if i + 16 <= hay.len() {
-            use core::arch::x86_64::*;
-            let mut masks = [unsafe { _mm_setzero_si128() }; 8];
-            let count = chars.len().min(masks.len());
-            for (slot, &byte) in masks.iter_mut().zip(chars) {
-                *slot = unsafe { _mm_set1_epi8(byte as i8) };
-            }
-            while i + 16 <= hay.len() {
-                let v = unsafe { _mm_loadu_si128(hay.as_ptr().add(i).cast()) };
-                let mut found = unsafe { _mm_setzero_si128() };
-                for &mask in &masks[..count] {
-                    found = unsafe { _mm_or_si128(found, _mm_cmpeq_epi8(v, mask)) };
-                }
-                let bits = unsafe { _mm_movemask_epi8(found) } as u32;
-                if bits != 0 {
-                    return i + bits.trailing_zeros() as usize;
-                }
-                i += 16;
-            }
-        }
-    }
-    while i < hay.len() {
-        if bit_set(&bits, hay[i]) {
-            return i;
-        }
-        i += 1;
-    }
-    NONE
+    find_first_of_core(hay, chars, from, false)
 }
 
 /// Finds the first byte not in `chars`.
@@ -316,63 +278,11 @@ pub unsafe extern "C" fn llvm_stringref_find_first_not_of(
 ) -> usize {
     let hay = unsafe { bytes(hay, hay_len) };
     let chars = unsafe { bytes(chars, chars_len) };
-    if from >= hay.len() {
-        return NONE;
-    }
-    let bits = build_bits(chars);
-    if chars.len() > 8 {
-        return hay
-            .iter()
-            .enumerate()
-            .skip(from)
-            .find_map(|(i, &byte)| (!bit_set(&bits, byte)).then_some(i))
-            .unwrap_or(NONE);
-    }
-    let mut i = from;
-    let scalar_end = (i + 16).min(hay.len());
-    while i < scalar_end {
-        if !bit_set(&bits, hay[i]) {
-            return i;
-        }
-        i += 1;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if hay.len() >= 64 && avx2::available() {
-            i = unsafe { avx2::find_first_of(hay.as_ptr(), hay.len(), i, chars, true) };
-        }
-        if i + 16 <= hay.len() {
-            use core::arch::x86_64::*;
-            let mut masks = [unsafe { _mm_setzero_si128() }; 8];
-            let count = chars.len().min(masks.len());
-            for (slot, &byte) in masks.iter_mut().zip(chars) {
-                *slot = unsafe { _mm_set1_epi8(byte as i8) };
-            }
-            while i + 16 <= hay.len() {
-                let v = unsafe { _mm_loadu_si128(hay.as_ptr().add(i).cast()) };
-                let mut found = unsafe { _mm_setzero_si128() };
-                for &mask in &masks[..count] {
-                    found = unsafe { _mm_or_si128(found, _mm_cmpeq_epi8(v, mask)) };
-                }
-                let bits = (!(unsafe { _mm_movemask_epi8(found) } as u32)) & 0xffff;
-                if bits != 0 {
-                    return i + bits.trailing_zeros() as usize;
-                }
-                i += 16;
-            }
-        }
-    }
-    while i < hay.len() {
-        if !bit_set(&bits, hay[i]) {
-            return i;
-        }
-        i += 1;
-    }
-    NONE
+    find_first_of_core(hay, chars, from, true)
 }
 
 #[inline]
-unsafe fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize {
+fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize {
     let end = from.min(hay.len());
     if end == 0 {
         return NONE;
@@ -397,30 +307,6 @@ unsafe fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) ->
                 return found;
             }
             i = boundary;
-        }
-        if i >= 16 {
-            use core::arch::x86_64::*;
-            let mut masks = [unsafe { _mm_setzero_si128() }; 8];
-            let count = chars.len().min(masks.len());
-            for (slot, &byte) in masks.iter_mut().zip(chars) {
-                *slot = unsafe { _mm_set1_epi8(byte as i8) };
-            }
-            while i >= 16 {
-                let start = i - 16;
-                let v = unsafe { _mm_loadu_si128(hay.as_ptr().add(start).cast()) };
-                let mut found = unsafe { _mm_setzero_si128() };
-                for &mask in &masks[..count] {
-                    found = unsafe { _mm_or_si128(found, _mm_cmpeq_epi8(v, mask)) };
-                }
-                let mut bits = unsafe { _mm_movemask_epi8(found) } as u32 & 0xffff;
-                if invert {
-                    bits = (!bits) & 0xffff;
-                }
-                if bits != 0 {
-                    return start + (31 - bits.leading_zeros()) as usize;
-                }
-                i = start;
-            }
         }
     }
     while i != 0 {
@@ -450,7 +336,7 @@ pub unsafe extern "C" fn llvm_stringref_find_last_of(
     if hay.is_empty() {
         return NONE;
     }
-    unsafe { find_last_impl(hay, chars, from, false) }
+    find_last_impl(hay, chars, from, false)
 }
 
 /// Finds the last byte not in `chars`.
@@ -471,45 +357,27 @@ pub unsafe extern "C" fn llvm_stringref_find_last_not_of(
     if hay.is_empty() {
         return NONE;
     }
-    unsafe { find_last_impl(hay, chars, from, true) }
+    find_last_impl(hay, chars, from, true)
 }
 
-/// Writes the ASCII lowercase form of every byte.
+/// Writes the ASCII lowercase or uppercase form of every byte.
 ///
 /// # Safety
 ///
 /// `dst` must be writable for `src_len` bytes. `src` may be null when
 /// `src_len` is zero.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn llvm_stringref_lower(
+pub unsafe extern "C" fn llvm_stringref_case_convert(
     src: *const u8,
     src_len: usize,
     dst: *mut u8,
+    upper: bool,
 ) -> usize {
     if src_len == 0 {
         return 0;
     }
     let src = unsafe { bytes(src, src_len) };
-    unsafe { case_convert(src, dst, false) }
-}
-
-/// Writes the ASCII uppercase form of every byte.
-///
-/// # Safety
-///
-/// `dst` must be writable for `src_len` bytes. `src` may be null when
-/// `src_len` is zero.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn llvm_stringref_upper(
-    src: *const u8,
-    src_len: usize,
-    dst: *mut u8,
-) -> usize {
-    if src_len == 0 {
-        return 0;
-    }
-    let src = unsafe { bytes(src, src_len) };
-    unsafe { case_convert(src, dst, true) }
+    unsafe { case_convert(src, dst, upper) }
 }
 
 #[cfg(test)]
@@ -522,12 +390,12 @@ mod tests {
         let src = b"Hello, World! 123 {abcXYZ}";
         unsafe {
             assert_eq!(
-                llvm_stringref_lower(src.as_ptr(), src.len(), out.as_mut_ptr()),
+                llvm_stringref_case_convert(src.as_ptr(), src.len(), out.as_mut_ptr(), false),
                 src.len()
             );
             assert_eq!(&out[..src.len()], b"hello, world! 123 {abcxyz}");
             assert_eq!(
-                llvm_stringref_upper(src.as_ptr(), src.len(), out.as_mut_ptr()),
+                llvm_stringref_case_convert(src.as_ptr(), src.len(), out.as_mut_ptr(), true),
                 src.len()
             );
             assert_eq!(&out[..src.len()], b"HELLO, WORLD! 123 {ABCXYZ}");
@@ -540,8 +408,8 @@ mod tests {
         let mut lower = [0u8; 256];
         let mut upper = [0u8; 256];
         unsafe {
-            llvm_stringref_lower(src.as_ptr(), src.len(), lower.as_mut_ptr());
-            llvm_stringref_upper(src.as_ptr(), src.len(), upper.as_mut_ptr());
+            llvm_stringref_case_convert(src.as_ptr(), src.len(), lower.as_mut_ptr(), false);
+            llvm_stringref_case_convert(src.as_ptr(), src.len(), upper.as_mut_ptr(), true);
         }
         for i in 0..256 {
             assert_eq!(lower[i], src[i].to_ascii_lowercase());
@@ -661,11 +529,11 @@ mod tests {
         let mut out = [0u8; 1];
         unsafe {
             assert_eq!(
-                llvm_stringref_lower(core::ptr::null(), 0, out.as_mut_ptr()),
+                llvm_stringref_case_convert(core::ptr::null(), 0, out.as_mut_ptr(), false),
                 0
             );
             assert_eq!(
-                llvm_stringref_upper(core::ptr::null(), 0, out.as_mut_ptr()),
+                llvm_stringref_case_convert(core::ptr::null(), 0, out.as_mut_ptr(), true),
                 0
             );
         }
