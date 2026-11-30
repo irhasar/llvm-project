@@ -298,9 +298,12 @@ fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize 
         }
         return NONE;
     }
-    let mut i = end - 1;
-    if bit_set(&bits, hay[i]) != invert {
-        return i;
+    let mut i = end;
+    if end >= 64 {
+        let last = end - 1;
+        if bit_set(&bits, hay[last]) != invert {
+            return last;
+        }
     }
     #[cfg(target_arch = "x86_64")]
     {
