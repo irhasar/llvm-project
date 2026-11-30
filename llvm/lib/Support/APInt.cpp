@@ -28,6 +28,11 @@
 #include <cmath>
 #include <optional>
 
+#if defined(LLVM_RUST_APINT)
+extern "C" size_t llvm_apint_to_string_base10(const uint64_t *, size_t,
+                                              unsigned, char *, size_t);
+#endif
+
 using namespace llvm;
 
 #define DEBUG_TYPE "apint"
@@ -2289,6 +2294,22 @@ void APInt::toString(SmallVectorImpl<char> &Str, unsigned Radix, bool Signed,
     Str.push_back(*Prefix);
     ++Prefix;
   }
+
+#if defined(LLVM_RUST_APINT)
+  if (Radix == 10 && getBitWidth() <= 512) {
+    unsigned Start = Str.size();
+    unsigned Cap = 2 * getBitWidth() + 2;
+    Str.resize(Start + Cap);
+    unsigned Len = llvm_apint_to_string_base10(
+        Tmp.getRawData(), Tmp.getNumWords(), InsertSeparators ? 1u : 0u,
+        Str.data() + Start, Cap);
+    if (Len != 0) {
+      Str.resize(Start + Len);
+      return;
+    }
+    Str.resize(Start);
+  }
+#endif
 
   // We insert the digits backward, then reverse them to get the right order.
   unsigned StartDig = Str.size();

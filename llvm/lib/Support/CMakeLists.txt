@@ -917,6 +917,28 @@ if(LLVM_ENABLE_RUST_STRINGREF)
     USES_TERMINAL)
 endif()
 
+if(LLVM_ENABLE_RUST_APINT)
+  include(AddRustLibrary)
+  add_llvm_rust_staticlib(llvm_apint
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/apint/Cargo.toml"
+    STRIP_DEBUG PRUNE_ARCHIVE)
+  target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_APINT)
+  target_link_libraries(LLVMSupport PRIVATE llvm_apint)
+
+  add_executable(llvm-rust-apint-differential EXCLUDE_FROM_ALL
+    rust/apint/test/differential.cpp)
+  target_include_directories(llvm-rust-apint-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-apint-differential PRIVATE LLVMSupport)
+  target_compile_definitions(llvm-rust-apint-differential PRIVATE
+    LLVM_RUST_APINT)
+  add_custom_target(check-llvm-rust-apint
+    COMMAND llvm-rust-apint-differential
+    DEPENDS llvm-rust-apint-differential
+    USES_TERMINAL)
+endif()
+
 if(LLVM_ENABLE_RUST_DIVISION)
   include(AddRustLibrary)
   add_llvm_rust_staticlib(llvm_division

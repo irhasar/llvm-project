@@ -706,6 +706,8 @@ option(LLVM_ENABLE_RUST_STRINGREF
   "Use the Rust implementation of StringRef ASCII case conversion and find_first_of in LLVM Support (experimental)" OFF)
 option(LLVM_ENABLE_RUST_DIVISION
   "Use the Rust implementation of signed division-by-constant magic in LLVM Support (experimental)" OFF)
+option(LLVM_ENABLE_RUST_APINT
+  "Use the Rust implementation of APInt base-10 formatting in LLVM Support (experimental)" OFF)
 option(LLVM_ENABLE_RUST_RUSTDEMANGLE
   "Use the Rust implementation of the Rust v0 demangler in LLVMDemangle (experimental)" OFF)
 option(LLVM_ENABLE_RUST_DLANG

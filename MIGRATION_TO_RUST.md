@@ -2243,6 +2243,34 @@ stripped StringRef Rust archive is 2,499,032 bytes in total. A clean
 / 322.08 MiB; option-off preprocessed `StringRef.cpp` remains identical to the
 phase-30 baseline.
 
+## Thirty-second port: APInt base-10 formatting
+
+`APInt::toString` now routes base-10 formatting for widths 65 through 512 to a
+new Rust crate behind `LLVM_ENABLE_RUST_APINT`. Rust converts little-endian
+64-bit limbs in place, divides by 10^9 using `u128` intermediates, formats the
+chunks, trims leading zeros, and applies three-digit separators. Signed
+negation, prefixes, and the single-word path stay in C++; widths above 512 and
+the non-decimal radices keep the existing `APInt` body, so the public layout
+and API are unchanged.
+
+The differential corpus is 9,600 checks over widths 65, 66, 96, 127, 128,
+129, 191, 256, 257, 384, 511, and 512, with signed/unsigned and separators
+varied, zero mismatches on and off. Five pinned runs on this Zen 4 host:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 128 | 873.71 (785.71-1,366.86) | 142.43 (138.12-193.76) | 5.89x (5.60-9.90) |
+| 256 | 2,713.01 (2,556.43-3,724.04) | 308.92 (299.52-378.01) | 8.62x (8.50-9.85) |
+| 512 | 9,274.00 (9,134.40-12,588.36) | 864.14 (860.07-966.10) | 10.60x (9.88-14.64) |
+
+The combined differential process takes 63.97 ms with 4.00 MiB peak RSS over
+five runs. The same test binary grows by 8,096 bytes fully stripped (1,227,104
+versus 1,219,008, 0.664%) and by 8,728 bytes with debug symbols stripped only
+(1,569,672 versus 1,560,944, 0.559%); `.text` grows by 5,328 bytes. The
+stripped Rust archive is 4,414 bytes. A clean `LLVMSupport` sample is C++
+54,207.91 ms / 321.84 MiB versus Rust 54,115.43 ms / 322.09 MiB; option-off
+preprocessed `APInt.cpp` remains identical to the phase-31 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

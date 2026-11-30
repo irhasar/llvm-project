@@ -44,6 +44,7 @@ cmake -S llvm -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_ENABLE_RUST_VERSIONTUPLE=ON -DLLVM_ENABLE_RUST_OPTIONSTRCMP=ON \
   -DLLVM_ENABLE_RUST_NATIVEFORMATTING=ON -DLLVM_ENABLE_RUST_UNICODE=ON \
   -DLLVM_ENABLE_RUST_STRINGEXTRAS=ON -DLLVM_ENABLE_RUST_STRINGREF=ON \
+  -DLLVM_ENABLE_RUST_APINT=ON \
   -DLLVM_ENABLE_RUST_RUSTDEMANGLE=ON -DLLVM_ENABLE_RUST_DLANG=ON \
   -DLLVM_TARGETS_TO_BUILD=X86 \
   -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_TERMINFO=OFF \
@@ -495,7 +496,8 @@ call-bound hits at the end at 0.88x; `compare_numeric` is 14-21x on long digit
 runs; `count` is 3.8-329x on the 64 KiB miss/hit rows; integer parsing is
 16-18x on 64 KiB zero runs; the integer-valued `getAsDouble` fast path is
 6.1-9.4x (64 KiB zeros 8.14x, small integers 8.86x, `1.23e2` 9.42x) with
-APFloat fallback for non-integers; signed division magic is 5.8-6.2x for widths 3-64,
+APFloat fallback for non-integers; APInt base-10 `toString` is 5.9-10.6x for
+128-512 bits; signed division magic is 5.8-6.2x for widths 3-64,
 unsigned magic is 10.0-11.2x for widths 2-64, widened unsigned is 10.1-10.9x,
 and nonzero-leading-zero unsigned is 6.5-6.9x.
 The search benchmarks use `--bench=find`,
