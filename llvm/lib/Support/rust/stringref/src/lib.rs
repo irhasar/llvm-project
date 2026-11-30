@@ -304,6 +304,84 @@ fn find_first_of_core(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> us
     NONE
 }
 
+/// Parses an integer literal that is exactly representable as a double.
+///
+/// This is the fast path for `StringRef::getAsDouble`: it accepts an optional
+/// sign followed by decimal digits, and returns false for everything else.
+/// Values above 2^53 fall back to APFloat so rounding stays exact.
+///
+/// # Safety
+///
+/// `src` must describe `src_len` readable bytes and `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_get_as_double_fast(
+    src: *const u8,
+    src_len: usize,
+    out: *mut f64,
+) -> u32 {
+    let bytes = unsafe { core::slice::from_raw_parts(src, src_len) };
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut negative = false;
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        negative = bytes[0] == b'-';
+        i = 1;
+    }
+    if i == bytes.len() {
+        return 0;
+    }
+    let digits = &bytes[i..];
+    let zero_word = u64::from_ne_bytes([b'0'; 8]);
+    let mut all_zero = true;
+    let mut chunks = digits.chunks_exact(8);
+    for chunk in &mut chunks {
+        if u64::from_ne_bytes(chunk.try_into().unwrap()) != zero_word {
+            all_zero = false;
+            break;
+        }
+    }
+    if all_zero {
+        for &b in chunks.remainder() {
+            if b != b'0' {
+                all_zero = false;
+                break;
+            }
+        }
+    }
+    if all_zero {
+        unsafe { *out = if negative { -0.0 } else { 0.0 } };
+        return 1;
+    }
+    let mut value = 0u64;
+    let mut nonzero = false;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return 0;
+        }
+        let digit = (b - b'0') as u64;
+        if digit != 0 {
+            nonzero = true;
+        }
+        if nonzero {
+            if value > (1u64 << 53) / 10 {
+                return 0;
+            }
+            value = value * 10 + digit;
+            if value > (1u64 << 53) {
+                return 0;
+            }
+        }
+    }
+    let mut result = value as f64;
+    if negative {
+        result = -result;
+    }
+    unsafe { *out = result };
+    1
+}
+
 /// Finds the first byte in `chars`.
 ///
 /// # Safety

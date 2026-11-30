@@ -898,10 +898,22 @@ if(LLVM_ENABLE_RUST_STRINGREF)
   target_compile_definitions(llvm-rust-stringref-differential
     PRIVATE LLVM_RUST_STRINGREF)
 
+  add_executable(llvm-rust-stringref-double-differential EXCLUDE_FROM_ALL
+    rust/stringref/test/double_differential.cpp)
+  target_include_directories(llvm-rust-stringref-double-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-stringref-double-differential PRIVATE
+    LLVMSupport)
+  target_compile_definitions(llvm-rust-stringref-double-differential
+    PRIVATE LLVM_RUST_STRINGREF)
   add_custom_target(check-llvm-rust-stringref
     COMMAND llvm-rust-stringref-differential
+    COMMAND llvm-rust-stringref-double-differential
     COMMAND llvm-stringref-stable
-    DEPENDS llvm-rust-stringref-differential llvm-stringref-stable
+    DEPENDS llvm-rust-stringref-differential
+            llvm-rust-stringref-double-differential
+            llvm-stringref-stable
     USES_TERMINAL)
 endif()
 

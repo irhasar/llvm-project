@@ -50,6 +50,7 @@ int llvm_stringref_compare_insensitive(const char *, size_t, const char *,
 size_t llvm_stringref_rfind(const char *, size_t, const char *, size_t);
 int llvm_stringref_compare_numeric(const char *, size_t, const char *, size_t);
 size_t llvm_stringref_count(const char *, size_t, const char *, size_t);
+bool llvm_stringref_get_as_double_fast(const char *, size_t, double *);
 unsigned llvm_stringref_autosense(const char **, size_t *);
 bool llvm_stringref_consume_unsigned(const char **, size_t *, unsigned,
                                      unsigned long long *);
@@ -765,6 +766,13 @@ bool StringRef::getAsInteger(unsigned Radix, APInt &Result) const {
 }
 
 bool StringRef::getAsDouble(double &Result, bool AllowInexact) const {
+#if defined(LLVM_RUST_STRINGREF)
+  double Fast;
+  if (llvm_stringref_get_as_double_fast(data(), size(), &Fast)) {
+    Result = Fast;
+    return false;
+  }
+#endif
   APFloat F(0.0);
   auto StatusOrErr = F.convertFromString(*this, APFloat::rmNearestTiesToEven);
   if (errorToBool(StatusOrErr.takeError()))

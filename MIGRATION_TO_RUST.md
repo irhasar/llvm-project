@@ -2179,6 +2179,37 @@ The stripped Rust archive is 3,440 bytes. A clean `LLVMSupport` sample is C++
 preprocessed `DivisionByConstantInfo.cpp` remains identical to the phase-28
 baseline.
 
+## Thirtieth port: integer fast path for `StringRef::getAsDouble`
+
+`StringRef::getAsDouble` now tries a Rust fast path before constructing an
+`APFloat`. The path accepts an optional sign followed by decimal digits,
+returns exact zero for arbitrarily long all-zero literals, and converts values
+up to 2^53 directly from `u64`; anything else, including fractions,
+exponents, hex, whitespace, and larger integers, falls through to the existing
+`APFloat` parser. This is deliberately a fast path rather than a replacement
+for the full decimal parser.
+
+The differential corpus is 5,026 checks over short integers, signed zero,
+2^53 boundaries, 64 KiB zero runs, and 5,000 random 53-bit integers, with zero
+mismatches against `APFloat` on and off. The StringRef check target also runs
+the existing differential and stable tests. Five pinned runs on this Zen 4
+host, C++ `APFloat` reference versus the Rust fast path:
+
+| Case | C++ ns | Rust ns | Speedup |
+|------|--------|---------|---------|
+| 64 KiB zeros | 20,282.15 (19,715.37-20,998.76) | 2,554.05 (2,527.93-2,582.93) | 7.96x (7.72-8.31) |
+| small integer | 134.75 (134.54-139.85) | 14.27 (14.26-14.98) | 9.43x (8.99-9.81) |
+| negative 2^53-1 | 145.89 (145.68-154.60) | 21.50 (21.49-21.85) | 6.79x (6.67-7.19) |
+
+The combined differential process takes 50.71 ms with 4.75 MiB peak RSS over
+five runs. `.text` grows by 2,684 bytes (0.226%), while the fully stripped
+file size is 64 bytes smaller because of section layout; with debug symbols
+stripped only it grows by 456 bytes (1,560,688 versus 1,560,232, 0.029%).
+The stripped StringRef Rust archive is 2,498,312 bytes in total. A clean
+`LLVMSupport` sample is C++ 54,723.50 ms / 322.07 MiB versus Rust 54,465.64 ms
+/ 321.86 MiB; option-off preprocessed `StringRef.cpp` remains identical to the
+phase-29 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the
