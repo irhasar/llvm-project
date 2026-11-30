@@ -124,13 +124,19 @@ Build modes by artifact:
 | LLVM staticlib | `opt-level=3`, `panic=abort` | fat | 1 | off |
 | Small Rust standalone | `opt-level=3` | off | 1 | off |
 | Large Rust standalone | `opt-level=3` | thin first, fat if measured | 1 | off |
+| StringExtras staticlib | `opt-level=s` | fat | 1 | off |
 | Development/test | dev profile | off | default | on |
 
 LTO on the staticlib reduced the measured archive from about 8.1 MiB to
 5.05 MiB without changing measured runtime; disabling it makes the archive
-larger. For standalone binaries the opposite holds: LTO rebuilds the standard
-library at link time and raised the VersionTuple build from about 0.23 s to
-2.55 s with no runtime gain. Do not use one profile for both artifact types.
+larger. StringExtras is the one staticlib at `opt-level=s`: at `opt-level=3`
+the stripped stable test grew by 4,088 bytes even though its Rust FDEs were
+retained, while `s` returns it to parity (-8 bytes) and keeps every measured
+operation at least 1.48x faster than C++.
+
+For standalone binaries the opposite holds: LTO rebuilds the standard library
+at link time and raised the VersionTuple build from about 0.23 s to 2.55 s
+with no runtime gain. Do not use one profile for both artifact types.
 
 Full LLVM LTO is not enabled yet. Individual Rust ports now provide a weak
 `rust_eh_personality` for debug-assertion archives, but a whole-LLVM fat-LTO
@@ -407,7 +413,7 @@ generic x86-64 target unless noted:
 | xxHash 64-bit   | 0.99x at 12 B, 1.1x at 48 B, 2.5x at 768 B, 3.5x at 1 MiB |
 | xxHash 128-bit  | 1.04x at 12 B, 1.2x at 48 B, 2.3x at 768 B, 3.5x at 1 MiB |
 | NativeFormatting| 1.58x decimal, 2.48x grouped, 1.17x hex (public path) |
-| StringExtras    | 2.01x camel-to-snake, 1.76x snake-to-camel, 1.58x getToken, 1.64x split, 2.85x escaped, 2.44x HTML, 3.76x lowercase, 3.12x percent |
+| StringExtras    | 2.15x camel-to-snake, 1.62x snake-to-camel, 1.48x getToken, 1.61x split, 2.90x escaped, 2.27x HTML, 3.87x lowercase, 3.12x percent |
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
@@ -949,10 +955,10 @@ which matters for JSON and command-line parsing.
 option define) next to the Rust archive and compares result codes, source and
 target offsets, and every output element for all target capacities, both
 conversion flags, valid and malformed UTF-8, UTF-16 with unpaired surrogates,
-and UTF-32 values above U+10FFFF. It covers the 255/256/257-unit dispatch
-boundary and compares the dedicated `*_large` UTF-16/UTF-32 entry points
-directly, as well as through the public dispatch wrappers. It also
-exhaustively compares the helper
+and UTF-32 values above U+10FFFF. Its UTF-16/UTF-32 checks go through the
+same dispatch wrappers as the public API, including the 255/256/257/512-unit
+boundary, so the scalar and `*_large` entry points are exercised only via that
+dispatch. It also exhaustively compares the helper
 functions over every one- and two-byte sequence, every three-byte sequence
 starting with `E0`-`EF`, and a sampled set of four-byte sequences.
 `test/stable.cpp` is the golden test that runs against `LLVMSupport` with the
@@ -1334,7 +1340,7 @@ checks every single byte with a portable oracle.
 
 The crate uses `no_std`, the aborting panic handler, fat LTO, and one codegen
 unit, matching the staticlib policy. `PRUNE_ARCHIVE` and `STRIP_DEBUG` reduce
-the staged archive to 7,372 bytes; the full crate archive is 5,051,920 bytes.
+the staged archive to 5,444 bytes; the full crate archive is 5,049,984 bytes.
 The staged archive is installed with `LLVMSupport`, and
 `llvm-config --link-static --system-libs support` emits
 `-lllvm_stringextras`; a `g++` consumer linked through `llvm-config` prints
@@ -1362,11 +1368,12 @@ Correctness coverage:
   trailing underscores, empty input, high bytes, a short output buffer, the
   escaped/HTML/lowercase/percent rules, and tokenization with embedded NULs.
 * `llvm-rust-stringextras-differential` compares the public Rust path against
-  an exact C++ reference over 621,716 inputs, including every single byte,
+  an exact C++ reference over 621,736 inputs, including every single byte,
   100,000 random mixed-case strings, 20,000 random binary strings, 4,095,
   4,096, 4,097, and 8,193-byte inputs that cross the printer chunk boundary,
-  all four print helpers, and `getToken`/`SplitString` with five delimiter
-  sets: 0 mismatches.
+  plus the same lengths built from bytes that expand in the escaped, HTML,
+  and percent printers; all four print helpers and `getToken`/`SplitString`
+  with five delimiter sets: 0 mismatches.
 * `llvm-stringextras-stable` checks the public API with the option on and off;
   `check-llvm-rust-stringextras` runs both the differential and golden tests,
   and `check-llvm-rust-stringextras-debug` runs the debug-assertion link check.
@@ -1375,20 +1382,20 @@ Correctness coverage:
   baseline; this was checked by rebuilding the baseline source at the same
   path and comparing the outputs.
 
-Measured on this Zen 4 host with `g++ -O3` against `-C opt-level=3`, five pinned
-runs (`taskset -c 0`) over the 501,336-string corpus through the public C++ API,
+Measured on this Zen 4 host with `g++ -O3` against `-C opt-level=s`, five pinned
+runs (`taskset -c 0`) over the differential corpus through the public C++ API,
 median ns/call:
 
 | Operation | C++ median (min–max) | Rust median (min–max) | Rust speedup |
 |-----------|----------------------|-----------------------|--------------|
-| Camel to snake | 192.80 (187.68–197.78) | 95.79 (95.05–96.65) | **2.01x** |
-| Snake to camel | 35.66 (35.10–36.24) | 20.23 (20.06–20.81) | **1.76x** |
-| Escaped string | 165.46 (164.57–165.75) | 57.98 (57.65–58.59) | **2.85x** |
-| HTML escaped | 112.01 (111.96–113.64) | 45.92 (45.79–46.20) | **2.44x** |
-| Lowercase | 120.97 (120.76–121.45) | 32.16 (31.95–32.69) | **3.76x** |
-| Percent encoded | 182.81 (182.34–183.93) | 58.50 (58.31–58.96) | **3.12x** |
-| `getToken` | 20.01 (19.88–20.77) | 12.67 (12.62–13.43) | **1.58x** |
-| `SplitString` | 27.95 (27.83–28.25) | 17.01 (16.71–17.17) | **1.64x** |
+| Camel to snake | 196.40 (189.54–198.39) | 91.25 (90.49–91.31) | **2.15x** |
+| Snake to camel | 33.62 (33.57–34.65) | 20.79 (20.70–20.87) | **1.62x** |
+| Escaped string | 169.77 (168.90–172.09) | 58.55 (58.36–60.65) | **2.90x** |
+| HTML escaped | 117.58 (116.73–118.55) | 51.87 (51.55–51.96) | **2.27x** |
+| Lowercase | 121.98 (121.58–123.64) | 31.56 (31.49–32.81) | **3.87x** |
+| Percent encoded | 188.91 (187.02–189.94) | 60.54 (60.21–60.71) | **3.12x** |
+| `getToken` | 20.25 (20.08–20.50) | 13.67 (13.63–14.67) | **1.48x** |
+| `SplitString` | 28.23 (28.11–29.08) | 17.57 (16.94–18.10) | **1.61x** |
 
 The C++ numbers come from the separately compiled reference target; the Rust
 numbers time the public wrapper, including its allocation and resize.
@@ -1400,14 +1407,14 @@ There is no unchecked load or store, no one-past-the-end write, and no
 handles the common no-underscore case without a Rust call and uses branchless
 ASCII upper-casing for the first byte.
 
-The staged Rust archive is 7,372 bytes. The unstripped public stable test is
-1,585,616 bytes with Rust versus 1,580,664 bytes with C++. After `strip`, the
-final linked binary is 1,235,408 bytes with Rust versus 1,231,320 bytes with
-C++ (+4,088 bytes, +0.33%). The difference is the `.eh_frame` unwind metadata
-for Rust frames; it is deliberately retained so `PrintStackTrace` and DWARF
-profilers can walk through Rust frames. The C++ stable test pulls the rest of
-`StringExtras.cpp` and its `raw_ostream` users into the link; the minimal Rust
-wrapper does not. Compile rows are
+The staged Rust archive is 5,444 bytes. The unstripped public stable test is
+1,581,520 bytes with Rust versus 1,580,664 bytes with C++. After `strip`, the
+final linked binary is 1,231,312 bytes with Rust versus 1,231,320 bytes with
+C++ (-8 bytes), so the linked-binary gate is met while the `.eh_frame` unwind
+metadata for Rust frames stays in place for `PrintStackTrace` and DWARF
+profilers. The C++ stable test pulls the rest of `StringExtras.cpp` and its
+`raw_ostream` users into the link; the minimal Rust wrapper does not. Compile
+rows are
 medians of five pinned runs, using the CMake Release compile command and
 `cargo build --release --locked`. The Rust rows include the
 `StringExtras.cpp` object that `LLVMSupport` still compiles with the option
@@ -1418,9 +1425,9 @@ sum:
 |---------|---------|---------|--------|--------------|----------------------|
 | C++ (option OFF) | 560 | 470 | 90 | 116.23 | 12,560 |
 | `StringExtras.cpp` (option ON) | 540 | 450 | 80 | 114.09 | 9,072 |
-| Rust crate | 170 | 90 | 70 | 111.50 | 5,051,920 |
+| Rust crate | 170 | 90 | 70 | 111.50 | 5,049,984 |
 | Rust wrapper (option ON) | 370 | 290 | 60 | 83.88 | 4,760 |
-| Rust serial sum | 1,080 | 830 | 210 | 114.09 | 7,372 staged |
+| Rust serial sum | 1,080 | 830 | 210 | 114.09 | 5,444 staged |
 
 The serial sum is 1,080 ms because the three Rust-side processes do not share
 a cache entry. That is not the build cost the compile gate measures: the

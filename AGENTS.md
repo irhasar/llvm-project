@@ -360,13 +360,16 @@ behind `LLVM_ENABLE_RUST_STRINGEXTRAS` (default `OFF`). The public
 the C++ wrapper owns the `std::string` and the Rust crate writes into a
 caller-sized buffer. The wrapper is the minimal `StringExtrasRust.cpp`, not
 `StringExtras.cpp`, so it does not pull `raw_ostream` into small consumers.
-The C++ fallback keeps the original `<cctype>` body so option `OFF` is
+The crate uses `opt-level=s` rather than the default `3`: `s` keeps the
+stripped linked test at parity with the C++ fallback while preserving Rust
+`.eh_frame` entries, and still leaves every measured operation at least 1.48x
+faster. The C++ fallback keeps the original `<cctype>` body so option `OFF` is
 byte-identical to the pre-port build. The Rust path and differential oracle
 use LLVM's C-locale ASCII helpers; the differential runs in the C locale. The
 wrapper also supplies a weak `rust_eh_personality` for debug-assertion
 archives.
 The crate uses `PRUNE_ARCHIVE` and `STRIP_DEBUG`, so the staged archive is
-7,372 bytes. The archive is installed with `LLVMSupport`, and
+5,444 bytes. The archive is installed with `LLVMSupport`, and
 `llvm-config --system-libs support` emits `-lllvm_stringextras`.
 
 ```sh
@@ -378,26 +381,26 @@ ninja -C build check-llvm-rust-stringextras check-llvm-rust-stringextras-debug
 ```
 
 `test/differential.cpp` compares the public Rust path with an exact C++
-reference over 621,716 inputs, including all 256 single bytes, 100,000 random
-strings, and 4,095/4,096/4,097/8,193-byte inputs that cross the printer chunk
-boundary; `test/stable.cpp` is built with the option on and off.
+reference over 621,736 inputs, including all 256 single bytes, 100,000 random
+strings, 4,095/4,096/4,097/8,193-byte inputs that cross the printer chunk
+boundary, and the same lengths made of bytes that expand in the print helpers;
+`test/stable.cpp` is built with the option on and off.
 `check-llvm-rust-stringextras-debug` builds the crate with
 `-Cdebug-assertions=yes -Coverflow-checks=yes` and links it without
 `LLVMSupport`. It encodes those flags, plus `LLVM_RUST_FLAGS` and any ambient
 `CARGO_ENCODED_RUSTFLAGS`, so Cargo cannot ignore the checks. Its staging uses
 the normal build/content/staged stamp scripts, so Make does not repeat staging
 after a byte-identical Cargo rebuild. Five pinned runs
-on this Zen 4 host: camel-to-snake is 2.01x faster (192.80 ns -> 95.79 ns),
-snake-to-camel is 1.76x faster (35.66 ns -> 20.23 ns). The unstripped Rust
-stable binary is 1,585,616 bytes versus 1,580,664 bytes for the C++ fallback;
-after `strip` it is 1,235,408 bytes versus 1,231,320 bytes (+4,088 bytes,
-+0.33%). The extra bytes are `.eh_frame` entries for Rust frames, kept so
-`PrintStackTrace` and DWARF profilers can walk through them. The staged
-archive is 7,372 bytes. The option-off object and stable binary are
-byte-identical to the baseline. The compile rows include the
-`StringExtras.cpp` object that is still built with Rust on; the actual
-incremental Ninja build is 860 ms for Rust versus 880 ms for C++ (0.98x), and
-peak RSS is 113.8 MiB versus 116.23 MiB (-2.1%). The option stays opt-in.
+on this Zen 4 host: camel-to-snake is 2.15x faster (196.40 ns -> 91.25 ns),
+snake-to-camel is 1.62x faster (33.62 ns -> 20.79 ns). The unstripped Rust
+stable binary is 1,581,520 bytes versus 1,580,664 bytes for the C++ fallback;
+after `strip` it is 1,231,312 bytes versus 1,231,320 bytes (-8 bytes), so the
+linked-binary gate is met with `.eh_frame` intact. The staged archive is
+5,444 bytes. The option-off object and stable binary are byte-identical to
+the baseline. The compile rows include the `StringExtras.cpp` object that is
+still built with Rust on; the actual incremental Ninja build is 860 ms for
+Rust versus 880 ms for C++ (0.98x), and peak RSS is 113.8 MiB versus
+116.23 MiB (-2.1%). The option stays opt-in.
 
 `AddRustLibrary.cmake` is a dependency of each Rust build stamp, so changing
 the prune/strip recipe invalidates existing Make archives. Do not strip
@@ -504,7 +507,9 @@ Every C++/Rust comparison must measure both sides, not only throughput:
   or instruction counts where relevant.
 - Use the same optimization level (`g++ -O3` against `-C opt-level=3`), input
   corpus, CPU affinity, and warmup. Report at least five repetitions as median
-  and min-max. Never compare `-O2` C++ with `-O3` Rust.
+  and min-max. Never compare `-O2` C++ with `-O3` Rust. StringExtras is the
+  documented exception: it uses `-C opt-level=s` to meet the linked-binary
+  gate while keeping `.eh_frame`; still compare it against `g++ -O3`.
 - Toolchain caveat: `cargo build` invokes the installed `rustc`, which uses its
   own bundled LLVM (currently 23.1.6), not the LLVM built from this repository.
   The C++ reference is built by GCC 14.2. The repository's LLVM is used by

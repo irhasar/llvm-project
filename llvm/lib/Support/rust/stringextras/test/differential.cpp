@@ -343,6 +343,19 @@ int main() {
     Checks += 1;
   }
 
+  // These inputs expand in the print helpers (up to 6x for HTML), so they
+  // cross the 4 KiB wrapper chunk boundary with non-unit output bytes.
+  static const char Expanding[] = {
+      '\\', '"', '\n', '\t', '<', '>', '&', '\'', '%', ' ', 0x01, 0x7f,
+      static_cast<char>(0x80), static_cast<char>(0xff)};
+  for (size_t Len : {4095, 4096, 4097, 8193}) {
+    std::string Expanded;
+    Expanded.reserve(Len);
+    for (size_t I = 0; I != Len; ++I)
+      Expanded.push_back(Expanding[I % sizeof(Expanding)]);
+    Corpus.push_back(std::move(Expanded));
+  }
+
   for (const std::string &Input : Corpus) {
     if (!checkSnake(Input) || !checkCamel(Input, false) ||
         !checkCamel(Input, true) || !checkPrint(Input) ||

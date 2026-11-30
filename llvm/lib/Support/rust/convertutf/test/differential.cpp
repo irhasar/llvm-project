@@ -272,6 +272,9 @@ void compareUTF32(const std::vector<UTF32> &Src, size_t Case) {
 }
 
 
+// Every UTF-16/UTF-32 comparison below calls the same dispatch wrappers as the
+// public API and the benchmarks; the scalar and *_large entry points are
+// reached only through those wrappers.
 void compareLargeDispatch(size_t N, size_t Case) {
   std::vector<UTF16> Src16(N);
   std::vector<UTF32> Src32(N);
@@ -307,45 +310,6 @@ void compareLargeDispatch(size_t N, size_t Case) {
       if (unsigned(RA) != RB || size_t(SA - Src32.data()) != size_t(SB - Src32.data()) ||
           PA != PB || !same(A, B, std::min(Cap, PA)))
         fail("large utf32->utf16", Case, Cap, Flags);
-    }
-  }
-}
-
-void compareLargeBackend(size_t N, size_t Case) {
-  std::vector<UTF16> Src16(N);
-  std::vector<UTF32> Src32(N);
-  for (size_t I = 0; I != N; ++I) {
-    Src16[I] = UTF16((I % 19 == 0) ? 0x20AC : ('a' + I % 26));
-    Src32[I] = UTF32((I % 23 == 0) ? 0x1F600 : ('A' + I % 26));
-  }
-  for (unsigned Flags = 0; Flags <= 1; ++Flags) {
-    for (size_t Cap : {size_t(0), N, N + 4}) {
-      std::vector<UTF32> A(Cap + 8, 0xCD), B(Cap + 8, 0xCD);
-      const UTF16 *SA = Src16.data(), *SB = Src16.data();
-      UTF32 *TA = A.data(), *TB = B.data();
-      ConversionResult RA = ConvertUTF16toUTF32(
-          &SA, Src16.data() + Src16.size(), &TA, A.data() + Cap,
-          (ConversionFlags)Flags);
-      unsigned RB = llvm_convertutf_utf16_to_utf32_large(
-          &SB, Src16.data() + Src16.size(), &TB, B.data() + Cap, Flags);
-      size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
-      if (unsigned(RA) != RB || size_t(SA - Src16.data()) != size_t(SB - Src16.data()) ||
-          PA != PB || !same(A, B, std::min(Cap, PA)))
-        fail("large backend utf16->utf32", Case, Cap, Flags);
-    }
-    for (size_t Cap : {size_t(0), N * 2 + 4}) {
-      std::vector<UTF16> A(Cap + 8, 0xCD), B(Cap + 8, 0xCD);
-      const UTF32 *SA = Src32.data(), *SB = Src32.data();
-      UTF16 *TA = A.data(), *TB = B.data();
-      ConversionResult RA = ConvertUTF32toUTF16(
-          &SA, Src32.data() + Src32.size(), &TA, A.data() + Cap,
-          (ConversionFlags)Flags);
-      unsigned RB = llvm_convertutf_utf32_to_utf16_large(
-          &SB, Src32.data() + Src32.size(), &TB, B.data() + Cap, Flags);
-      size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
-      if (unsigned(RA) != RB || size_t(SA - Src32.data()) != size_t(SB - Src32.data()) ||
-          PA != PB || !same(A, B, std::min(Cap, PA)))
-        fail("large backend utf32->utf16", Case, Cap, Flags);
     }
   }
 }
@@ -778,9 +742,6 @@ int main() {
   compareLargeDispatch(256, Case++);
   compareLargeDispatch(257, Case++);
   compareLargeDispatch(512, Case++);
-  compareLargeBackend(256, Case++);
-  compareLargeBackend(257, Case++);
-  compareLargeBackend(512, Case++);
   std::printf("differential: %zu cases OK\n", Case);
   benchmark();
   return 0;
