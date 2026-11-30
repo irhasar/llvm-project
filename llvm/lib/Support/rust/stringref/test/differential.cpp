@@ -254,6 +254,7 @@ void benchmark(BenchBackend Backend) {
   std::vector<std::string> ShortLast64Corpus;
   std::vector<std::string> ShortLast64MissCorpus;
   std::vector<std::string> ShortLast63PrefixCorpus;
+  std::vector<std::string> ShortLast32To63MissCorpus;
   {
     std::string Last(64, ' ');
     Last[63] = 'x';
@@ -262,6 +263,8 @@ void benchmark(BenchBackend Backend) {
     std::string Prefix(64, ' ');
     Prefix[62] = 'x';
     ShortLast63PrefixCorpus.push_back(std::move(Prefix));
+    for (size_t Len : {size_t(32), size_t(63)})
+      ShortLast32To63MissCorpus.emplace_back(Len, ' ');
   }
   for (size_t Len : {1, 2, 4, 8, 16, 32, 64}) {
     std::string First(Len, ' ');
@@ -351,6 +354,15 @@ void benchmark(BenchBackend Backend) {
     std::printf(
         "benchmark find_last_not_of 63B prefix early: c++ fallback %.2f ns\n",
         LastNot63Prefix);
+    double LastOf32To63Miss = TimeFind(ShortLast32To63MissCorpus,
+        [](StringRef S, StringRef C) { return S.find_last_of(C); }, "x");
+    std::printf("benchmark find_last_of 32-63B miss: c++ fallback %.2f ns\n",
+                LastOf32To63Miss);
+    double LastNot32To63Miss = TimeFind(ShortLast32To63MissCorpus,
+        [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
+    std::printf(
+        "benchmark find_last_not_of 32-63B miss: c++ fallback %.2f ns\n",
+        LastNot32To63Miss);
     double FirstNotChar = TimeFind(ShortFirstCorpus,
         [](StringRef S, StringRef) { return S.find_first_not_of(' '); }, " ");
     std::printf("benchmark find_first_not_of char: c++ fallback %.2f ns\n",
@@ -480,6 +492,18 @@ void benchmark(BenchBackend Backend) {
                return S.find_last_not_of(C, 63);
              },
              ShortLast63PrefixCorpus, " ");
+  ReportFind("find_last_of 32-63B miss",
+             [](StringRef S, StringRef C) {
+               return ref_find_last_of(S, C, StringRef::npos);
+             },
+             [](StringRef S, StringRef C) { return S.find_last_of(C); },
+             ShortLast32To63MissCorpus, "x");
+  ReportFind("find_last_not_of 32-63B miss",
+             [](StringRef S, StringRef C) {
+               return ref_find_last_not_of(S, C, StringRef::npos);
+             },
+             [](StringRef S, StringRef C) { return S.find_last_not_of(C); },
+             ShortLast32To63MissCorpus, " ");
   ReportFind("find_first_not_of char",
              [](StringRef S, StringRef) {
                return ref_find_first_not_of(S, ' ', 0);
