@@ -140,8 +140,9 @@ a generated-code claim. The bitcode layer now covers function, return,
 parameter, and call-site attributes, including `#N` groups, common
 enum/integer/string attributes, and the legacy memory attributes. This is not
 an M2 parity claim: the upstream `llvm/test` suite is still not vendored. Type
-attributes (`byval`, `sret`, `elementtype`), aggregate/vector element
-extraction and insertion, vector integer and floating-point arithmetic,
+attributes (`byval`, `sret`, `elementtype`), packed `allocsize` and
+`vscale_range` integer attributes, aggregate/vector element extraction and
+insertion, vector integer and floating-point arithmetic,
 vector comparisons and `select`, `shufflevector`, `freeze`, `fence`, and
 atomic `load`/`store` with system and single-thread sync scopes, `atomicrmw`,
 `cmpxchg`, `va_arg`, `blockaddress` constants, `indirectbr`, inline asm
