@@ -1717,7 +1717,8 @@ Runtime process rows use `--no-checks --bench-backend=cpp|rust`, five pinned
 runs, and include startup plus the benchmark loop. StringRef's rows use
 `llvm-stringref-bench` built once with the option off and once with it on, so
 the option-off C++ fallback is a real baseline rather than the C++ path inside
-the Rust-enabled binary. The option-off binary prints `c++ fallback` and rejects
+the Rust-enabled binary. The option-off binary benchmarks the public fallback
+methods, not local reference copies, prints `c++ fallback`, and rejects
 `--bench-backend=rust`; the option-on binary prints `rust` and the speedup.
 Throughput is the separate in-process measurement.
 
@@ -1727,9 +1728,9 @@ Throughput is the separate in-process measurement.
 | EBCDIC | Rust | 617.03 | 614.86 | 2.00 | 3.75 | 1.30x |
 | D | C++ | 68.78 | 67.16 | 1.01 | 3.88 | 1.00x |
 | D | Rust | 58.83 | 57.73 | 2.00 | 4.00 | 1.18x |
-| StringRef (option OFF) | C++ fallback | 78.0 (78-79) | 76.0 (75-78) | 1.0 (1-3) | 10.63 (10.50-10.75) | 1.00x |
-| StringRef (option ON) | C++ path | 78.0 (78-79) | 76.0 (74-78) | 2.0 (0-3) | 10.63 (10.50-10.75) | 1.00x |
-| StringRef (option ON) | Rust path | 11.0 (11-11) | 10.0 (9-10) | 0.0 (0-1) | 10.63 (10.50-10.75) | 1.34x/1.25x/9.74x |
+| StringRef (option OFF) | C++ fallback | 79.0 (78-81) | 78.0 (77-81) | 1.0 (0-1) | 10.63 (10.50-10.75) | 1.00x |
+| StringRef (option ON) | C++ path | 78.0 (78-79) | 77.0 (76-78) | 1.0 (1-2) | 10.75 (10.50-10.75) | 1.00x |
+| StringRef (option ON) | Rust path | 11.0 (11-11) | 9.0 (9-10) | 1.0 (1-2) | 10.63 (10.50-10.75) | 1.34x/1.25x/9.74x |
 
 ## Risks and mitigations
 

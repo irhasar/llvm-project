@@ -445,9 +445,9 @@ ninja -C build check-llvm-rust-stringref
 ninja -C build llvm-stringref-bench
 ```
 
-With the option off, `llvm-stringref-bench` prints `c++ fallback` and rejects
-`--bench-backend=rust`; with it on, the same target prints `rust` and the
-speedup.
+With the option off, `llvm-stringref-bench` benchmarks the public fallback
+methods, prints `c++ fallback`, and rejects `--bench-backend=rust`; with it on,
+the same target prints `rust` and the speedup.
 
 `test/differential.cpp` compares public methods against exact C++ references
 over 210,252 checks on 5,006 inputs, including all byte values, embedded NULs,
