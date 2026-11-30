@@ -85,6 +85,11 @@ int main() {
   OK &= !StringRef("AbC").ends_with_insensitive("bD");
   OK &= StringRef("AbC").starts_with_insensitive("");
   OK &= StringRef("AbC").ends_with_insensitive("");
+  OK &= StringRef("abcabc").rfind("bc") == 4;
+  OK &= StringRef("abcabc").rfind("abc") == 3;
+  OK &= StringRef("abcabc").rfind("") == 6;
+  OK &= StringRef("abcabc").rfind("z") == StringRef::npos;
+  OK &= StringRef("abcabc").rfind("abcd") == StringRef::npos;
   if (!OK)
     return 1;
   std::printf("stable OK\n");

@@ -420,7 +420,7 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
-| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind`; 32.6-34.3x case-insensitive compare/prefix/suffix |
+| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind`; 32.6-34.3x case-insensitive compare/prefix/suffix; 89-99x `rfind` on long misses/starts |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1891,6 +1891,48 @@ bytes. Two clean `LLVMSupport` samples from empty directories span 53,793.43-
 56,839.39 ms with Rust and 53,068.48-54,376.07 ms with C++, with RSS
 321.87-322.04 versus 321.73-321.93 MiB; the ranges overlap. Option-off
 preprocessed `StringRef.cpp` remains identical to the phase-20 baseline.
+
+## Twenty-second port: reverse StringRef search
+
+`StringRef::rfind(StringRef)` is now ported behind
+`LLVM_ENABLE_RUST_STRINGREF`. The C++ `std::string_view::rfind` call is not
+compiled when the option is on. Rust scans backwards for the first byte with
+the existing AVX2 `find_last_of` path and checks the full needle at each
+candidate; one-byte needles use that path directly. Empty needles return
+`size()`, longer needles return `npos`, and overlapping candidates are checked
+in reverse order, matching C++ exactly.
+
+The differential corpus grows to 1,825,206 checks with zero mismatches on and
+off, including 3,000 reverse-search cases with random haystacks, needles from
+0 to 299 bytes, forced suffix/prefix hits, all byte values, and lengths beyond
+the haystack. The stable test adds last-occurrence, empty, missing, and
+too-long goldens. Thirteen crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `rfind` 1 B miss, 64 KiB | 179,520.84 (174,371.38-194,829.25) | 1,992.39 (1,825.17-3,356.57) | 89.33x (53.52-105.00) |
+| `rfind` 2 B miss, 64 KiB | 177,328.81 (174,944.98-196,416.24) | 1,896.66 (1,840.87-2,102.78) | 94.00x (92.73-96.33) |
+| `rfind` 16 B miss, 64 KiB | 177,075.92 (175,018.41-194,011.04) | 1,895.87 (1,843.60-2,135.64) | 95.00x (82.91-100.16) |
+| `rfind` 2 B hit at end, 64 KiB | 5.43 (5.19-5.67) | 6.14 (6.14-6.50) | 0.88x (0.80-0.92) |
+| `rfind` 16 B hit at start, 64 KiB | 195,480.16 (194,046.30-196,951.67) | 1,954.11 (1,844.67-2,522.45) | 99.30x (77.50-106.77) |
+
+The hit-at-end row is call-bound: C++ returns without scanning, while the Rust
+wrapper pays one FFI call. Keep it visible as the documented exception; every
+row that scans the haystack is 89-99x faster.
+
+Reverse-only process rows over five pinned runs are C++ 1,591.30 ms and 5.34
+MiB median peak RSS (range 5.21-5.46), Rust 20.27 ms and 5.47 MiB (range
+5.46-5.59); the RSS ranges overlap at one page.
+
+Fully stripped, the stable binary remains 64 bytes smaller than C++
+(1,218,992 off, 1,218,928 on); with debug symbols only stripped it is 1,560,536
+versus 1,560,232 (304 bytes, 0.019%, larger). The stripped Rust archive is
+2,491,818 bytes. A clean `LLVMSupport` sample is C++ 55,050.46 ms / 321.96 MiB
+versus Rust 55,288.27 ms / 322.08 MiB (0.4% wall, 0.12 MiB), and option-off
+preprocessed `StringRef.cpp` remains identical to the phase-21 baseline.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 

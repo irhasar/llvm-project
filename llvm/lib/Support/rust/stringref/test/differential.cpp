@@ -200,6 +200,11 @@ namespace {
          ref_compare_insensitive(Hay.take_back(Suffix.size()), Suffix) == 0;
 }
 
+[[gnu::noinline]] size_t ref_rfind(StringRef Hay, StringRef Needle) {
+  return std::string_view(Hay.data(), Hay.size())
+      .rfind(std::string_view(Needle.data(), Needle.size()));
+}
+
 [[gnu::noinline]] std::string cpp_lower(StringRef S) {
   return std::string(map_iterator(S.begin(), toLower),
                      map_iterator(S.end(), toLower));
@@ -523,6 +528,34 @@ void testInsensitiveCompare(Counts &C) {
   }
 }
 
+void testRfindString(Counts &C) {
+  std::mt19937_64 Rng(0x2468ace0);
+  for (unsigned Case = 0; Case != 3000; ++Case) {
+    size_t HayLen = Case < 64 ? Case : Rng() % 8192;
+    size_t NeedleLen = Case < 64 ? Case : Rng() % 300;
+    std::string Hay(HayLen, 'a');
+    std::string Needle(NeedleLen, 'a');
+    for (char &Byte : Hay)
+      Byte = static_cast<char>(Rng() & 0xff);
+    for (char &Byte : Needle)
+      Byte = static_cast<char>(Rng() & 0xff);
+    if (!Needle.empty() && !Hay.empty() && (Case & 1) != 0) {
+      size_t Start = Rng() % (Hay.size() - std::min(Hay.size(), Needle.size()) + 1);
+      size_t Count = std::min(Needle.size(), Hay.size() - Start);
+      std::memcpy(Hay.data() + Start, Needle.data(), Count);
+    }
+    ++C.Checks;
+    size_t Got = StringRef(Hay).rfind(Needle);
+    size_t Want = ref_rfind(Hay, Needle);
+    if (Got != Want) {
+      ++C.Failures;
+      if (C.Failures <= 10)
+        std::printf("FAIL rfind hay=%zu needle=%zu got=%zu want=%zu\n",
+                    HayLen, NeedleLen, Got, Want);
+    }
+  }
+}
+
 void testEditDistance(Counts &C) {
   std::mt19937_64 Rng(0x5eed1234);
   for (unsigned Case = 0; Case != 5000; ++Case) {
@@ -585,7 +618,7 @@ constexpr bool HasRustBackend = true;
 constexpr bool HasRustBackend = false;
 #endif
 
-void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly, bool CompareOnly) {
+void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly, bool CompareOnly, bool RfindOnly) {
   constexpr unsigned Rounds = 2000;
   std::vector<std::string> Corpus;
   for (size_t Len : {32, 64, 256, 1024, 4096}) {
@@ -697,6 +730,21 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
     RIns16Hit64K.push_back(RFirst16);
   }
 
+  std::vector<std::string> Rfind2Miss64K;
+  std::vector<std::string> Rfind16Miss64K;
+  std::vector<std::string> Rfind2HitEnd64K;
+  std::vector<std::string> Rfind16HitStart64K;
+  {
+    Rfind2Miss64K.emplace_back(65536, 'a');
+    Rfind16Miss64K.emplace_back(65536, 'a');
+    std::string Hit2(65536, 'a');
+    Hit2[65534] = 'z';
+    Hit2[65535] = 'q';
+    Rfind2HitEnd64K.push_back(std::move(Hit2));
+    std::string Hit16(65536, 'a');
+    std::memcpy(Hit16.data(), "Zaaaaaaaaaaaaaa", 16);
+    Rfind16HitStart64K.push_back(std::move(Hit16));
+  }
   std::vector<std::string> CmpCorpus;
   std::string CmpAll(65536, 'a');
   std::string CmpLast(65536, 'a');
@@ -961,6 +1009,14 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
     ReportFind(Name, Ref, Rust, Set, Other);
   };
 
+  auto ReportRfind = [&](const char *Name,
+                          const std::vector<std::string> &Set,
+                          StringRef Needle) {
+    ReportFind(Name, [](StringRef S, StringRef C) { return ref_rfind(S, C); },
+               [](StringRef S, StringRef C) { return S.rfind(C); }, Set,
+               Needle);
+  };
+
   auto ReportInsString = [&](const char *Name,
                              const std::vector<std::string> &Set,
                              StringRef Needle, bool Reverse) {
@@ -979,6 +1035,16 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
           [](StringRef S, StringRef C) { return S.find_insensitive(C, 0); },
           Set, Needle);
   };
+
+  if (RfindOnly) {
+    ReportRfind("rfind 1B miss 64K", Rfind2Miss64K, "z");
+    ReportRfind("rfind 2B miss 64K", Rfind2Miss64K, "zq");
+    ReportRfind("rfind 16B miss 64K", Rfind16Miss64K, "Zaaaaaaaaaaaaaa");
+    ReportRfind("rfind 2B hit end 64K", Rfind2HitEnd64K, "zq");
+    ReportRfind("rfind 16B hit start 64K", Rfind16HitStart64K,
+                "Zaaaaaaaaaaaaaa");
+    return;
+  }
 
   if (CompareOnly) {
     ReportCmp("compare_insensitive equal 64K", CmpCorpus, CmpAll, 0);
@@ -1190,7 +1256,12 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
   ReportCmp("starts_with_insensitive miss 64K", CmpCorpus, CmpLast, 1);
   ReportCmp("ends_with_insensitive 64K", CmpCorpus, CmpAll, 2);
   ReportCmp("ends_with_insensitive miss 64K", CmpCorpus, CmpLast, 2);
-
+  ReportRfind("rfind 1B miss 64K", Rfind2Miss64K, "z");
+  ReportRfind("rfind 2B miss 64K", Rfind2Miss64K, "zq");
+  ReportRfind("rfind 16B miss 64K", Rfind16Miss64K, "Zaaaaaaaaaaaaaa");
+  ReportRfind("rfind 2B hit end 64K", Rfind2HitEnd64K, "zq");
+  ReportRfind("rfind 16B hit start 64K", Rfind16HitStart64K,
+              "Zaaaaaaaaaaaaaa");
 }
 
 } // namespace
@@ -1201,6 +1272,7 @@ int main(int Argc, char **Argv) {
   bool FindOnly = false;
   bool InsensitiveOnly = false;
   bool CompareOnly = false;
+  bool RfindOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   for (int I = 1; I != Argc; ++I) {
     StringRef Arg(Argv[I]);
@@ -1218,6 +1290,8 @@ int main(int Argc, char **Argv) {
       InsensitiveOnly = true;
     } else if (Arg == "--bench=compare") {
       CompareOnly = true;
+    } else if (Arg == "--bench=rfind") {
+      RfindOnly = true;
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", Argv[I]);
       return 2;
@@ -1236,13 +1310,14 @@ int main(int Argc, char **Argv) {
     testFind(C);
     testInsensitiveFind(C);
     testInsensitiveCompare(C);
+    testRfindString(C);
     testEditDistance(C);
     std::printf("corpus: %llu checks, %llu mismatches\n", C.Checks,
                 C.Failures);
     if (C.Failures)
       return 1;
   }
-  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly, CompareOnly);
+  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly, CompareOnly, RfindOnly);
   if (!NoChecks)
     std::printf("OK: Rust StringRef case conversion matches C++\n");
   return 0;

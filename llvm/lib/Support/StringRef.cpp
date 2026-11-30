@@ -47,6 +47,7 @@ size_t llvm_stringref_rfind_insensitive(const char *, size_t, const char *,
                                         size_t);
 int llvm_stringref_compare_insensitive(const char *, size_t, const char *,
                                        size_t);
+size_t llvm_stringref_rfind(const char *, size_t, const char *, size_t);
 }
 #endif
 
@@ -307,7 +308,11 @@ size_t StringRef::rfind_insensitive(char C, size_t From) const {
 /// \return - The index of the last occurrence of \arg Str, or npos if not
 /// found.
 size_t StringRef::rfind(StringRef Str) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_rfind(data(), size(), Str.data(), Str.size());
+#else
   return std::string_view(*this).rfind(Str);
+#endif
 }
 
 size_t StringRef::rfind_insensitive(StringRef Str) const {

@@ -693,6 +693,53 @@ fn find_core(hay: &[u8], needle: &[u8], from: usize) -> usize {
     }
 }
 
+#[inline]
+fn rfind_core(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() {
+        return hay.len();
+    }
+    if needle.len() > hay.len() {
+        return NONE;
+    }
+    let n = needle.len();
+    let last = hay.len() - n;
+    if n == 1 {
+        return find_last_impl(hay, needle, hay.len(), false);
+    }
+    let first = needle[0];
+    let mut end = last + 1;
+    loop {
+        let idx = find_last_impl(hay, &[first], end, false);
+        if idx == NONE {
+            return NONE;
+        }
+        if &hay[idx..idx + n] == needle {
+            return idx;
+        }
+        if idx == 0 {
+            return NONE;
+        }
+        end = idx;
+    }
+}
+
+/// Finds the last occurrence of `needle` in `hay`.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_rfind(
+    hay: *const u8,
+    hay_len: usize,
+    needle: *const u8,
+    needle_len: usize,
+) -> usize {
+    let hay = unsafe { bytes(hay, hay_len) };
+    let needle = unsafe { bytes(needle, needle_len) };
+    rfind_core(hay, needle)
+}
+
 /// Finds the first occurrence of `needle` in `hay` at or after `from`.
 ///
 /// # Safety
@@ -1197,6 +1244,39 @@ mod tests {
                     .unwrap_or(NONE);
                 assert_eq!(got, want, "rchar={c} from={from}");
             }
+        }
+    }
+
+    #[test]
+    fn rfind_matches_naive() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", b""),
+            (b"abc", b""),
+            (b"abc", b"c"),
+            (b"abcabc", b"bc"),
+            (b"abcabc", b"abc"),
+            (b"aaaa", b"aa"),
+            (b"abc", b"z"),
+            (b"abc", b"abcd"),
+            (b"\xffA\xff", b"\xff"),
+        ];
+        for &(hay, needle) in cases {
+            let mut want = NONE;
+            if needle.is_empty() {
+                want = hay.len();
+            } else if needle.len() <= hay.len() {
+                for i in (0..=hay.len() - needle.len()).rev() {
+                    if &hay[i..i + needle.len()] == needle {
+                        want = i;
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                rfind_core(hay, needle),
+                want,
+                "hay={hay:?} needle={needle:?}"
+            );
         }
     }
 
