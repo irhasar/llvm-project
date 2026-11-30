@@ -2210,6 +2210,39 @@ The stripped StringRef Rust archive is 2,498,312 bytes in total. A clean
 / 321.86 MiB; option-off preprocessed `StringRef.cpp` remains identical to the
 phase-29 baseline.
 
+## Thirty-first port: integer-valued decimal fast path for `getAsDouble`
+
+The Rust `getAsDouble` fast path now accepts decimal and exponent syntax whose
+value is an exactly representable integer, not just bare digit strings. It
+parses an optional sign, digits, an optional fraction, and an optional
+exponent, trims fractional trailing zeros, and only succeeds when the scaled
+value fits in 2^53. Arbitrarily long all-zero literals still return exact zero.
+Fractions that are not integral, malformed input, and larger magnitudes fall
+back to `APFloat`, so this remains a fast path rather than a full decimal
+parser.
+
+The differential corpus is 5,036 checks, including `123.000`, `1.23e2`,
+`1.2300e2`, `100e-2`, `0.000e999`, signed zero, 2^53 boundaries, 64 KiB zero
+runs, and 5,000 random 53-bit integers, with zero mismatches on and off. Five
+pinned runs on this Zen 4 host:
+
+| Case | C++ ns | Rust ns | Speedup |
+|------|--------|---------|---------|
+| 64 KiB zeros | 19,792.29 (19,538.23-19,931.38) | 2,415.97 (2,413.49-2,467.67) | 8.14x (8.06-8.23) |
+| small integer | 139.47 (133.76-144.22) | 15.15 (15.15-16.27) | 8.86x (8.83-9.52) |
+| negative 2^53-1 | 143.40 (140.71-172.99) | 23.84 (23.56-23.86) | 6.08x (5.90-7.25) |
+| `123.000` | 130.72 (127.05-159.18) | 18.77 (18.77-19.01) | 6.96x (6.77-8.48) |
+| `1.23e2` | 129.21 (126.25-131.01) | 13.71 (13.54-13.98) | 9.42x (9.04-9.60) |
+
+The combined differential process takes 51.01 ms with 4.71 MiB peak RSS over
+five runs. Fully stripped, the stable binary grows by 8,128 bytes (1,227,120
+versus 1,218,992, 0.667%) and with debug symbols stripped only by 8,648 bytes
+(1,568,880 versus 1,560,232, 0.554%); `.text` grows by 3,396 bytes. The
+stripped StringRef Rust archive is 2,499,032 bytes in total. A clean
+`LLVMSupport` sample is C++ 54,043.83 ms / 321.79 MiB versus Rust 53,743.01 ms
+/ 322.08 MiB; option-off preprocessed `StringRef.cpp` remains identical to the
+phase-30 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

@@ -44,7 +44,9 @@ int main() {
       "0", "00", "000000", "-0", "+0", "1", "-1", "+1", "42", "9007199254740991",
       "9007199254740992", "9007199254740993", "12345678901234567890",
       "-9007199254740991", "0000000000000000000000000000000000000000001",
-      "", "+", "-", "1.0", "1e3", "0x10", " 1", "1 ", "abc"};
+      "", "+", "-", "1.0", "1e3", "0x10", " 1", "1 ", "abc",
+      "123.000", "1.23e2", "1.2300e2", "100e-2", "0.000e999", "-0.0",
+      "1e0", "1.20e1", "9007199254740991.0", "9007199254740992e0"};
   std::string Zeros(65536, '0');
   std::string ZerosSign = "-" + Zeros;
   Corpus.push_back(Zeros);
@@ -90,7 +92,9 @@ int main() {
   for (const auto &[Name, S] :
        {std::pair{"zero64K", StringRef(Zeros)},
         std::pair{"small", StringRef("123456789")},
-        std::pair{"negative", StringRef("-9007199254740991")}}) {
+        std::pair{"negative", StringRef("-9007199254740991")},
+        std::pair{"decimal", StringRef("123.000")},
+        std::pair{"exponent", StringRef("1.23e2")}}) {
     double Cpp = Run(false, S);
     double Rust = Run(true, S);
     std::printf("benchmark double %s: c++ %.2f ns rust %.2f ns speedup %.2fx\n",

@@ -493,9 +493,9 @@ visible as the documented exception. `find` is 31-37x for two-byte needles and
 32.6-34.3x; `rfind` is 89-99x on long misses and hits near the start, with
 call-bound hits at the end at 0.88x; `compare_numeric` is 14-21x on long digit
 runs; `count` is 3.8-329x on the 64 KiB miss/hit rows; integer parsing is
-16-18x on 64 KiB zero runs; the integer `getAsDouble` fast path is 6.8-9.4x
-(64 KiB zeros 7.96x, small integers 9.43x) with APFloat fallback for
-non-integers; signed division magic is 5.8-6.2x for widths 3-64,
+16-18x on 64 KiB zero runs; the integer-valued `getAsDouble` fast path is
+6.1-9.4x (64 KiB zeros 8.14x, small integers 8.86x, `1.23e2` 9.42x) with
+APFloat fallback for non-integers; signed division magic is 5.8-6.2x for widths 3-64,
 unsigned magic is 10.0-11.2x for widths 2-64, widened unsigned is 10.1-10.9x,
 and nonzero-leading-zero unsigned is 6.5-6.9x.
 The search benchmarks use `--bench=find`,

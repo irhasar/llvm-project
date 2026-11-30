@@ -304,11 +304,12 @@ fn find_first_of_core(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> us
     NONE
 }
 
-/// Parses an integer literal that is exactly representable as a double.
+/// Parses a decimal literal whose value is an exactly representable integer.
 ///
-/// This is the fast path for `StringRef::getAsDouble`: it accepts an optional
-/// sign followed by decimal digits, and returns false for everything else.
-/// Values above 2^53 fall back to APFloat so rounding stays exact.
+/// This is the fast path for `StringRef::getAsDouble`. It accepts an optional
+/// sign, decimal digits with an optional fraction and exponent, and handles
+/// arbitrarily long all-zero literals. Non-integer values, malformed input,
+/// and magnitudes above 2^53 fall back to APFloat.
 ///
 /// # Safety
 ///
@@ -332,12 +333,12 @@ pub unsafe extern "C" fn llvm_stringref_get_as_double_fast(
     if i == bytes.len() {
         return 0;
     }
-    let digits = &bytes[i..];
-    let zero_word = u64::from_ne_bytes([b'0'; 8]);
+
+    let zero_word = u128::from_ne_bytes([b'0'; 16]);
     let mut all_zero = true;
-    let mut chunks = digits.chunks_exact(8);
+    let mut chunks = bytes[i..].chunks_exact(16);
     for chunk in &mut chunks {
-        if u64::from_ne_bytes(chunk.try_into().unwrap()) != zero_word {
+        if u128::from_ne_bytes(chunk.try_into().unwrap()) != zero_word {
             all_zero = false;
             break;
         }
@@ -354,17 +355,11 @@ pub unsafe extern "C" fn llvm_stringref_get_as_double_fast(
         unsafe { *out = if negative { -0.0 } else { 0.0 } };
         return 1;
     }
-    let mut value = 0u64;
-    let mut nonzero = false;
-    for &b in digits {
-        if !b.is_ascii_digit() {
-            return 0;
-        }
-        let digit = (b - b'0') as u64;
-        if digit != 0 {
-            nonzero = true;
-        }
-        if nonzero {
+
+    if bytes[i..].iter().all(|b| b.is_ascii_digit()) {
+        let mut value = 0u64;
+        for &b in &bytes[i..] {
+            let digit = (b - b'0') as u64;
             if value > (1u64 << 53) / 10 {
                 return 0;
             }
@@ -373,6 +368,98 @@ pub unsafe extern "C" fn llvm_stringref_get_as_double_fast(
                 return 0;
             }
         }
+        let mut result = value as f64;
+        if negative {
+            result = -result;
+        }
+        unsafe { *out = result };
+        return 1;
+    }
+
+    let mut value = 0u64;
+    let mut digits = 0usize;
+    let mut fraction = 0i32;
+    let mut exponent = 0i32;
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    let mut nonzero = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            seen_digit = true;
+            digits += 1;
+            let digit = (b - b'0') as u64;
+            if digit != 0 {
+                nonzero = true;
+            }
+            if nonzero {
+                if digits > 19 || value > (1u64 << 53) / 10 {
+                    return 0;
+                }
+                value = value * 10 + digit;
+                if value > (1u64 << 53) {
+                    return 0;
+                }
+            }
+            if seen_dot {
+                fraction += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'.' && !seen_dot {
+            seen_dot = true;
+            i += 1;
+            continue;
+        }
+        if b == b'e' || b == b'E' {
+            i += 1;
+            let mut exp_negative = false;
+            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                exp_negative = bytes[i] == b'-';
+                i += 1;
+            }
+            let mut exp_value = 0i32;
+            let mut exp_digits = 0usize;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                exp_digits += 1;
+                if exp_value < 100000 {
+                    exp_value = exp_value * 10 + (bytes[i] - b'0') as i32;
+                }
+                i += 1;
+            }
+            if exp_digits == 0 || i != bytes.len() {
+                return 0;
+            }
+            exponent = if exp_negative { -exp_value } else { exp_value };
+            break;
+        }
+        return 0;
+    }
+    if !seen_digit || i != bytes.len() {
+        return 0;
+    }
+    if !nonzero {
+        unsafe { *out = if negative { -0.0 } else { 0.0 } };
+        return 1;
+    }
+
+    let mut scale = exponent - fraction;
+    while scale < 0 && value % 10 == 0 {
+        value /= 10;
+        scale += 1;
+    }
+    if !(0..=19).contains(&scale) {
+        return 0;
+    }
+    for _ in 0..scale {
+        if value > (1u64 << 53) / 10 {
+            return 0;
+        }
+        value *= 10;
+    }
+    if value > (1u64 << 53) {
+        return 0;
     }
     let mut result = value as f64;
     if negative {
