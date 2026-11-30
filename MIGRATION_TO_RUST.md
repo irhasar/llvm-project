@@ -335,7 +335,7 @@ clean `LLVMSupport` rebuild was not run.
 `AddRustLibrary` strips debug sections from the staged copy with
 `strip --strip-debug`, reducing the 5,056,024-byte archive to 2,522,592 bytes.
 The linked stable test grew from 1,564,480 to 1,576,248 bytes (+11,768 bytes,
-+0.75%). A representative consumer, `llvm-min-tblgen`, grew from 1,797,632 to
++0.75%). A representative consumer, `llvm-min-tblgen`, grew from 1,796,632 to
 1,805,496 bytes (+8,864 bytes, +0.49%) and does reference
 `llvm_nativeformatting_format_decimal` and `llvm_nativeformatting_format_hex`.
 The strict no-growth target still misses, so the port remains opt-in and is not
@@ -1300,7 +1300,7 @@ The random corpus is mostly non-ASCII, which is the expensive path for the
 generated comparison chain; ASCII input takes the early `A-Z` branch on both
 sides. The table is 2,877 bytes of `.rodata`. The pruned staged archive is
 6,304 bytes; `llvm-min-tblgen` is byte-identical with the option on and off
-(1,797,632 bytes). `llvm-unicode-stable` is 16,408 bytes with Rust versus
+(1,796,632 bytes). `llvm-unicode-stable` is 16,408 bytes with Rust versus
 20,288 bytes with C++ (-3,880 bytes). Compile and peak RSS also clear the
 resource gate: C++ is 418.98 ms and 95.93 MiB, while the Rust crate plus
 wrapper is 141.77 ms and 94.31 MiB (0.34x wall, -1.7% peak RSS). Incremental
