@@ -11,6 +11,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cctype>
 #include <string>
 
 using namespace llvm;
@@ -36,6 +37,46 @@ std::string referenceSnake(StringRef input) {
       snakeCase.push_back('_');
   }
   return snakeCase;
+}
+
+std::string shippedSnake(StringRef input) {
+  if (input.empty())
+    return "";
+
+  std::string snakeCase;
+  snakeCase.reserve(input.size());
+  auto check = [&input](size_t j, int (*predicate)(int)) {
+    return j < input.size() && predicate(input[j]);
+  };
+  for (size_t i = 0; i < input.size(); ++i) {
+    snakeCase.push_back(std::tolower(input[i]));
+    if (check(i, std::isupper) && check(i + 1, std::isupper) &&
+        check(i + 2, std::islower))
+      snakeCase.push_back('_');
+    if ((check(i, std::islower) || check(i, std::isdigit)) &&
+        check(i + 1, std::isupper))
+      snakeCase.push_back('_');
+  }
+  return snakeCase;
+}
+
+std::string shippedCamel(StringRef input, bool capitalizeFirst) {
+  if (input.empty())
+    return "";
+
+  std::string output;
+  output.reserve(input.size());
+  if (capitalizeFirst && std::islower(input.front()))
+    output.push_back(toUpper(input.front()));
+  else
+    output.push_back(input.front());
+  for (size_t pos = 1, e = input.size(); pos < e; ++pos) {
+    if (input[pos] == '_' && pos != (e - 1) && std::islower(input[pos + 1]))
+      output.push_back(toUpper(input[++pos]));
+    else
+      output.push_back(input[pos]);
+  }
+  return output;
 }
 
 std::string referenceCamel(StringRef input, bool capitalizeFirst) {

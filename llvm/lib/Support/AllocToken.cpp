@@ -17,6 +17,14 @@
 
 using namespace llvm;
 
+#if defined(LLVM_RUST_ALLOCTOKEN) && (defined(__GNUC__) || defined(__clang__))
+// A debug-assertion Rust archive can retain core's panic routines, which
+// reference this personality symbol even though panic=abort never unwinds
+// through it. Keep a weak provider in this object so an allocation-token-only
+// link succeeds; a real Rust runtime still wins over the weak definition.
+extern "C" __attribute__((weak)) void rust_eh_personality() {}
+#endif
+
 #ifdef LLVM_RUST_ALLOCTOKEN
 extern "C" int32_t llvm_alloctoken_mode_from_string(const uint8_t *Name,
                                                     size_t Len);

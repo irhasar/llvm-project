@@ -44,6 +44,7 @@ std::string llvm::convertToSnakeFromCamelCase(StringRef Input) {
     char Buffer[StackSize];
     size_t Written =
         llvm_stringextras_snake(Input.data(), Input.size(), Buffer);
+    __msan_unpoison(Buffer, Written);
     return std::string(Buffer, Written);
   }
 

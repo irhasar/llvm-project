@@ -38,6 +38,33 @@ extern "C" size_t llvm_stringextras_split(const uint8_t *Src, size_t SrcLen,
                                           const uint8_t *Delims,
                                           size_t DelimsLen, size_t *Out,
                                           size_t OutCap);
+
+#if defined(__GNUC__) || defined(__clang__)
+// Rust core can reference this personality symbol even with panic=abort.
+// Define it in the printer object too, so a printer-only consumer does not
+// depend on the case-conversion object being pulled out of the archive.
+extern "C" __attribute__((weak)) void rust_eh_personality() {}
+#endif
+
+namespace {
+template <size_t Expansion>
+void writeRustPrint(StringRef S, raw_ostream &Out,
+                    size_t (*Print)(const uint8_t *, size_t, uint8_t *)) {
+  constexpr size_t ChunkSize = 4096;
+  SmallVector<char, 256> Buffer;
+  for (size_t Offset = 0; Offset != S.size();) {
+    size_t N = S.size() - Offset;
+    if (N > ChunkSize)
+      N = ChunkSize;
+    Buffer.resize_for_overwrite(N * Expansion);
+    size_t Len = Print(reinterpret_cast<const uint8_t *>(S.data() + Offset), N,
+                       reinterpret_cast<uint8_t *>(Buffer.data()));
+    if (Len)
+      Out.write(Buffer.data(), Len);
+    Offset += N;
+  }
+}
+} // namespace
 #endif
 
 /// getToken - This function extracts one token from source, ignoring any
@@ -100,13 +127,7 @@ void llvm::SplitString(StringRef Source,
 
 void llvm::printEscapedString(StringRef Name, raw_ostream &Out) {
 #if defined(LLVM_RUST_STRINGEXTRAS)
-  SmallVector<char, 256> Buffer;
-  Buffer.resize_for_overwrite(Name.size() * 3);
-  size_t Len = llvm_stringextras_print_escaped(
-      reinterpret_cast<const uint8_t *>(Name.data()), Name.size(),
-      reinterpret_cast<uint8_t *>(Buffer.data()));
-  if (Len)
-    Out.write(Buffer.data(), Len);
+  writeRustPrint<3>(Name, Out, llvm_stringextras_print_escaped);
 #else
   for (unsigned char C : Name) {
     if (C == '\\')
@@ -121,13 +142,7 @@ void llvm::printEscapedString(StringRef Name, raw_ostream &Out) {
 
 void llvm::printHTMLEscaped(StringRef String, raw_ostream &Out) {
 #if defined(LLVM_RUST_STRINGEXTRAS)
-  SmallVector<char, 256> Buffer;
-  Buffer.resize_for_overwrite(String.size() * 6);
-  size_t Len = llvm_stringextras_print_html(
-      reinterpret_cast<const uint8_t *>(String.data()), String.size(),
-      reinterpret_cast<uint8_t *>(Buffer.data()));
-  if (Len)
-    Out.write(Buffer.data(), Len);
+  writeRustPrint<6>(String, Out, llvm_stringextras_print_html);
 #else
   for (char C : String) {
     if (C == '&')
@@ -148,13 +163,7 @@ void llvm::printHTMLEscaped(StringRef String, raw_ostream &Out) {
 
 void llvm::printLowerCase(StringRef String, raw_ostream &Out) {
 #if defined(LLVM_RUST_STRINGEXTRAS)
-  SmallVector<char, 256> Buffer;
-  Buffer.resize_for_overwrite(String.size());
-  size_t Len = llvm_stringextras_print_lower(
-      reinterpret_cast<const uint8_t *>(String.data()), String.size(),
-      reinterpret_cast<uint8_t *>(Buffer.data()));
-  if (Len)
-    Out.write(Buffer.data(), Len);
+  writeRustPrint<1>(String, Out, llvm_stringextras_print_lower);
 #else
   for (const char C : String)
     Out << toLower(C);
@@ -163,13 +172,7 @@ void llvm::printLowerCase(StringRef String, raw_ostream &Out) {
 
 void llvm::printPercentEncoded(StringRef String, raw_ostream &Out) {
 #if defined(LLVM_RUST_STRINGEXTRAS)
-  SmallVector<char, 256> Buffer;
-  Buffer.resize_for_overwrite(String.size() * 3);
-  size_t Len = llvm_stringextras_print_percent(
-      reinterpret_cast<const uint8_t *>(String.data()), String.size(),
-      reinterpret_cast<uint8_t *>(Buffer.data()));
-  if (Len)
-    Out.write(Buffer.data(), Len);
+  writeRustPrint<3>(String, Out, llvm_stringextras_print_percent);
 #else
   for (unsigned char C : String) {
     if (isAlnum(C) || StringRef("-_.~").contains(C))

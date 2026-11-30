@@ -49,17 +49,17 @@ unsigned llvm_convertutf_get_num_bytes_for_utf8(unsigned char);
 }
 
 unsigned rustConvertUTF16toUTF32(const UTF16 **S, const UTF16 *SE, UTF32 **T,
-                                UTF32 *TE) {
+                                UTF32 *TE, unsigned Flags = 0) {
   if (SE - *S >= 256)
-    return llvm_convertutf_utf16_to_utf32_large(S, SE, T, TE, 0);
-  return llvm_convertutf_utf16_to_utf32(S, SE, T, TE, 0);
+    return llvm_convertutf_utf16_to_utf32_large(S, SE, T, TE, Flags);
+  return llvm_convertutf_utf16_to_utf32(S, SE, T, TE, Flags);
 }
 
 unsigned rustConvertUTF32toUTF16(const UTF32 **S, const UTF32 *SE, UTF16 **T,
-                                UTF16 *TE) {
+                                UTF16 *TE, unsigned Flags = 0) {
   if (SE - *S >= 256)
-    return llvm_convertutf_utf32_to_utf16_large(S, SE, T, TE, 0);
-  return llvm_convertutf_utf32_to_utf16(S, SE, T, TE, 0);
+    return llvm_convertutf_utf32_to_utf16_large(S, SE, T, TE, Flags);
+  return llvm_convertutf_utf32_to_utf16(S, SE, T, TE, Flags);
 }
 
 namespace {
@@ -228,7 +228,7 @@ void compareUTF16(const std::vector<UTF16> &Src, size_t Case) {
       ConversionResult RA = ConvertUTF16toUTF32(
           &SA, Src.data() + Src.size(), &TA, A.data() + Cap,
           (ConversionFlags)Flags);
-      unsigned RB = llvm_convertutf_utf16_to_utf32(
+      unsigned RB = rustConvertUTF16toUTF32(
           &SB, Src.data() + Src.size(), &TB, B.data() + Cap, Flags);
       size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
       if (unsigned(RA) != RB || size_t(SA - Src.data()) != size_t(SB - Src.data()) ||
@@ -261,12 +261,52 @@ void compareUTF32(const std::vector<UTF32> &Src, size_t Case) {
       ConversionResult RA = ConvertUTF32toUTF16(
           &SA, Src.data() + Src.size(), &TA, A.data() + Cap,
           (ConversionFlags)Flags);
-      unsigned RB = llvm_convertutf_utf32_to_utf16(
+      unsigned RB = rustConvertUTF32toUTF16(
           &SB, Src.data() + Src.size(), &TB, B.data() + Cap, Flags);
       size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
       if (unsigned(RA) != RB || size_t(SA - Src.data()) != size_t(SB - Src.data()) ||
           PA != PB || !same(A, B, std::min(Cap, PA)))
         fail("utf32->utf16", Case, Cap, Flags);
+    }
+  }
+}
+
+
+void compareLargeDispatch(size_t N, size_t Case) {
+  std::vector<UTF16> Src16(N);
+  std::vector<UTF32> Src32(N);
+  for (size_t I = 0; I != N; ++I) {
+    Src16[I] = UTF16((I % 19 == 0) ? 0x20AC : ('a' + I % 26));
+    Src32[I] = UTF32((I % 23 == 0) ? 0x1F600 : ('A' + I % 26));
+  }
+  for (unsigned Flags = 0; Flags <= 1; ++Flags) {
+    for (size_t Cap : {size_t(0), N / 2, N, N + 4}) {
+      std::vector<UTF32> A(Cap + 8, 0xCD), B(Cap + 8, 0xCD);
+      const UTF16 *SA = Src16.data(), *SB = Src16.data();
+      UTF32 *TA = A.data(), *TB = B.data();
+      ConversionResult RA = ConvertUTF16toUTF32(
+          &SA, Src16.data() + Src16.size(), &TA, A.data() + Cap,
+          (ConversionFlags)Flags);
+      unsigned RB = rustConvertUTF16toUTF32(
+          &SB, Src16.data() + Src16.size(), &TB, B.data() + Cap, Flags);
+      size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
+      if (unsigned(RA) != RB || size_t(SA - Src16.data()) != size_t(SB - Src16.data()) ||
+          PA != PB || !same(A, B, std::min(Cap, PA)))
+        fail("large utf16->utf32", Case, Cap, Flags);
+    }
+    for (size_t Cap : {size_t(0), N / 2, N, N * 2 + 4}) {
+      std::vector<UTF16> A(Cap + 8, 0xCD), B(Cap + 8, 0xCD);
+      const UTF32 *SA = Src32.data(), *SB = Src32.data();
+      UTF16 *TA = A.data(), *TB = B.data();
+      ConversionResult RA = ConvertUTF32toUTF16(
+          &SA, Src32.data() + Src32.size(), &TA, A.data() + Cap,
+          (ConversionFlags)Flags);
+      unsigned RB = rustConvertUTF32toUTF16(
+          &SB, Src32.data() + Src32.size(), &TB, B.data() + Cap, Flags);
+      size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
+      if (unsigned(RA) != RB || size_t(SA - Src32.data()) != size_t(SB - Src32.data()) ||
+          PA != PB || !same(A, B, std::min(Cap, PA)))
+        fail("large utf32->utf16", Case, Cap, Flags);
     }
   }
 }
@@ -695,6 +735,9 @@ int main() {
     compareUTF32(V, Case++);
   }
 
+  compareLargeDispatch(256, Case++);
+  compareLargeDispatch(257, Case++);
+  compareLargeDispatch(512, Case++);
   std::printf("differential: %zu cases OK\n", Case);
   benchmark();
   return 0;

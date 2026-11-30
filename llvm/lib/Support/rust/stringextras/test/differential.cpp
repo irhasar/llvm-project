@@ -21,6 +21,8 @@ using namespace llvm;
 namespace stringextras_test {
 std::string referenceSnake(StringRef Input);
 std::string referenceCamel(StringRef Input, bool CapitalizeFirst);
+std::string shippedSnake(StringRef Input);
+std::string shippedCamel(StringRef Input, bool CapitalizeFirst);
 void referenceEscaped(StringRef Input, raw_ostream &Out);
 void referenceHtml(StringRef Input, raw_ostream &Out);
 void referenceLower(StringRef Input, raw_ostream &Out);
@@ -153,10 +155,10 @@ void benchmark(const std::vector<std::string> &Corpus) {
   };
 
   auto CppSnake = std::min(RunSnake([](StringRef S) {
-                    return stringextras_test::referenceSnake(S);
+                    return stringextras_test::shippedSnake(S);
                   }),
                   RunSnake([](StringRef S) {
-                    return stringextras_test::referenceSnake(S);
+                    return stringextras_test::shippedSnake(S);
                   }));
   auto RustSnake = std::min(RunSnake([](StringRef S) {
                      return convertToSnakeFromCamelCase(S);
@@ -165,10 +167,10 @@ void benchmark(const std::vector<std::string> &Corpus) {
                      return convertToSnakeFromCamelCase(S);
                    }));
   auto CppCamel = std::min(RunCamel([](StringRef S, bool C) {
-                    return stringextras_test::referenceCamel(S, C);
+                    return stringextras_test::shippedCamel(S, C);
                   }),
                   RunCamel([](StringRef S, bool C) {
-                    return stringextras_test::referenceCamel(S, C);
+                    return stringextras_test::shippedCamel(S, C);
                   }));
   auto RustCamel = std::min(RunCamel([](StringRef S, bool C) {
                      return convertToCamelFromSnakeCase(S, C);
@@ -285,6 +287,15 @@ int main() {
                                      "foo_bar_baz",
                                      "OPName",
                                      "ABCDefGhijKLMnop"};
+
+  for (size_t Len : {64, 65, 127, 128, 129, 257, 1024}) {
+    std::string Camel;
+    Camel.reserve(Len);
+    for (size_t I = 0; I != Len; ++I)
+      Camel.push_back((I % 5 == 0) ? '_' : ('a' + I % 26));
+    Corpus.push_back(std::move(Camel));
+    Corpus.push_back(std::string(Len, 'A'));
+  }
 
   size_t Checks = 0;
   for (unsigned Byte = 0; Byte != 256; ++Byte) {

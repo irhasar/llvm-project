@@ -208,7 +208,7 @@ mod tests {
         assert_eq!(lines, vec![(0, 1), (3, 1), (6, 2), (9, 1)]);
         let (lines, _) = advance(data, false, 0);
         assert_eq!(lines, vec![(0, 1), (3, 1), (5, 0), (6, 2), (9, 1)]);
-        let (lines, _) = advance(b"#x\ny\n", true, b'#');
+        let (lines, _) = advance(b"#x\ny\n\0", true, b'#');
         assert_eq!(lines, vec![(3, 1)]);
     }
 }

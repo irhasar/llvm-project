@@ -995,7 +995,7 @@ if(LLVM_ENABLE_RUST_STRINGEXTRAS)
     endif()
 
     add_executable(llvm-rust-stringextras-debug-stable EXCLUDE_FROM_ALL
-      rust/stringextras/test/stable.cpp
+      rust/stringextras/test/stable_case.cpp
       StringExtrasRust.cpp
       ABIBreak.cpp)
     add_dependencies(llvm-rust-stringextras-debug-stable
@@ -1071,7 +1071,7 @@ set_property(TARGET LLVMSupport PROPERTY LLVM_SYSTEM_LIBS "${llvm_system_libs}")
 # libraries, so downstream links need them in llvm-config --system-libs.
 foreach(rust_port SIPHASH CRC MD5 SHA1 SHA256 BASE64 CONVERTUTF CONVERTEBCDIC
                   XXHASH RUSTDEMANGLE DLANG NATIVEFORMATTING UNICODE
-                  STRINGEXTRAS)
+                  STRINGEXTRAS LINEITERATOR LEB128 ALLOCTOKEN)
   if(LLVM_ENABLE_RUST_${rust_port})
     if(rust_port STREQUAL "DLANG")
       set(rust_port_lower "dlangdemangle")

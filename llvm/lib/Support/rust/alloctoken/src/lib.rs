@@ -8,6 +8,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+use core::num::NonZeroU64;
+
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -78,7 +80,8 @@ fn stable_hash(data: &[u8]) -> u64 {
 }
 
 #[inline]
-fn modulo(hash: u64, max_tokens: u64) -> u64 {
+fn modulo(hash: u64, max_tokens: NonZeroU64) -> u64 {
+    let max_tokens = max_tokens.get();
     if max_tokens.is_power_of_two() {
         hash & (max_tokens - 1)
     } else {
@@ -141,15 +144,20 @@ pub unsafe extern "C" fn llvm_alloctoken_get(
     max_tokens: u64,
     out: *mut u64,
 ) -> u8 {
+    let Some(max_tokens) = NonZeroU64::new(max_tokens) else {
+        return 0;
+    };
     let data = unsafe { bytes(name, len) };
     let token = match mode {
         2 => modulo(stable_hash(data), max_tokens),
-        3 if max_tokens == 1 => 0,
+        3 if max_tokens.get() == 1 => 0,
         3 => {
-            let half = max_tokens / 2;
+            let Some(half) = NonZeroU64::new(max_tokens.get() / 2) else {
+                return 0;
+            };
             let hash = modulo(stable_hash(data), half);
             if contains_pointer != 0 {
-                hash + half
+                hash + half.get()
             } else {
                 hash
             }
@@ -191,5 +199,9 @@ mod tests {
             1
         );
         assert_eq!(token, 0);
+        assert_eq!(
+            unsafe { llvm_alloctoken_get(2, b"Foo".as_ptr(), 3, 0, 0, &mut token) },
+            0
+        );
     }
 }

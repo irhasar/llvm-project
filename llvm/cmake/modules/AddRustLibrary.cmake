@@ -128,7 +128,11 @@ function(add_llvm_rust_staticlib name manifest)
     if(APPLE)
       set(strip_args -S)
     elseif(ARG_PRUNE_ARCHIVE)
-      set(strip_args --strip-unneeded --remove-section=.comment)
+      # Rust staticlibs are built with panic=abort and do not unwind through
+      # C++. Dropping their unwind tables keeps the optional archives from
+      # growing consumers that never use Rust unwinding.
+      set(strip_args --strip-unneeded --remove-section=.comment
+        --remove-section=.eh_frame --remove-section=.rela.eh_frame)
     else()
       set(strip_args --strip-debug)
     endif()

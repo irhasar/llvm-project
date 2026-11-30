@@ -1331,7 +1331,7 @@ checks every single byte with a portable oracle.
 
 The crate uses `no_std`, the aborting panic handler, fat LTO, and one codegen
 unit, matching the staticlib policy. `PRUNE_ARCHIVE` and `STRIP_DEBUG` reduce
-the staged archive to 8,020 bytes; the full crate archive is 5,052,608 bytes.
+the staged archive to 6,564 bytes; the full crate archive is 5,051,920 bytes.
 The staged archive is installed with `LLVMSupport`, and
 `llvm-config --link-static --system-libs support` emits
 `-lllvm_stringextras`; a `g++` consumer linked through `llvm-config` prints
@@ -1355,11 +1355,11 @@ the Rust CI differential job.
 
 Correctness coverage:
 
-* Six crate tests cover capital runs, digit-to-capital boundaries, leading and
+* Seven crate tests cover capital runs, digit-to-capital boundaries, leading and
   trailing underscores, empty input, high bytes, a short output buffer, the
   escaped/HTML/lowercase/percent rules, and tokenization with embedded NULs.
 * `llvm-rust-stringextras-differential` compares the public Rust path against
-  an exact C++ reference over 621,606 inputs, including every single byte,
+  an exact C++ reference over 621,676 inputs, including every single byte,
   100,000 random mixed-case strings, 20,000 random binary strings, all four
   print helpers, and `getToken`/`SplitString` with five delimiter sets:
   0 mismatches.
@@ -1377,33 +1377,32 @@ median ns/call:
 
 | Operation | C++ | Rust | Rust speedup |
 |-----------|-----|------|--------------|
-| Camel to snake | 118.09 | 38.95 | **3.03x** |
-| Snake to camel | 31.81 | 19.92 | **1.60x** |
-| Escaped string | 166.61 | 55.63 | **2.99x** |
-| HTML escaped | 111.16 | 46.03 | **2.41x** |
-| Lowercase | 118.50 | 32.17 | **3.68x** |
-| Percent encoded | 179.57 | 58.31 | **3.08x** |
-| `getToken` | 17.37 | 9.75 | **1.78x** |
-| `SplitString` | 25.02 | 13.33 | **1.88x** |
+| Camel to snake | 187.76 | 94.98 | **1.98x** |
+| Snake to camel | 35.41 | 20.05 | **1.77x** |
+| Escaped string | 163.34 | 57.56 | **2.84x** |
+| HTML escaped | 110.10 | 45.97 | **2.40x** |
+| Lowercase | 118.38 | 32.53 | **3.64x** |
+| Percent encoded | 182.27 | 58.31 | **3.13x** |
+| `getToken` | 17.27 | 10.44 | **1.65x** |
+| `SplitString` | 25.73 | 13.97 | **1.84x** |
 
 The C++ numbers come from the separately compiled reference target; the Rust
 numbers time the public wrapper, including its allocation and resize.
 
-The Rust snake path uses a 256-entry table that packs the lower-case byte and
-the ASCII class bits into one load, a rolling three-byte window, an unchecked
-interior loop, and a branchless underscore store. The branchless store writes
-one byte past the logical output and increments the length only when an
-underscore is needed; the next lower-case byte overwrites that slot otherwise,
-and the buffer always has `2 * size` bytes. The camel wrapper handles the
-common no-underscore case without a Rust call and uses branchless ASCII
-upper-casing for the first byte.
+The Rust snake path computes the lower-case byte and ASCII class with checked
+slice access, a rolling three-byte window, and an `iter_mut()` output cursor.
+There is no unchecked load or store, no one-past-the-end write, and no
+`MaybeUninit` slot left uninitialized on the error path. The camel wrapper
+handles the common no-underscore case without a Rust call and uses branchless
+ASCII upper-casing for the first byte.
 
-The staged Rust archive is 8,020 bytes. The public stable test is 1,585,256 bytes
-with Rust versus 1,558,560 bytes with C++ (+26,696 bytes, +1.7%). The
-`StringExtras.cpp` object is 7,256 bytes with the option on; the Rust wrapper
-object is 4,760 bytes. The
-C++ stable test pulls the rest of `StringExtras.cpp` and its `raw_ostream`
-users into the link; the minimal Rust wrapper does not. Compile rows are
+The staged Rust archive is 6,564 bytes. The unstripped public stable test is
+1,582,576 bytes with Rust versus 1,581,720 bytes with C++; the difference is
+Rust symbol names in `.symtab`/`.strtab`. After `strip`, the final linked
+binary is 1,231,312 bytes with Rust versus 1,231,320 bytes with C++ (-8 bytes),
+so the linked-binary size gate is cleared. The C++ stable test pulls the rest
+of `StringExtras.cpp` and its `raw_ostream` users into the link; the minimal
+Rust wrapper does not. Compile rows are
 medians of five pinned runs, using the CMake Release compile command and
 `cargo build --release --locked`. The Rust rows include the
 `StringExtras.cpp` object that `LLVMSupport` still compiles with the option
@@ -1414,9 +1413,9 @@ sum:
 |---------|---------|---------|--------|--------------|----------------------|
 | C++ (option OFF) | 560 | 470 | 90 | 116.23 | 12,560 |
 | `StringExtras.cpp` (option ON) | 540 | 450 | 80 | 114.09 | 9,072 |
-| Rust crate | 170 | 90 | 70 | 111.50 | 5,052,608 |
+| Rust crate | 170 | 90 | 70 | 111.50 | 5,051,920 |
 | Rust wrapper (option ON) | 370 | 290 | 60 | 83.88 | 4,760 |
-| Rust serial sum | 1,080 | 830 | 210 | 114.09 | 8,020 staged |
+| Rust serial sum | 1,080 | 830 | 210 | 114.09 | 6,564 staged |
 
 The serial sum is 1,080 ms because the three Rust-side processes do not share
 a cache entry. That is not the build cost the compile gate measures: the
@@ -1501,8 +1500,8 @@ the remainder path is unchanged for other sizes. Stateful modes still return
 
 Correctness and performance:
 
-* Crate test covers the three stateless modes, the `MaxTokens == 1` case, and
-  stateful modes.
+* Crate test covers the three stateless modes, `MaxTokens == 0` and
+  `MaxTokens == 1`, and stateful modes.
 * `llvm-rust-alloctoken-differential` checks 240,384 token and mode-name
   comparisons: 0 mismatches.
 * `llvm-alloctoken-stable` exercises the public API through `LLVMSupport`.
@@ -1512,6 +1511,34 @@ Correctness and performance:
 * The staged archive is 6,840 bytes; the full crate archive is 5,054,238
   bytes. `AllocToken.cpp` is 2,448 bytes with the option on. The stable test
   is 16,784 bytes. No full LLVM build was run.
+
+## Static linking of the optional Rust archives
+
+`LLVMSupport` links its enabled Rust archives privately, so a static
+downstream link must see those archives after `libLLVMSupport.a`. The
+`LLVM_CONFIG_RUST_SUPPORT_PORTS` list now includes `STRINGEXTRAS`,
+`LINEITERATOR`, `LEB128`, and `ALLOCTOKEN`; `llvm-config --link-static
+--libs --system-libs support` emits all four:
+
+```text
+-lllvm_siphash ... -lllvm_stringextras -lllvm_lineiterator -lllvm_leb128
+-lllvm_alloctoken
+```
+
+`LLVMConfig.cmake` recreates each archive as an imported target from the
+recorded `LLVM_CONFIG_RUST_IMPORTED_TARGETS` metadata, so both the build-tree
+and installed packages resolve the private dependency. A `g++` consumer using
+`line_iterator`, `getULEB128Size`, and `getAllocToken` linked through
+`llvm-config` and through a `find_package(LLVM CONFIG)` build-tree package;
+both print `lines=2 uleb=3 token=2835`.
+
+The release archives for `line_iterator`, LEB128, and AllocToken reference only
+`abort` (plus `memcpy` where needed), so no Rust panic runtime is pulled in.
+`AllocToken.cpp`, `LineIterator.cpp`, and the StringExtras wrappers keep a weak
+`rust_eh_personality` for debug-assertion archives. A printer-only
+StringExtras link that omits `StringExtrasRust.cpp` was checked against the
+debug-assertion archive: the weak provider in `StringExtras.cpp` resolves the
+core panic reference.
 
 ## Resource measurements for EBCDIC, D, DJB, and Unicode
 
