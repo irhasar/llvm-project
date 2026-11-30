@@ -146,7 +146,7 @@ bool checkParse(StringRef Input, size_t &Checks, size_t &Failures,
 
 bool checkFromString(StringRef Input, unsigned Radix, size_t &Checks,
                      size_t &Failures) {
-  constexpr unsigned W = 2048;
+  constexpr unsigned W = 8192;
   StringRef RefRem = Input;
   APInt Ref(W, 0);
   refConsume(RefRem, Ref, Radix);
@@ -213,7 +213,8 @@ int main() {
   size_t Checks = 0;
   size_t Failures = 0;
   std::vector<unsigned> Widths = {65, 66, 96, 127, 128, 129, 191, 256,
-                                  257, 384, 511, 512, 1024, 2048, 4096};
+                                  257, 384, 511, 512, 1024, 2048, 4096,
+                                  8192, 16384};
   for (unsigned W : Widths) {
       unsigned N = APInt::getNumWords(W);
     for (unsigned I = 0; I != 200; ++I) {
@@ -513,6 +514,18 @@ int main() {
                   "speedup %.2fx\n",
                   Radix, W, Cpp, Rust, Cpp / Rust);
     }
+  }
+  for (unsigned W : {8192u, 16384u}) {
+    unsigned N = APInt::getNumWords(W);
+    std::vector<uint64_t> Words(N);
+    for (auto &Word : Words)
+      Word = Rng();
+    APInt V(W, ArrayRef<uint64_t>(Words));
+    double Cpp = Run(false, V, false);
+    double Rust = Run(true, V, false);
+    std::printf("benchmark apint W=%u: c++ %.2f ns rust %.2f ns speedup "
+                "%.2fx\n",
+                W, Cpp, Rust, Cpp / Rust);
   }
   return Failures ? 1 : 0;
 }

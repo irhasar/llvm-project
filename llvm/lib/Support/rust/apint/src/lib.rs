@@ -10,7 +10,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unsafe { abort() }
 }
 
-const MAX_WORDS: usize = 64;
+const MAX_WORDS: usize = 256;
 
 /// Parses leading radix-10 or radix-36 digits into little-endian APInt limbs.
 ///
@@ -271,7 +271,7 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
     const LOWER: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     const UPPER: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let digits = if upper != 0 { UPPER } else { LOWER };
-    let mut reversed = [0u8; 2048];
+    let mut reversed = [0u8; 8192];
     let mut len = 0usize;
     loop {
         let mut rem = 0u64;
@@ -294,7 +294,7 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
         if !nonzero {
             break;
         }
-        if len > 2000 {
+        if len > 8000 {
             return 0;
         }
     }
