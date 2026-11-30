@@ -465,18 +465,18 @@ corpora and timing loop; only the search function changes. The corpora include
 over 1,011,212 checks on 5,006 inputs, including all byte values, embedded
 NULs, eight character sets (empty, ASCII, NUL, high bytes, and mixed sets), and
 five `From` positions for every search. `test/stable.cpp` runs with the option
-on and off. Five pinned runs: lower 1.08x, upper 1.11x, `find_first_of` 9.76x,
-`find_first_not_of` 27.35x, `find_last_of` 21.45x, and `find_last_not_of`
-21.12x on 4 KiB/64 KiB scans. Short 1-64 byte hits are call-bound and measure
+on and off. Five pinned runs: lower 1.20x, upper 1.18x, `find_first_of` 13.05x,
+`find_first_not_of` 27.07x, `find_last_of` 21.26x, and `find_last_not_of`
+21.18x on 4 KiB/64 KiB scans. Short 1-64 byte hits are call-bound and measure
 0.3-0.7x; the 64B early and 63B-prefix rows verify the scalar check avoids
-AVX2 setup, while the 64B miss rows (4.34x and 4.35x) verify both AVX2 blocks
-run without a 31-byte scalar tail. The 32-63B miss rows verify the scalar path
-checks the final byte once. Keep those rows visible. The crate uses
-`opt-level = "s"`; the staged archive is 7,632 bytes and the stripped stable
+AVX2 dispatch, while the 64B miss rows (4.34x and 4.35x) verify both AVX2
+blocks run without a 31-byte scalar tail. The 32-63B miss rows verify the
+scalar path checks the final byte once. Keep those rows visible. The crate uses
+`opt-level = "s"`; the staged archive is 6,632 bytes and the stripped stable
 binary is 3,872 bytes smaller than the C++ fallback (1,575,264 off, 1,571,392
 on). A full clean `LLVMSupport` build from empty directories, five runs with
-`ninja -j4`, measures C++ 52,223 ms vs Rust 52,257 ms (1.00x wall, 322.11 vs
-322.16 MiB peak RSS), so the clean compile and RSS gates pass. A weak
+`ninja -j4`, measures C++ 52,223 ms vs Rust 52,175 ms (1.00x wall, 322.11 vs
+322.11 MiB peak RSS), so the clean compile and RSS gates pass. A weak
 `rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
 working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
 build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`

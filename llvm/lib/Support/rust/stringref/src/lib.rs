@@ -298,16 +298,17 @@ fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize 
         }
         return NONE;
     }
+    let simd = hay.len() >= 64;
     let mut i = end;
+    if simd {
+        i -= 1;
+        if bit_set(&bits, unsafe { *hay.get_unchecked(i) }) != invert {
+            return i;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        if hay.len() >= 64 && avx2::available() {
-            if end >= 32 {
-                let last = end - 1;
-                if bit_set(&bits, hay[last]) != invert {
-                    return last;
-                }
-            }
+        if simd && end >= 32 && avx2::available() {
             let (found, boundary) = unsafe { avx2::find_last_of(hay.as_ptr(), end, chars, invert) };
             if found != NONE {
                 return found;
@@ -317,7 +318,7 @@ fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize 
     }
     while i != 0 {
         i -= 1;
-        if bit_set(&bits, hay[i]) != invert {
+        if bit_set(&bits, unsafe { *hay.get_unchecked(i) }) != invert {
             return i;
         }
     }
