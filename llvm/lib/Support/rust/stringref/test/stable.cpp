@@ -74,6 +74,17 @@ int main() {
   OK &= StringRef("AbC").rfind_insensitive("BC") == 1;
   OK &= StringRef("AbC").rfind_insensitive("zz") == StringRef::npos;
   OK &= StringRef("AbC").rfind_insensitive("") == 3;
+  OK &= StringRef("AbC").compare_insensitive("aBc") == 0;
+  OK &= StringRef("abc").compare_insensitive("abd") == -1;
+  OK &= StringRef("abd").compare_insensitive("abc") == 1;
+  OK &= StringRef("ab").compare_insensitive("ABC") == -1;
+  OK &= StringRef("abc").compare_insensitive("AB") == 1;
+  OK &= StringRef("AbC").starts_with_insensitive("aB");
+  OK &= !StringRef("AbC").starts_with_insensitive("aBd");
+  OK &= StringRef("AbC").ends_with_insensitive("bC");
+  OK &= !StringRef("AbC").ends_with_insensitive("bD");
+  OK &= StringRef("AbC").starts_with_insensitive("");
+  OK &= StringRef("AbC").ends_with_insensitive("");
   if (!OK)
     return 1;
   std::printf("stable OK\n");

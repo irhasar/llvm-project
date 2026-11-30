@@ -175,6 +175,31 @@ namespace {
   return StringRef::npos;
 }
 
+[[gnu::noinline]] int ref_compare_insensitive(StringRef A, StringRef B) {
+  size_t N = std::min(A.size(), B.size());
+  for (size_t I = 0; I != N; ++I) {
+    unsigned char L = toLower(A[I]);
+    unsigned char R = toLower(B[I]);
+    if (L != R)
+      return L < R ? -1 : 1;
+  }
+  if (A.size() == B.size())
+    return 0;
+  return A.size() < B.size() ? -1 : 1;
+}
+
+[[gnu::noinline]] bool ref_starts_with_insensitive(StringRef Hay,
+                                                   StringRef Prefix) {
+  return Hay.size() >= Prefix.size() &&
+         ref_compare_insensitive(Hay.take_front(Prefix.size()), Prefix) == 0;
+}
+
+[[gnu::noinline]] bool ref_ends_with_insensitive(StringRef Hay,
+                                                 StringRef Suffix) {
+  return Hay.size() >= Suffix.size() &&
+         ref_compare_insensitive(Hay.take_back(Suffix.size()), Suffix) == 0;
+}
+
 [[gnu::noinline]] std::string cpp_lower(StringRef S) {
   return std::string(map_iterator(S.begin(), toLower),
                      map_iterator(S.end(), toLower));
@@ -433,6 +458,71 @@ void testInsensitiveFind(Counts &C) {
   }
 }
 
+void testInsensitiveCompare(Counts &C) {
+  std::mt19937_64 Rng(0xabcdef01);
+  for (unsigned Case = 0; Case != 4000; ++Case) {
+    size_t ALen = Case < 64 ? Case : Rng() % 8192;
+    size_t BLen = Case < 64 ? Case : Rng() % 8192;
+    std::string A(ALen, 'a');
+    std::string B(BLen, 'a');
+    for (char &Byte : A)
+      Byte = static_cast<char>(Rng() & 0xff);
+    for (char &Byte : B)
+      Byte = static_cast<char>(Rng() & 0xff);
+    if ((Case & 1) != 0)
+      for (char &Byte : B)
+        Byte = static_cast<char>(toUpper(Byte));
+
+    ++C.Checks;
+    int Got = StringRef(A).compare_insensitive(B);
+    int Want = ref_compare_insensitive(A, B);
+    if (Got != Want) {
+      ++C.Failures;
+      if (C.Failures <= 10)
+        std::printf("FAIL compare_insensitive A=%zu B=%zu got=%d want=%d\n",
+                    ALen, BLen, Got, Want);
+    }
+
+    StringRef Prefix = StringRef(B).take_front(std::min(BLen, ALen));
+    StringRef Suffix = StringRef(B).take_back(std::min(BLen, ALen));
+    ++C.Checks;
+    if (StringRef(A).starts_with_insensitive(Prefix) !=
+        ref_starts_with_insensitive(A, Prefix)) {
+      ++C.Failures;
+      if (C.Failures <= 10)
+        std::printf("FAIL starts_with_insensitive A=%zu P=%zu\n", ALen,
+                    Prefix.size());
+    }
+    ++C.Checks;
+    if (StringRef(A).ends_with_insensitive(Suffix) !=
+        ref_ends_with_insensitive(A, Suffix)) {
+      ++C.Failures;
+      if (C.Failures <= 10)
+        std::printf("FAIL ends_with_insensitive A=%zu S=%zu\n", ALen,
+                    Suffix.size());
+    }
+
+    if (!A.empty() && !B.empty()) {
+      std::string Mut = B;
+      Mut.back() ^= 1;
+      ++C.Checks;
+      if (StringRef(A).starts_with_insensitive(Mut) !=
+          ref_starts_with_insensitive(A, Mut)) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL starts mutation A=%zu M=%zu\n", ALen, Mut.size());
+      }
+      ++C.Checks;
+      if (StringRef(A).ends_with_insensitive(Mut) !=
+          ref_ends_with_insensitive(A, Mut)) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL ends mutation A=%zu M=%zu\n", ALen, Mut.size());
+      }
+    }
+  }
+}
+
 void testEditDistance(Counts &C) {
   std::mt19937_64 Rng(0x5eed1234);
   for (unsigned Case = 0; Case != 5000; ++Case) {
@@ -495,7 +585,7 @@ constexpr bool HasRustBackend = true;
 constexpr bool HasRustBackend = false;
 #endif
 
-void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly) {
+void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly, bool CompareOnly) {
   constexpr unsigned Rounds = 2000;
   std::vector<std::string> Corpus;
   for (size_t Len : {32, 64, 256, 1024, 4096}) {
@@ -606,6 +696,12 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
     std::memcpy(RFirst16.data(), "Zaaaaaaaaaaaaaa", 16);
     RIns16Hit64K.push_back(RFirst16);
   }
+
+  std::vector<std::string> CmpCorpus;
+  std::string CmpAll(65536, 'a');
+  std::string CmpLast(65536, 'a');
+  CmpLast[65535] = 'B';
+  CmpCorpus.push_back(CmpAll);
 
   std::vector<std::string> ShortFirstCorpus;
   std::vector<std::string> ShortLastCorpus;
@@ -845,6 +941,26 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
           Set, StringRef());
   };
 
+  auto ReportCmp = [&](const char *Name,
+                       const std::vector<std::string> &Set, StringRef Other,
+                       int Kind) {
+    auto Ref = [Kind](StringRef S, StringRef C) -> size_t {
+      if (Kind == 0)
+        return static_cast<size_t>(ref_compare_insensitive(S, C) + 1);
+      if (Kind == 1)
+        return ref_starts_with_insensitive(S, C);
+      return ref_ends_with_insensitive(S, C);
+    };
+    auto Rust = [Kind](StringRef S, StringRef C) -> size_t {
+      if (Kind == 0)
+        return static_cast<size_t>(S.compare_insensitive(C) + 1);
+      if (Kind == 1)
+        return S.starts_with_insensitive(C);
+      return S.ends_with_insensitive(C);
+    };
+    ReportFind(Name, Ref, Rust, Set, Other);
+  };
+
   auto ReportInsString = [&](const char *Name,
                              const std::vector<std::string> &Set,
                              StringRef Needle, bool Reverse) {
@@ -863,6 +979,16 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
           [](StringRef S, StringRef C) { return S.find_insensitive(C, 0); },
           Set, Needle);
   };
+
+  if (CompareOnly) {
+    ReportCmp("compare_insensitive equal 64K", CmpCorpus, CmpAll, 0);
+    ReportCmp("compare_insensitive diff last 64K", CmpCorpus, CmpLast, 0);
+    ReportCmp("starts_with_insensitive 64K", CmpCorpus, CmpAll, 1);
+    ReportCmp("starts_with_insensitive miss 64K", CmpCorpus, CmpLast, 1);
+    ReportCmp("ends_with_insensitive 64K", CmpCorpus, CmpAll, 2);
+    ReportCmp("ends_with_insensitive miss 64K", CmpCorpus, CmpLast, 2);
+    return;
+  }
 
   if (InsensitiveOnly) {
     ReportInsChar("find_insensitive char miss 64K", InsCharMiss64K, 'z',
@@ -1058,6 +1184,13 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
                   "Zaaaaaaaaaaaaaa", true);
   ReportInsString("rfind_insensitive 16B hit 64K", RIns16Hit64K,
                   "Zaaaaaaaaaaaaaa", true);
+  ReportCmp("compare_insensitive equal 64K", CmpCorpus, CmpAll, 0);
+  ReportCmp("compare_insensitive diff last 64K", CmpCorpus, CmpLast, 0);
+  ReportCmp("starts_with_insensitive 64K", CmpCorpus, CmpAll, 1);
+  ReportCmp("starts_with_insensitive miss 64K", CmpCorpus, CmpLast, 1);
+  ReportCmp("ends_with_insensitive 64K", CmpCorpus, CmpAll, 2);
+  ReportCmp("ends_with_insensitive miss 64K", CmpCorpus, CmpLast, 2);
+
 }
 
 } // namespace
@@ -1067,6 +1200,7 @@ int main(int Argc, char **Argv) {
   bool EditOnly = false;
   bool FindOnly = false;
   bool InsensitiveOnly = false;
+  bool CompareOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   for (int I = 1; I != Argc; ++I) {
     StringRef Arg(Argv[I]);
@@ -1082,6 +1216,8 @@ int main(int Argc, char **Argv) {
       FindOnly = true;
     } else if (Arg == "--bench=insensitive") {
       InsensitiveOnly = true;
+    } else if (Arg == "--bench=compare") {
+      CompareOnly = true;
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", Argv[I]);
       return 2;
@@ -1099,13 +1235,14 @@ int main(int Argc, char **Argv) {
     runRandom(C);
     testFind(C);
     testInsensitiveFind(C);
+    testInsensitiveCompare(C);
     testEditDistance(C);
     std::printf("corpus: %llu checks, %llu mismatches\n", C.Checks,
                 C.Failures);
     if (C.Failures)
       return 1;
   }
-  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly);
+  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly, CompareOnly);
   if (!NoChecks)
     std::printf("OK: Rust StringRef case conversion matches C++\n");
   return 0;

@@ -420,7 +420,7 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
-| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind` |
+| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind`; 32.6-34.3x case-insensitive compare/prefix/suffix |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1850,6 +1850,47 @@ Insensitive-only process rows over five pinned runs are C++ 2,686.60 ms and
 with Rust and 1,560,232 with C++ (3,896 bytes smaller), the stripped Rust
 archive is 2,489,562 bytes, and a clean `LLVMSupport` build is 53,154.43 ms /
 321.98 MiB with Rust versus 53,262.61 ms / 321.89 MiB with C++.
+
+## Twenty-first port: case-insensitive StringRef comparison
+
+The crate now ports `StringRef::compare_insensitive`,
+`StringRef::starts_with_insensitive`, and `StringRef::ends_with_insensitive`
+behind `LLVM_ENABLE_RUST_STRINGREF`. The scalar C++ `ascii_strncasecmp` loop
+and its three callers are not compiled when the option is on. Starts/ends
+reuse the Rust compare entry point on a prefix/suffix slice, so the three
+operations share one AVX2 fold-and-compare loop.
+
+The comparison folds only `A-Z`; high bytes and NULs are untouched, and the
+`-1/0/1` result and length tie-break match C++ exactly. The differential
+corpus grows to 1,822,206 checks with zero mismatches on and off, including
+4,000 compare cases, prefix/suffix hits and misses, mutated last bytes, every
+byte value, and case-folded random inputs. The stable test adds compare,
+prefix, suffix, empty, and too-long goldens. Twelve crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `compare_insensitive` equal, 64 KiB | 62,211.07 (61,029.11-63,126.74) | 1,899.46 (1,880.07-2,180.97) | 32.70x (28.94-32.80) |
+| `compare_insensitive` diff last, 64 KiB | 62,603.91 (61,704.55-63,271.16) | 1,862.56 (1,849.04-1,994.22) | 33.38x (31.73-33.76) |
+| `starts_with_insensitive`, 64 KiB | 62,955.82 (61,118.08-65,589.21) | 1,903.28 (1,861.22-2,064.05) | 32.84x (30.50-34.46) |
+| `starts_with_insensitive` miss, 64 KiB | 62,049.68 (61,895.38-68,191.48) | 1,930.73 (1,843.87-2,930.47) | 33.24x (23.27-34.37) |
+| `ends_with_insensitive`, 64 KiB | 61,146.52 (61,027.93-71,728.07) | 1,885.04 (1,857.53-1,920.67) | 32.62x (31.84-38.27) |
+| `ends_with_insensitive` miss, 64 KiB | 63,919.10 (61,438.95-65,491.43) | 1,862.18 (1,843.58-1,867.88) | 34.32x (32.89-35.33) |
+
+Compare-only process rows over five pinned runs are C++ 757.82 ms and 5.27
+MiB median peak RSS (range 5.15-5.28), Rust 27.12 ms and 5.28 MiB (range
+5.28-5.41); the ranges overlap and the difference is one page.
+
+The fully stripped (`strip --strip-all`) stable binary is 1,218,928 bytes with
+Rust and 1,218,992 with C++ (64 bytes smaller); with only debug symbols
+stripped it is 1,560,496 versus 1,560,232 (264 bytes, 0.017%, larger) because
+of Rust symbol and unwind metadata. The stripped Rust archive is 2,490,618
+bytes. Two clean `LLVMSupport` samples from empty directories span 53,793.43-
+56,839.39 ms with Rust and 53,068.48-54,376.07 ms with C++, with RSS
+321.87-322.04 versus 321.73-321.93 MiB; the ranges overlap. Option-off
+preprocessed `StringRef.cpp` remains identical to the phase-20 baseline.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 

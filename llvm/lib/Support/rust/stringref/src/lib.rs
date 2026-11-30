@@ -177,6 +177,36 @@ mod avx2 {
         }
         (super::NONE, i)
     }
+
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn compare_insensitive(a: *const u8, b: *const u8, len: usize) -> usize {
+        use core::arch::x86_64::*;
+        let lower_bound = _mm256_set1_epi8(b'A' as i8 - 1);
+        let upper_bound = _mm256_set1_epi8(b'Z' as i8 + 1);
+        let delta = _mm256_set1_epi8(32);
+        let mut i = 0;
+        while i + 32 <= len {
+            let va = _mm256_loadu_si256(a.add(i).cast());
+            let vb = _mm256_loadu_si256(b.add(i).cast());
+            let ua = _mm256_and_si256(
+                _mm256_cmpgt_epi8(va, lower_bound),
+                _mm256_cmpgt_epi8(upper_bound, va),
+            );
+            let ub = _mm256_and_si256(
+                _mm256_cmpgt_epi8(vb, lower_bound),
+                _mm256_cmpgt_epi8(upper_bound, vb),
+            );
+            let fa = _mm256_add_epi8(va, _mm256_and_si256(ua, delta));
+            let fb = _mm256_add_epi8(vb, _mm256_and_si256(ub, delta));
+            let bits = _mm256_movemask_epi8(_mm256_cmpeq_epi8(fa, fb)) as u32;
+            if bits != u32::MAX {
+                return i + (!bits).trailing_zeros() as usize;
+            }
+            i += 32;
+        }
+        i
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -840,6 +870,48 @@ pub unsafe extern "C" fn llvm_stringref_rfind_insensitive(
     rfind_insensitive_core(hay, needle)
 }
 
+#[inline(always)]
+fn compare_insensitive_core(a: &[u8], b: &[u8]) -> i32 {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if n >= 32 && avx2::available() {
+        i = unsafe { avx2::compare_insensitive(a.as_ptr(), b.as_ptr(), n) };
+    }
+    while i < n {
+        let x = lower_byte(unsafe { *a.get_unchecked(i) });
+        let y = lower_byte(unsafe { *b.get_unchecked(i) });
+        if x != y {
+            return if x < y { -1 } else { 1 };
+        }
+        i += 1;
+    }
+    if a.len() == b.len() {
+        0
+    } else if a.len() < b.len() {
+        -1
+    } else {
+        1
+    }
+}
+
+/// Compares two byte ranges ASCII-case-insensitively.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_compare_insensitive(
+    a: *const u8,
+    a_len: usize,
+    b: *const u8,
+    b_len: usize,
+) -> i32 {
+    let a = unsafe { bytes(a, a_len) };
+    let b = unsafe { bytes(b, b_len) };
+    compare_insensitive_core(a, b)
+}
+
 /// Writes the ASCII lowercase or uppercase form of every byte.
 ///
 /// # Safety
@@ -1015,6 +1087,52 @@ mod tests {
         assert_eq!(edit_distance_core(&a, &b, true, false, 0), Some(65));
         assert_eq!(edit_distance_core(&a, &b[..64], true, false, 0), Some(65));
         assert_eq!(edit_distance_core(&a, &b, false, false, 0), Some(130));
+    }
+
+    #[test]
+    fn insensitive_compare_matches_naive() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", b""),
+            (b"abc", b"ABC"),
+            (b"abc", b"abd"),
+            (b"ABC", b"abc"),
+            (b"abc", b"ab"),
+            (b"ab", b"abc"),
+            (b"aBcDeF", b"AbCdEf"),
+            (b"z", b"A"),
+            (b"\xffA", b"\xffa"),
+        ];
+        for &(a, b) in cases {
+            let got = compare_insensitive_core(a, b);
+            let want = {
+                let n = a.len().min(b.len());
+                let mut r = 0;
+                for i in 0..n {
+                    let x = lower_byte(a[i]);
+                    let y = lower_byte(b[i]);
+                    if x != y {
+                        r = if x < y { -1 } else { 1 };
+                        break;
+                    }
+                }
+                if r == 0 {
+                    if a.len() == b.len() {
+                        0
+                    } else if a.len() < b.len() {
+                        -1
+                    } else {
+                        1
+                    }
+                } else {
+                    r
+                }
+            };
+            assert_eq!(got, want, "a={a:?} b={b:?}");
+        }
+        let long_a = vec![b'a'; 100];
+        let mut long_b = long_a.clone();
+        long_b[99] = b'B';
+        assert_eq!(compare_insensitive_core(&long_a, &long_b), -1);
     }
 
     #[test]

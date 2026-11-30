@@ -45,9 +45,12 @@ size_t llvm_stringref_rfind_insensitive_char(const char *, size_t, unsigned char
                                              size_t);
 size_t llvm_stringref_rfind_insensitive(const char *, size_t, const char *,
                                         size_t);
+int llvm_stringref_compare_insensitive(const char *, size_t, const char *,
+                                       size_t);
 }
 #endif
 
+#ifndef LLVM_RUST_STRINGREF
 // strncasecmp() is not available on non-POSIX systems, so define an
 // alternative function here.
 static int ascii_strncasecmp(StringRef LHS, StringRef RHS) {
@@ -59,24 +62,43 @@ static int ascii_strncasecmp(StringRef LHS, StringRef RHS) {
   }
   return 0;
 }
+#endif
 
 int StringRef::compare_insensitive(StringRef RHS) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_compare_insensitive(data(), size(), RHS.data(),
+                                            RHS.size());
+#else
   size_t Min = std::min(size(), RHS.size());
   if (int Res = ascii_strncasecmp(take_front(Min), RHS.take_front(Min)))
     return Res;
   if (size() == RHS.size())
     return 0;
   return size() < RHS.size() ? -1 : 1;
+#endif
 }
 
 bool StringRef::starts_with_insensitive(StringRef Prefix) const {
+#ifdef LLVM_RUST_STRINGREF
+  return size() >= Prefix.size() &&
+         llvm_stringref_compare_insensitive(data(), Prefix.size(),
+                                            Prefix.data(), Prefix.size()) == 0;
+#else
   return size() >= Prefix.size() &&
          ascii_strncasecmp(take_front(Prefix.size()), Prefix) == 0;
+#endif
 }
 
 bool StringRef::ends_with_insensitive(StringRef Suffix) const {
+#ifdef LLVM_RUST_STRINGREF
+  return size() >= Suffix.size() &&
+         llvm_stringref_compare_insensitive(data() + size() - Suffix.size(),
+                                            Suffix.size(), Suffix.data(),
+                                            Suffix.size()) == 0;
+#else
   return size() >= Suffix.size() &&
          ascii_strncasecmp(take_back(Suffix.size()), Suffix) == 0;
+#endif
 }
 
 size_t StringRef::find_insensitive(char C, size_t From) const {
