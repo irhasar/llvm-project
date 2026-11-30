@@ -214,6 +214,11 @@ void benchmark(const std::vector<std::string> &Corpus) {
   RunPrintBoth(stringextras_test::referencePercent, printPercentEncoded,
                "percent");
 
+  std::vector<std::string> PlainTokenCorpus;
+  for (const std::string &Input : Corpus)
+    if (Input.find_first_of(" ,;") == std::string::npos)
+      PlainTokenCorpus.push_back(Input);
+
   std::vector<std::string> TokenCorpus;
   for (const std::string &Input : Corpus) {
     std::string Delimited;
@@ -283,9 +288,9 @@ void benchmark(const std::vector<std::string> &Corpus) {
   auto RustSplit = [](StringRef S, auto &Out, StringRef D) {
     SplitString(S, Out, D);
   };
-  ReportToken("getToken plain", Corpus, RefToken, RustToken);
+  ReportToken("getToken plain", PlainTokenCorpus, RefToken, RustToken);
   ReportToken("getToken delimited", TokenCorpus, RefToken, RustToken);
-  ReportSplit("split plain", Corpus, RefSplit, RustSplit);
+  ReportSplit("split plain", PlainTokenCorpus, RefSplit, RustSplit);
   ReportSplit("split delimited", TokenCorpus, RefSplit, RustSplit);
 }
 

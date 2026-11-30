@@ -132,7 +132,7 @@ LTO on the staticlib reduced the measured archive from about 8.1 MiB to
 larger. StringExtras is the one staticlib at `opt-level=s`: at `opt-level=3`
 the stripped stable test grew by 4,088 bytes even though its Rust FDEs were
 retained, while `s` returns it to parity (-8 bytes) and keeps every measured
-operation at least 1.15x faster than C++.
+operation at least 1.16x faster than C++.
 
 For standalone binaries the opposite holds: LTO rebuilds the standard library
 at link time and raised the VersionTuple build from about 0.23 s to 2.55 s
@@ -413,7 +413,7 @@ generic x86-64 target unless noted:
 | xxHash 64-bit   | 0.99x at 12 B, 1.1x at 48 B, 2.5x at 768 B, 3.5x at 1 MiB |
 | xxHash 128-bit  | 1.04x at 12 B, 1.2x at 48 B, 2.3x at 768 B, 3.5x at 1 MiB |
 | NativeFormatting| 1.58x decimal, 2.48x grouped, 1.17x hex (public path) |
-| StringExtras    | 2.17x camel-to-snake, 1.62x snake-to-camel, 1.15x/1.24x getToken, 1.29x/1.31x split, 2.89x escaped, 2.25x HTML, 3.84x lowercase, 3.07x percent |
+| StringExtras    | 2.17x camel-to-snake, 1.62x snake-to-camel, 1.16x/1.27x getToken, 1.38x/1.30x split, 2.89x escaped, 2.25x HTML, 3.84x lowercase, 3.07x percent |
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
@@ -961,12 +961,13 @@ The public API's real dispatch at those sizes is covered separately by
 `stable.cpp` through `LLVMSupport`: the static Linux test target wraps the
 four Rust scalar/large symbols with `--wrap`, counts which one the public
 wrapper calls, and fails unless 255 units reaches the scalar entry point four
-times and 256, 257, and 512 units reach the large entry point four times. The differential
-also exhaustively compares the helper functions over every one- and two-byte
-sequence, every three-byte sequence starting with `E0`-`EF`, and a sampled set
-of four-byte sequences. `test/stable.cpp` is the golden test that runs against
-`LLVMSupport`
-with the option both on and off; it exercises the public
+times and 256, 257, and 512 units reach the large entry point four times. The
+large converters call a private scalar helper rather than the exported scalar
+symbol, so `--wrap` observes only calls made by the public wrapper. The
+differential also exhaustively compares the helper functions over every one-
+and two-byte sequence, every three-byte sequence starting with `E0`-`EF`, and a
+sampled set of four-byte sequences. `test/stable.cpp` is the golden test that runs against
+`LLVMSupport` with the option both on and off; it exercises the public
 `ConvertUTF16toUTF32` and `ConvertUTF32toUTF16` API at 255, 256, 257, and 512
 units, including target exhaustion, and checks the selected backend where the
 linker supports `--wrap`.
@@ -1401,17 +1402,17 @@ median ns/call:
 | HTML escaped | 117.26 (116.66–119.91) | 52.18 (51.78–52.38) | **2.25x** |
 | Lowercase | 122.96 (121.79–124.70) | 32.03 (31.78–32.32) | **3.84x** |
 | Percent encoded | 187.24 (186.85–189.94) | 60.91 (60.56–61.42) | **3.07x** |
-| `getToken` plain | 20.61 (20.50–23.48) | 17.94 (17.68–18.17) | **1.15x** |
-| `getToken` delimited | 16.83 (16.80–19.08) | 13.55 (13.44–14.06) | **1.24x** |
-| `SplitString` plain | 29.07 (28.91–29.10) | 22.56 (22.39–22.66) | **1.29x** |
-| `SplitString` delimited | 41.81 (41.46–41.91) | 31.86 (31.74–31.89) | **1.31x** |
+| `getToken` plain | 20.02 (19.96–20.11) | 17.33 (17.21–17.72) | **1.16x** |
+| `getToken` delimited | 16.87 (16.80–17.10) | 13.29 (13.22–13.45) | **1.27x** |
+| `SplitString` plain | 26.94 (26.84–28.64) | 19.58 (19.53–19.69) | **1.38x** |
+| `SplitString` delimited | 41.78 (41.66–41.90) | 32.12 (31.97–33.81) | **1.30x** |
 
 The C++ numbers come from the separately compiled reference target; the Rust
 numbers time the public wrapper, including its allocation and resize.
-`getToken` and `SplitString` each have two rows. The plain rows use the same
-delimiter-free corpus as the other operations. The delimited rows insert
-`" ,;"` every seven bytes into each input and add 64-, 255-, 256-, 257-,
-4,095-, 4,096-, 4,097-, and 8,193-byte multi-token strings, so they cover
+`getToken` and `SplitString` each have two rows. The plain rows use only the
+subset of the corpus that contains no space, comma, or semicolon. The delimited
+rows insert `" ,;"` every seven bytes into each input and add 64-, 255-, 256-,
+257-, 4,095-, 4,096-, 4,097-, and 8,193-byte multi-token strings, so they cover
 inputs that split into several tokens. The two corpora are timed separately
 and are not averaged together.
 

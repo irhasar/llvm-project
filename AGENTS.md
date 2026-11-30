@@ -168,7 +168,8 @@ original `ConvertUTF.cpp` next to the Rust archive, so it needs the LLVM
 include directories and does not link `LLVMSupport`. The static Linux
 `llvm-convertutf-stable` target also links with `--wrap` around the four Rust
 UTF-16/UTF-32 entry points and asserts that 255 units selects scalar while
-256, 257, and 512 select `*_large`.
+256, 257, and 512 select `*_large`. The large converters call a private
+scalar helper, so the probe does not see internal calls.
 
 Checks for a crate:
 
@@ -365,7 +366,7 @@ caller-sized buffer. The wrapper is the minimal `StringExtrasRust.cpp`, not
 `StringExtras.cpp`, so it does not pull `raw_ostream` into small consumers.
 The crate uses `opt-level=s` rather than the default `3`: `s` keeps the
 stripped linked test at parity with the C++ fallback while preserving Rust
-`.eh_frame` entries, and still leaves every measured operation at least 1.15x
+`.eh_frame` entries, and still leaves every measured operation at least 1.16x
 faster. The C++ fallback keeps the original `<cctype>` body so option `OFF` is
 byte-identical to the pre-port build. The Rust path and differential oracle
 use LLVM's C-locale ASCII helpers; the differential runs in the C locale. The
@@ -396,8 +397,8 @@ the normal build/content/staged stamp scripts, so Make does not repeat staging
 after a byte-identical Cargo rebuild. Five pinned runs
 on this Zen 4 host: camel-to-snake is 2.17x faster (196.66 ns -> 90.43 ns),
 snake-to-camel is 1.62x faster (33.56 ns -> 20.77 ns); plain
-`getToken`/`SplitString` are 1.15x and 1.29x faster, and the delimiter-rich
-variants are 1.24x and 1.31x faster. The unstripped Rust stable binary is
+`getToken`/`SplitString` are 1.16x and 1.38x faster, and the delimiter-rich
+variants are 1.27x and 1.30x faster. The unstripped Rust stable binary is
 1,581,520 bytes versus 1,580,664 bytes for the C++ fallback;
 after `strip` it is 1,231,312 bytes versus 1,231,320 bytes (-8 bytes), so the
 linked-binary gate is met with `.eh_frame` intact. The staged archive is

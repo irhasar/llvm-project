@@ -367,6 +367,17 @@ pub unsafe extern "C" fn llvm_convertutf_utf32_to_utf16(
     target_end: *mut u16,
     flags: u32,
 ) -> u32 {
+    unsafe { utf32_to_utf16_impl(source_start, source_end, target_start, target_end, flags) }
+}
+
+#[inline]
+unsafe fn utf32_to_utf16_impl(
+    source_start: *mut *const u32,
+    source_end: *const u32,
+    target_start: *mut *mut u16,
+    target_end: *mut u16,
+    flags: u32,
+) -> u32 {
     let mut source = unsafe { *source_start };
     let mut target = unsafe { *target_start };
     let mut result = CONVERSION_OK;
@@ -441,6 +452,17 @@ pub unsafe extern "C" fn llvm_convertutf_utf32_to_utf16(
 /// respective allocations; `flags` must be a valid conversion flag set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn llvm_convertutf_utf16_to_utf32(
+    source_start: *mut *const u16,
+    source_end: *const u16,
+    target_start: *mut *mut u32,
+    target_end: *mut u32,
+    flags: u32,
+) -> u32 {
+    unsafe { utf16_to_utf32_impl(source_start, source_end, target_start, target_end, flags) }
+}
+
+#[inline]
+unsafe fn utf16_to_utf32_impl(
     source_start: *mut *const u16,
     source_end: *const u16,
     target_start: *mut *mut u32,
@@ -1123,9 +1145,7 @@ pub unsafe extern "C" fn llvm_convertutf_utf16_to_utf32_large(
             *target_start = target.add(n);
         }
     }
-    unsafe {
-        llvm_convertutf_utf16_to_utf32(source_start, source_end, target_start, target_end, flags)
-    }
+    unsafe { utf16_to_utf32_impl(source_start, source_end, target_start, target_end, flags) }
 }
 
 /// ASCII fast path for large UTF-32 to UTF-16 conversions.
@@ -1156,9 +1176,7 @@ pub unsafe extern "C" fn llvm_convertutf_utf32_to_utf16_large(
             *target_start = target.add(n);
         }
     }
-    unsafe {
-        llvm_convertutf_utf32_to_utf16(source_start, source_end, target_start, target_end, flags)
-    }
+    unsafe { utf32_to_utf16_impl(source_start, source_end, target_start, target_end, flags) }
 }
 
 #[cfg(test)]
