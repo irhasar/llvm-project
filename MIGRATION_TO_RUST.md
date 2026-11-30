@@ -1720,7 +1720,8 @@ the option-off C++ fallback is a real baseline rather than the C++ path inside
 the Rust-enabled binary. The option-off binary benchmarks the public fallback
 methods, not local reference copies, prints `c++ fallback`, and rejects
 `--bench-backend=rust`; the option-on binary prints `rust` and the speedup.
-Throughput is the separate in-process measurement.
+Both branches share the `FindCorpus` corpus and `TimeFind` loop; only the search
+function changes. Throughput is the separate in-process measurement.
 
 | Port | Backend | Wall ms | User ms | Sys ms | Peak RSS MiB | Throughput |
 |------|---------|---------|---------|--------|--------------|------------|

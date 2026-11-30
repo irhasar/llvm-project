@@ -156,6 +156,24 @@ void benchmark(BenchBackend Backend) {
     return Ns / (double(Rounds) * Corpus.size());
   };
 
+  std::vector<std::string> FindCorpus;
+  for (size_t Len : {4096, 65536}) {
+    std::string S(Len, 'a');
+    S[Len - 1] = ';';
+    FindCorpus.push_back(std::move(S));
+  }
+  auto TimeFind = [&](auto Fn) {
+    auto Start = std::chrono::steady_clock::now();
+    unsigned long long Sink = 0;
+    for (unsigned R = 0; R != Rounds; ++R)
+      for (const std::string &S : FindCorpus)
+        Sink += Fn(StringRef(S), StringRef(" ,;"));
+    auto End = std::chrono::steady_clock::now();
+    double Ns = std::chrono::duration<double, std::nano>(End - Start).count();
+    std::printf("  sink=%llu\n", Sink);
+    return Ns / (double(Rounds) * FindCorpus.size());
+  };
+
   if constexpr (!HasRustBackend) {
     auto ReportFallback = [&](const char *Name, auto Fn) {
       double Ns = Time(Fn);
@@ -163,25 +181,7 @@ void benchmark(BenchBackend Backend) {
     };
     ReportFallback("lower", [](StringRef S) { return S.lower(); });
     ReportFallback("upper", [](StringRef S) { return S.upper(); });
-
-    std::vector<std::string> FindCorpus;
-    for (size_t Len : {4096, 65536}) {
-      std::string S(Len, 'a');
-      S[Len - 1] = ';';
-      FindCorpus.push_back(std::move(S));
-    }
-    auto TimeFindFallback = [&](auto Fn) {
-      auto Start = std::chrono::steady_clock::now();
-      unsigned long long Sink = 0;
-      for (unsigned R = 0; R != Rounds; ++R)
-        for (const std::string &S : FindCorpus)
-          Sink += Fn(StringRef(S), StringRef(" ,;"));
-      auto End = std::chrono::steady_clock::now();
-      double Ns = std::chrono::duration<double, std::nano>(End - Start).count();
-      std::printf("  sink=%llu\n", Sink);
-      return Ns / (double(Rounds) * FindCorpus.size());
-    };
-    double FindNs = TimeFindFallback(
+    double FindNs = TimeFind(
         [](StringRef S, StringRef C) { return S.find_first_of(C, 0); });
     std::printf("benchmark find_first_of: c++ fallback %.2f ns\n", FindNs);
     return;
@@ -207,23 +207,6 @@ void benchmark(BenchBackend Backend) {
          [](StringRef S) { return S.lower(); });
   Report("upper", [](StringRef S) { return cpp_upper(S); },
          [](StringRef S) { return S.upper(); });
-  std::vector<std::string> FindCorpus;
-  for (size_t Len : {4096, 65536}) {
-    std::string S(Len, 'a');
-    S[Len - 1] = ';';
-    FindCorpus.push_back(std::move(S));
-  }
-  auto TimeFind = [&](auto Fn) {
-    auto Start = std::chrono::steady_clock::now();
-    unsigned long long Sink = 0;
-    for (unsigned R = 0; R != Rounds; ++R)
-      for (const std::string &S : FindCorpus)
-        Sink += Fn(StringRef(S), StringRef(" ,;"));
-    auto End = std::chrono::steady_clock::now();
-    double Ns = std::chrono::duration<double, std::nano>(End - Start).count();
-    std::printf("  sink=%llu\n", Sink);
-    return Ns / (double(Rounds) * FindCorpus.size());
-  };
   double FindC = 0.0;
   double FindR = 0.0;
   if (Backend != BenchBackend::Rust) {
