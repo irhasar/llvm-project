@@ -702,6 +702,8 @@ option(LLVM_ENABLE_RUST_LEB128
   "Use the Rust implementation of LEB128 size helpers in LLVM Support (experimental)" OFF)
 option(LLVM_ENABLE_RUST_ALLOCTOKEN
   "Use the Rust implementation of allocation tokens in LLVM Support (experimental)" OFF)
+option(LLVM_ENABLE_RUST_STRINGREF
+  "Use the Rust implementation of StringRef ASCII case conversion and find_first_of in LLVM Support (experimental)" OFF)
 option(LLVM_ENABLE_RUST_RUSTDEMANGLE
   "Use the Rust implementation of the Rust v0 demangler in LLVMDemangle (experimental)" OFF)
 option(LLVM_ENABLE_RUST_DLANG

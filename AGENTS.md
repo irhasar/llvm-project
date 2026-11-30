@@ -43,7 +43,7 @@ cmake -S llvm -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_ENABLE_RUST_XXHASH=ON -DLLVM_ENABLE_RUST_DJB=ON \
   -DLLVM_ENABLE_RUST_VERSIONTUPLE=ON -DLLVM_ENABLE_RUST_OPTIONSTRCMP=ON \
   -DLLVM_ENABLE_RUST_NATIVEFORMATTING=ON -DLLVM_ENABLE_RUST_UNICODE=ON \
-  -DLLVM_ENABLE_RUST_STRINGEXTRAS=ON \
+  -DLLVM_ENABLE_RUST_STRINGEXTRAS=ON -DLLVM_ENABLE_RUST_STRINGREF=ON \
   -DLLVM_ENABLE_RUST_RUSTDEMANGLE=ON -DLLVM_ENABLE_RUST_DLANG=ON \
   -DLLVM_TARGETS_TO_BUILD=X86 \
   -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_TERMINFO=OFF \
@@ -58,7 +58,8 @@ ninja -C build LLVMSupport llvm-sha1-stable llvm-sha256-stable \
   llvm-rustdemangle-stable llvm-dlang-stable llvm-unicode-stable \
   llvm-rust-rustdemangle-differential llvm-rust-dlang-differential \
   llvm-rust-djb-differential llvm-rust-versiontuple-differential \
-  llvm-rust-optionstrcmp-differential llvm-rust-unicode-differential llc
+  llvm-rust-optionstrcmp-differential llvm-rust-unicode-differential \
+  llvm-stringref-stable llvm-rust-stringref-differential llc
 ```
 
 Full LLVM builds are large; prefer building `LLVMSupport` and the specific
@@ -420,6 +421,49 @@ wrapper writes short snake results into a stack buffer instead of zero-filling
 a `2 * size` string, and handles underscore-free camel input without a Rust
 call. Both wrappers use branchless ASCII upper-casing.
 
+## StringRef port
+
+`llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `upper`, and
+`find_first_of` behind `LLVM_ENABLE_RUST_STRINGREF` (default `OFF`). The public
+header and class layout do not change. Lower/upper keep the result
+`std::string` allocation in C++ and let Rust fill the bytes; `find_first_of`
+returns an index or `StringRef::npos`. Option `OFF` compiles the original
+`map_iterator` and `std::bitset` bodies.
+
+The crate is `no_std` and dependency-free. Lower/upper use SSE2 16-byte blocks
+and AVX2 32-byte blocks selected by CPUID/XGETBV, with a scalar tail.
+`find_first_of` uses a 256-bit bitmap for sets larger than eight bytes; small
+sets use a 16-byte scalar prologue, AVX2, SSE2, then a scalar tail. Keep the
+prologue: it avoids SIMD setup for short or early matches.
+
+```sh
+(cd llvm/lib/Support/rust/stringref &&
+  cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test &&
+  cargo build --release --locked)
+
+ninja -C build check-llvm-rust-stringref
+ninja -C build llvm-stringref-bench
+```
+
+With the option off, `llvm-stringref-bench` benchmarks the public fallback
+methods, prints `c++ fallback`, and rejects `--bench-backend=rust`; with it on,
+the same target prints `rust` and the speedup. Both paths share the search
+corpus and timing loop; only the search function changes.
+
+`test/differential.cpp` compares public methods against exact C++ references
+over 210,252 checks on 5,006 inputs, including all byte values, embedded NULs,
+eight character sets (empty, ASCII, NUL, high bytes, and mixed sets), and five
+`From` positions for `find_first_of`. `test/stable.cpp` runs with the option on
+and off. Five pinned runs: lower 1.34x, upper 1.25x, and `find_first_of` 9.74x
+on 4 KiB/64 KiB delimiter-free scans. The crate uses `opt-level = "s"` so the
+staged archive is 5,402 bytes and the stripped stable binary has the same size
+as the C++ fallback (the bytes differ because the implementations differ); the
+unstripped binary is 96 bytes larger. A weak
+`rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
+working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
+build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`
+without adding a library search directory.
+
 ## Demangler port
 
 `llvm/lib/Demangle/rust/rustdemangle` is the Phase 2 port of
@@ -513,9 +557,10 @@ Every C++/Rust comparison must measure both sides, not only throughput:
   or instruction counts where relevant.
 - Use the same optimization level (`g++ -O3` against `-C opt-level=3`), input
   corpus, CPU affinity, and warmup. Report at least five repetitions as median
-  and min-max. Never compare `-O2` C++ with `-O3` Rust. StringExtras is the
-  documented exception: it uses `-C opt-level=s` to meet the linked-binary
-  gate while keeping `.eh_frame`; still compare it against `g++ -O3`.
+  and min-max. Never compare `-O2` C++ with `-O3` Rust. StringExtras and
+  StringRef are the documented exceptions: both use `-C opt-level=s` to meet
+  the linked-binary gate while keeping `.eh_frame`; still compare both against
+  `g++ -O3`.
 - Toolchain caveat: `cargo build` invokes the installed `rustc`, which uses its
   own bundled LLVM (currently 23.1.6), not the LLVM built from this repository.
   The C++ reference is built by GCC 14.2. The repository's LLVM is used by

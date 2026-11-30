@@ -1,0 +1,24 @@
+[package]
+name = "llvm-stringref"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "Apache-2.0 WITH LLVM-exception"
+
+[lib]
+name = "llvm_stringref"
+crate-type = ["staticlib"]
+
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+# `s` keeps the stripped linked test at parity with C++ while retaining the
+# Rust `.eh_frame` entries that stack walking needs.
+opt-level = "s"
+lto = "fat"
+codegen-units = 1

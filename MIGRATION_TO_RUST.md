@@ -125,14 +125,15 @@ Build modes by artifact:
 | Small Rust standalone | `opt-level=3` | off | 1 | off |
 | Large Rust standalone | `opt-level=3` | thin first, fat if measured | 1 | off |
 | StringExtras staticlib | `opt-level=s` | fat | 1 | off |
+| StringRef staticlib | `opt-level=s` | fat | 1 | off |
 | Development/test | dev profile | off | default | on |
 
 LTO on the staticlib reduced the measured archive from about 8.1 MiB to
 5.05 MiB without changing measured runtime; disabling it makes the archive
-larger. StringExtras is the one staticlib at `opt-level=s`: at `opt-level=3`
-the stripped stable test grew by 4,088 bytes even though its Rust FDEs were
-retained, while `s` returns it to parity (-8 bytes) and keeps every measured
-operation at least 1.16x faster than C++.
+larger. StringExtras and StringRef are the staticlibs at `opt-level=s`: at
+`opt-level=3` their stripped stable tests grew by 4,088 and 4,096 bytes even
+though the Rust FDEs were retained, while `s` returns them to parity (-8 and 0
+bytes) and keeps every measured operation faster than C++.
 
 For standalone binaries the opposite holds: LTO rebuilds the standard library
 at link time and raised the VersionTuple build from about 0.23 s to 2.55 s
@@ -216,8 +217,9 @@ simple case folding (`LLVM_ENABLE_RUST_UNICODE`), and the StringExtras
 camel/snake case conversions, tokenization, and its escaped/HTML/lowercase/percent printers
 (`LLVM_ENABLE_RUST_STRINGEXTRAS`), plus `line_iterator::advance`
 (`LLVM_ENABLE_RUST_LINEITERATOR`), the LEB128 size helpers
-(`LLVM_ENABLE_RUST_LEB128`), and allocation tokens
-(`LLVM_ENABLE_RUST_ALLOCTOKEN`).
+(`LLVM_ENABLE_RUST_LEB128`), allocation tokens
+(`LLVM_ENABLE_RUST_ALLOCTOKEN`), and `StringRef` ASCII case conversion plus
+`find_first_of` (`LLVM_ENABLE_RUST_STRINGREF`).
 Selection criteria: small, deterministic,
 byte-buffer in / byte-buffer out, no LLVM types in the interface, existing unit
 tests.
@@ -417,6 +419,7 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
+| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1577,13 +1580,79 @@ Unix Makefiles tree: changing `strip_args` to remove `.eh_frame` restaged the
 LEB128 archive without `.eh_frame`, and restoring the recipe restaged it with
 the section present again.
 
-## Resource measurements for EBCDIC, D, DJB, and Unicode
+## Seventeenth port: StringRef ASCII case conversion and find_first_of
+
+`llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `StringRef::upper`,
+and `StringRef::find_first_of` behind `LLVM_ENABLE_RUST_STRINGREF` (default
+`OFF`). `StringRef.h` and the class layout are unchanged. The lower/upper
+wrappers allocate the result `std::string` in C++ and let Rust fill the bytes;
+`find_first_of` returns the index or `StringRef::npos`. With the option off,
+`StringRef.cpp` compiles the original `map_iterator` and `std::bitset` bodies
+unchanged.
+
+The crate is `no_std`, has no dependencies, and uses `panic = "abort"`. Lower
+and upper convert 16-byte SSE2 blocks and 32-byte AVX2 blocks selected by CPUID
+and XGETBV, with a scalar tail; bytes outside `A-Z`/`a-z` are unchanged.
+`find_first_of` builds a 256-bit bitmap for character sets larger than eight
+bytes. Small sets use a 16-byte scalar prologue, then AVX2 32-byte blocks,
+SSE2 16-byte blocks, and a scalar tail. The prologue keeps short or early
+matches from paying SIMD setup.
+
+`test/differential.cpp` compares the public methods with exact C++ references
+over 210,252 checks on 5,006 inputs, including all 256 byte values, embedded
+NULs, empty strings, eight character sets (empty, ASCII, NUL, high bytes, and
+mixed sets), and five `From` positions for `find_first_of`.
+`test/stable.cpp` checks golden vectors with the option on and off. A weak
+`rust_eh_personality` definition in `StringRef.cpp` covers checked Rust builds
+that retain core panic routines even though `panic = "abort"` never unwinds.
+
+Five pinned runs on this Zen 4 host compare the exact C++ bodies (`map_iterator`
+with `toLower`/`toUpper`, and the `std::bitset` search) with the Rust public
+methods:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `lower` | 64.19 (57.40-96.57) | 47.97 (46.06-75.92) | 1.34x |
+| `upper` | 61.45 (57.34-94.89) | 49.16 (45.78-61.56) | 1.25x |
+| `find_first_of` | 19,308.79 (18,685.97-23,645.37) | 1,982.00 (1,959.86-2,283.94) | 9.74x |
+
+The `find_first_of` row scans 4 KiB and 64 KiB strings with no delimiter until
+the final byte; it exercises the AVX2 path rather than the early-match
+prologue. Compile time, peak RSS, object/archive bytes, and linked bytes are in
+the resource table below. Runtime process rows compare three separate
+executables: the option-off C++ fallback, the option-on binary running its C++
+path, and the option-on binary running its Rust path. That isolates both the
+linked-code RSS impact of enabling the port and the backend loop; the
+`--bench-backend` flag alone on one binary cannot do that. The crate uses
+`opt-level = "s"` to keep the linked size at parity;
+`opt-level = 3` measured 1.40x/1.27x/19.31x but added 4,096 stripped bytes.
+The staged archive is 5,402 bytes with `PRUNE_ARCHIVE` and `STRIP_DEBUG`. With
+all other Rust ports held equal, the stripped stable binary has the same size
+as the C++ fallback (1,227,192 bytes; the contents differ because the
+implementations differ), and the unstripped binary is 96 bytes larger
+(0.006%).
+`llvm-config --system-libs support` emits `-lllvm_stringref`; the archive
+installs with the `LLVMSupport` component. Build-tree and installed
+`find_package(LLVM)` consumers link `LLVMSupport` without adding a library
+search directory. `STRINGREF` is listed in `LLVM_CONFIG_RUST_SUPPORT_PORTS`, so
+`LLVMConfig.cmake` creates the `llvm_stringref` imported target in both
+packages.
+
+```sh
+(cd llvm/lib/Support/rust/stringref &&
+  cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test &&
+  cargo build --release --locked)
+
+ninja -C build check-llvm-rust-stringref
+```
+
+## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the
 median and min-max in each cell, using the CMake Release compile command
-(`-O3`) and `cargo build --release --locked` with `-C opt-level=3`. Rust
-wall/user/sys totals sum the crate build and the C++ wrapper object; the C++
-row is the original one-TU object. C++ has no incremental cache, so its
+(`-O3`) and `cargo build --release --locked` with `-C opt-level=3` (StringRef
+uses `-C opt-level=s` for size parity). Rust wall/user/sys totals sum the crate
+build and the C++ wrapper object; the C++ row is the original one-TU object. C++ has no incremental cache, so its
 "incremental" row is another full compile of the same source. Rust incremental
 rows touch `src/lib.rs` and rebuild without cleaning; Unicode's includes the
 copy, conditional prune, strip, and wrapper compile, but not the final link.
@@ -1608,6 +1677,10 @@ wrapper object. Linked bytes are the `*-stable` test binaries.
 | Unicode | C++ | incremental | 414.38 (410.34-429.75) | 348.12 (339.89-353.49) | 68.20 (61.96-79.04) | 96.00 (95.98-96.00) | 8,296 | 20,288 |
 | Unicode | Rust | clean | 141.77 (139.95-153.85) | 66.06 (62.53-68.27) | 79.98 (73.76-83.35) | 94.31 (94.13-94.31) | 6,304 + 1,592 | 16,408 |
 | Unicode | Rust | incremental | 336.84 (334.73-339.64) | 171.83 (168.70-179.48) | 165.42 (160.88-170.97) | 94.32 (94.19-94.32) | 6,304 + 1,592 | 16,408 |
+| StringRef | C++ | clean | 1,025.0 (1,006-1,089) | 912.0 (898-960) | 110.0 (107-121) | 152.04 (151.71-152.08) | 28,880 | 1,576,680 |
+| StringRef | C++ | incremental | 1,025.0 (1,006-1,089) | 912.0 (898-960) | 110.0 (107-121) | 152.04 (151.71-152.08) | 28,880 | 1,576,680 |
+| StringRef | Rust | clean | 1,179.0 (1,153-1,189) | 968.0 (960-995) | 199.0 (190-213) | 149.19 (149.02-149.45) | 5,402 + 28,880 | 1,576,776 |
+| StringRef | Rust | incremental | 1,004.0 (1,002-1,009) | 886.0 (875-891) | 117.0 (110-133) | 149.31 (149.17-149.43) | 5,402 + 28,880 | 1,576,776 |
 
 The Rust archive is about 5 MiB for EBCDIC, D, and DJB because `staticlib`
 carries `compiler_builtins` bitcode; the linked D stable binary is nevertheless
@@ -1633,9 +1706,22 @@ Those three ports stay behind their default-`OFF` options as opt-in
 experiments; reducing their `compiler_builtins` payload and crate build
 footprint is a prerequisite for changing that status.
 
+StringRef uses `opt-level = "s"` and fat LTO. Its serial clean sum is 1.15x
+the C++ object because it includes the cargo/rustc invocation and the C++
+wrapper; as with StringExtras, that serial sum is not the compile gate's build
+cost. The actual incremental Ninja build is 0.98x, peak RSS is 1.9% lower, the
+stripped linked binary has the same size, and the unstripped binary grows by
+96 bytes. The option stays opt-in.
+
 Runtime process rows use `--no-checks --bench-backend=cpp|rust`, five pinned
-runs, and include startup plus the five benchmark rounds. Throughput is the
-separate in-process measurement.
+runs, and include startup plus the benchmark loop. StringRef's rows use
+`llvm-stringref-bench` built once with the option off and once with it on, so
+the option-off C++ fallback is a real baseline rather than the C++ path inside
+the Rust-enabled binary. The option-off binary benchmarks the public fallback
+methods, not local reference copies, prints `c++ fallback`, and rejects
+`--bench-backend=rust`; the option-on binary prints `rust` and the speedup.
+Both branches share the `FindCorpus` corpus and `TimeFind` loop; only the search
+function changes. Throughput is the separate in-process measurement.
 
 | Port | Backend | Wall ms | User ms | Sys ms | Peak RSS MiB | Throughput |
 |------|---------|---------|---------|--------|--------------|------------|
@@ -1643,6 +1729,9 @@ separate in-process measurement.
 | EBCDIC | Rust | 617.03 | 614.86 | 2.00 | 3.75 | 1.30x |
 | D | C++ | 68.78 | 67.16 | 1.01 | 3.88 | 1.00x |
 | D | Rust | 58.83 | 57.73 | 2.00 | 4.00 | 1.18x |
+| StringRef (option OFF) | C++ fallback | 79.0 (78-81) | 78.0 (77-81) | 1.0 (0-1) | 10.63 (10.50-10.75) | 1.00x |
+| StringRef (option ON) | C++ path | 78.0 (78-79) | 77.0 (76-78) | 1.0 (1-2) | 10.75 (10.50-10.75) | 1.00x |
+| StringRef (option ON) | Rust path | 11.0 (11-11) | 9.0 (9-10) | 1.0 (1-2) | 10.63 (10.50-10.75) | 1.34x/1.25x/9.74x |
 
 ## Risks and mitigations
 

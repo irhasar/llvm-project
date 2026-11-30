@@ -17,6 +17,21 @@
 
 using namespace llvm;
 
+#if defined(LLVM_RUST_STRINGREF) && (defined(__GNUC__) || defined(__clang__))
+// Checked Rust builds can retain core panic routines that reference this
+// symbol even though panic=abort never unwinds through the C++ wrapper.
+extern "C" __attribute__((weak)) void rust_eh_personality() {}
+#endif
+
+#ifdef LLVM_RUST_STRINGREF
+extern "C" {
+size_t llvm_stringref_lower(const char *, size_t, char *);
+size_t llvm_stringref_upper(const char *, size_t, char *);
+size_t llvm_stringref_find_first_of(const char *, size_t, const char *, size_t,
+                                    size_t);
+}
+#endif
+
 // strncasecmp() is not available on non-POSIX systems, so define an
 // alternative function here.
 static int ascii_strncasecmp(StringRef LHS, StringRef RHS) {
@@ -105,13 +120,25 @@ unsigned llvm::StringRef::edit_distance_insensitive(
 //===----------------------------------------------------------------------===//
 
 std::string StringRef::lower() const {
+#ifdef LLVM_RUST_STRINGREF
+  std::string Result(size(), '\0');
+  llvm_stringref_lower(data(), size(), Result.data());
+  return Result;
+#else
   return std::string(map_iterator(begin(), toLower),
                      map_iterator(end(), toLower));
+#endif
 }
 
 std::string StringRef::upper() const {
+#ifdef LLVM_RUST_STRINGREF
+  std::string Result(size(), '\0');
+  llvm_stringref_upper(data(), size(), Result.data());
+  return Result;
+#else
   return std::string(map_iterator(begin(), toUpper),
                      map_iterator(end(), toUpper));
+#endif
 }
 
 //===----------------------------------------------------------------------===//
@@ -232,6 +259,10 @@ size_t StringRef::rfind_insensitive(StringRef Str) const {
 /// Note: O(size() + Chars.size())
 StringRef::size_type StringRef::find_first_of(StringRef Chars,
                                               size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_first_of(data(), size(), Chars.data(),
+                                      Chars.size(), From);
+#else
   std::bitset<1 << CHAR_BIT> CharBits;
   for (char C : Chars)
     CharBits.set((unsigned char)C);
@@ -240,6 +271,7 @@ StringRef::size_type StringRef::find_first_of(StringRef Chars,
     if (CharBits.test((unsigned char)data()[i]))
       return i;
   return npos;
+#endif
 }
 
 /// find_first_not_of - Find the first character in the string that is not

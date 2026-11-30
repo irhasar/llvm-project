@@ -867,6 +867,44 @@ if(LLVM_ENABLE_RUST_ALLOCTOKEN)
     USES_TERMINAL)
 endif()
 
+add_executable(llvm-stringref-stable EXCLUDE_FROM_ALL
+  rust/stringref/test/stable.cpp)
+target_link_libraries(llvm-stringref-stable PRIVATE LLVMSupport)
+
+# Buildable with the option off as the C++ fallback baseline and with the
+# option on for per-process RSS measurements.
+add_executable(llvm-stringref-bench EXCLUDE_FROM_ALL
+  rust/stringref/test/differential.cpp)
+target_include_directories(llvm-stringref-bench PRIVATE
+  ${LLVM_MAIN_INCLUDE_DIR}
+  ${LLVM_BINARY_DIR}/include)
+target_link_libraries(llvm-stringref-bench PRIVATE LLVMSupport)
+
+if(LLVM_ENABLE_RUST_STRINGREF)
+  include(AddRustLibrary)
+  add_llvm_rust_staticlib(llvm_stringref
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/stringref/Cargo.toml"
+    STRIP_DEBUG PRUNE_ARCHIVE)
+  target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_STRINGREF)
+  target_link_libraries(LLVMSupport PRIVATE llvm_stringref)
+  target_compile_definitions(llvm-stringref-bench PRIVATE LLVM_RUST_STRINGREF)
+
+  add_executable(llvm-rust-stringref-differential EXCLUDE_FROM_ALL
+    rust/stringref/test/differential.cpp)
+  target_include_directories(llvm-rust-stringref-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-stringref-differential PRIVATE LLVMSupport)
+  target_compile_definitions(llvm-rust-stringref-differential
+    PRIVATE LLVM_RUST_STRINGREF)
+
+  add_custom_target(check-llvm-rust-stringref
+    COMMAND llvm-rust-stringref-differential
+    COMMAND llvm-stringref-stable
+    DEPENDS llvm-rust-stringref-differential llvm-stringref-stable
+    USES_TERMINAL)
+endif()
+
 if(LLVM_ENABLE_RUST_STRINGEXTRAS)
   include(AddRustLibrary)
   add_llvm_rust_staticlib(llvm_stringextras
@@ -1084,7 +1122,7 @@ set_property(TARGET LLVMSupport PROPERTY LLVM_SYSTEM_LIBS "${llvm_system_libs}")
 # libraries, so downstream links need them in llvm-config --system-libs.
 foreach(rust_port SIPHASH CRC MD5 SHA1 SHA256 BASE64 CONVERTUTF CONVERTEBCDIC
                   XXHASH RUSTDEMANGLE DLANG NATIVEFORMATTING UNICODE
-                  STRINGEXTRAS LINEITERATOR LEB128 ALLOCTOKEN)
+                  STRINGEXTRAS LINEITERATOR LEB128 ALLOCTOKEN STRINGREF)
   if(LLVM_ENABLE_RUST_${rust_port})
     if(rust_port STREQUAL "DLANG")
       set(rust_port_lower "dlangdemangle")
