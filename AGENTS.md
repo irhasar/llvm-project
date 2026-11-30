@@ -450,8 +450,9 @@ eight character sets (empty, ASCII, NUL, high bytes, and mixed sets), and five
 `From` positions for `find_first_of`. `test/stable.cpp` runs with the option on
 and off. Five pinned runs: lower 1.34x, upper 1.25x, and `find_first_of` 9.74x
 on 4 KiB/64 KiB delimiter-free scans. The crate uses `opt-level = "s"` so the
-staged archive is 5,402 bytes and the stripped stable binary is byte-identical
-to the C++ fallback; the unstripped binary is 96 bytes larger. A weak
+staged archive is 5,402 bytes and the stripped stable binary has the same size
+as the C++ fallback (the bytes differ because the implementations differ); the
+unstripped binary is 96 bytes larger. A weak
 `rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
 working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
 build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`
@@ -552,7 +553,8 @@ Every C++/Rust comparison must measure both sides, not only throughput:
   corpus, CPU affinity, and warmup. Report at least five repetitions as median
   and min-max. Never compare `-O2` C++ with `-O3` Rust. StringExtras is the
   documented exception: it uses `-C opt-level=s` to meet the linked-binary
-  gate while keeping `.eh_frame`; still compare it against `g++ -O3`.
+  gate while keeping `.eh_frame`; StringRef uses the same exception for the
+  same reason. Still compare both against `g++ -O3`.
 - Toolchain caveat: `cargo build` invokes the installed `rustc`, which uses its
   own bundled LLVM (currently 23.1.6), not the LLVM built from this repository.
   The C++ reference is built by GCC 14.2. The repository's LLVM is used by

@@ -1618,11 +1618,17 @@ methods:
 
 The `find_first_of` row scans 4 KiB and 64 KiB strings with no delimiter until
 the final byte; it exercises the AVX2 path rather than the early-match
-prologue. The crate uses `opt-level = "s"` to keep the linked size at parity;
+prologue. Compile time, peak RSS, object/archive bytes, and linked bytes are in
+the resource table below. Runtime process rows isolate each backend with
+`--no-checks --bench-backend=cpp|rust`, so the RSS numbers are per process
+rather than the in-process benchmark. The crate uses `opt-level = "s"` to keep
+the linked size at parity;
 `opt-level = 3` measured 1.40x/1.27x/19.31x but added 4,096 stripped bytes.
 The staged archive is 5,402 bytes with `PRUNE_ARCHIVE` and `STRIP_DEBUG`. With
-all other Rust ports held equal, the stripped stable binary is byte-identical
-to the C++ fallback and the unstripped binary is 96 bytes larger (0.006%).
+all other Rust ports held equal, the stripped stable binary has the same size
+as the C++ fallback (1,227,192 bytes; the contents differ because the
+implementations differ), and the unstripped binary is 96 bytes larger
+(0.006%).
 `llvm-config --system-libs support` emits `-lllvm_stringref`; the archive
 installs with the `LLVMSupport` component. Build-tree and installed
 `find_package(LLVM)` consumers link `LLVMSupport` without adding a library
@@ -1702,12 +1708,12 @@ StringRef uses `opt-level = "s"` and fat LTO. Its serial clean sum is 1.15x
 the C++ object because it includes the cargo/rustc invocation and the C++
 wrapper; as with StringExtras, that serial sum is not the compile gate's build
 cost. The actual incremental Ninja build is 0.98x, peak RSS is 1.9% lower, the
-stripped linked binary is identical, and the unstripped binary grows by 96
-bytes. The option stays opt-in.
+stripped linked binary has the same size, and the unstripped binary grows by
+96 bytes. The option stays opt-in.
 
 Runtime process rows use `--no-checks --bench-backend=cpp|rust`, five pinned
-runs, and include startup plus the five benchmark rounds. Throughput is the
-separate in-process measurement.
+runs, and include startup plus the benchmark loop. Throughput is the separate
+in-process measurement.
 
 | Port | Backend | Wall ms | User ms | Sys ms | Peak RSS MiB | Throughput |
 |------|---------|---------|---------|--------|--------------|------------|
@@ -1715,6 +1721,8 @@ separate in-process measurement.
 | EBCDIC | Rust | 617.03 | 614.86 | 2.00 | 3.75 | 1.30x |
 | D | C++ | 68.78 | 67.16 | 1.01 | 3.88 | 1.00x |
 | D | Rust | 58.83 | 57.73 | 2.00 | 4.00 | 1.18x |
+| StringRef | C++ | 82.0 (79-93) | 79.0 (78-90) | 2.0 (1-2) | 10.63 (10.50-10.75) | 1.00x |
+| StringRef | Rust | 11.0 (11-13) | 10.0 (10-11) | 0.0 (0-2) | 10.63 (10.63-10.75) | 1.34x/1.25x/9.74x |
 
 ## Risks and mitigations
 

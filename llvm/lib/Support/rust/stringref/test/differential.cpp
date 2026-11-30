@@ -124,7 +124,9 @@ void runRandom(Counts &C) {
   }
 }
 
-void benchmark() {
+enum class BenchBackend { Both, Cpp, Rust };
+
+void benchmark(BenchBackend Backend) {
   constexpr unsigned Rounds = 2000;
   std::vector<std::string> Corpus;
   for (size_t Len : {32, 64, 256, 1024, 4096}) {
@@ -149,10 +151,18 @@ void benchmark() {
   };
 
   auto Report = [&](const char *Name, auto Ref, auto Rust) {
-    double C = Time(Ref);
-    double R = Time(Rust);
-    std::printf("benchmark %s: c++ %.2f ns rust %.2f ns speedup %.2fx\n", Name,
-                C, R, C / R);
+    double C = 0.0;
+    double R = 0.0;
+    if (Backend != BenchBackend::Rust) {
+      C = Time(Ref);
+      std::printf("benchmark %s: c++ %.2f ns\n", Name, C);
+    }
+    if (Backend != BenchBackend::Cpp) {
+      R = Time(Rust);
+      std::printf("benchmark %s: rust %.2f ns\n", Name, R);
+    }
+    if (Backend == BenchBackend::Both)
+      std::printf("benchmark %s: speedup %.2fx\n", Name, C / R);
   };
 
   Report("lower", [](StringRef S) { return cpp_lower(S); },
@@ -176,25 +186,52 @@ void benchmark() {
     std::printf("  sink=%llu\n", Sink);
     return Ns / (double(Rounds) * FindCorpus.size());
   };
-  double FindC = TimeFind(
-      [](StringRef S, StringRef C) { return ref_find_first_of(S, C, 0); });
-  double FindR = TimeFind(
-      [](StringRef S, StringRef C) { return S.find_first_of(C, 0); });
-  std::printf("benchmark find_first_of: c++ %.2f ns rust %.2f ns speedup "
-              "%.2fx\n",
-              FindC, FindR, FindC / FindR);
+  double FindC = 0.0;
+  double FindR = 0.0;
+  if (Backend != BenchBackend::Rust) {
+    FindC = TimeFind(
+        [](StringRef S, StringRef C) { return ref_find_first_of(S, C, 0); });
+    std::printf("benchmark find_first_of: c++ %.2f ns\n", FindC);
+  }
+  if (Backend != BenchBackend::Cpp) {
+    FindR = TimeFind(
+        [](StringRef S, StringRef C) { return S.find_first_of(C, 0); });
+    std::printf("benchmark find_first_of: rust %.2f ns\n", FindR);
+  }
+  if (Backend == BenchBackend::Both)
+    std::printf("benchmark find_first_of: speedup %.2fx\n", FindC / FindR);
 }
 
 } // namespace
 
-int main() {
+int main(int Argc, char **Argv) {
+  bool NoChecks = false;
+  BenchBackend Backend = BenchBackend::Both;
+  for (int I = 1; I != Argc; ++I) {
+    StringRef Arg(Argv[I]);
+    if (Arg == "--no-checks") {
+      NoChecks = true;
+    } else if (Arg == "--bench-backend=cpp") {
+      Backend = BenchBackend::Cpp;
+    } else if (Arg == "--bench-backend=rust") {
+      Backend = BenchBackend::Rust;
+    } else {
+      std::fprintf(stderr, "unknown argument: %s\n", Argv[I]);
+      return 2;
+    }
+  }
+
   Counts C;
-  runGolden(C);
-  runRandom(C);
-  std::printf("corpus: %llu checks, %llu mismatches\n", C.Checks, C.Failures);
-  if (C.Failures)
-    return 1;
-  benchmark();
-  std::printf("OK: Rust StringRef case conversion matches C++\n");
+  if (!NoChecks) {
+    runGolden(C);
+    runRandom(C);
+    std::printf("corpus: %llu checks, %llu mismatches\n", C.Checks,
+                C.Failures);
+    if (C.Failures)
+      return 1;
+  }
+  benchmark(Backend);
+  if (!NoChecks)
+    std::printf("OK: Rust StringRef case conversion matches C++\n");
   return 0;
 }
