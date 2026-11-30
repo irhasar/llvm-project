@@ -34,6 +34,8 @@ size_t llvm_stringref_find_last_of(const char *, size_t, const char *, size_t,
                                    size_t);
 size_t llvm_stringref_find_last_not_of(const char *, size_t, const char *,
                                        size_t, size_t);
+unsigned llvm_stringref_edit_distance(const char *, size_t, const char *, size_t,
+                                      bool, bool, unsigned);
 }
 #endif
 
@@ -108,16 +110,28 @@ int StringRef::compare_numeric(StringRef RHS) const {
 unsigned StringRef::edit_distance(llvm::StringRef Other,
                                   bool AllowReplacements,
                                   unsigned MaxEditDistance) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_edit_distance(
+      data(), size(), Other.data(), Other.size(), AllowReplacements, false,
+      MaxEditDistance);
+#else
   return llvm::ComputeEditDistance(ArrayRef(data(), size()),
                                    ArrayRef(Other.data(), Other.size()),
                                    AllowReplacements, MaxEditDistance);
+#endif
 }
 
 unsigned llvm::StringRef::edit_distance_insensitive(
     StringRef Other, bool AllowReplacements, unsigned MaxEditDistance) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_edit_distance(
+      data(), size(), Other.data(), Other.size(), AllowReplacements, true,
+      MaxEditDistance);
+#else
   return llvm::ComputeMappedEditDistance(
       ArrayRef(data(), size()), ArrayRef(Other.data(), Other.size()),
       llvm::toLower, AllowReplacements, MaxEditDistance);
+#endif
 }
 
 //===----------------------------------------------------------------------===//

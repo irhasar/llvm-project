@@ -19,6 +19,12 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 
 const NONE: usize = usize::MAX;
 
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut core::ffi::c_void;
+    fn free(ptr: *mut core::ffi::c_void);
+    fn abort() -> !;
+}
+
 #[inline]
 fn bit_set(bits: &[u64; 4], byte: u8) -> bool {
     bits[(byte >> 6) as usize] & (1u64 << (byte & 63)) != 0
@@ -364,6 +370,256 @@ pub unsafe extern "C" fn llvm_stringref_find_last_not_of(
     find_last_impl(hay, chars, from, true)
 }
 
+const MAX_BITS: usize = 64;
+
+#[inline]
+fn folded(byte: u8, insensitive: bool) -> u8 {
+    if insensitive {
+        byte.to_ascii_lowercase()
+    } else {
+        byte
+    }
+}
+
+fn build_masks(pattern: &[u8], insensitive: bool) -> [u64; 256] {
+    let mut masks = [0u64; 256];
+    for (i, &byte) in pattern.iter().enumerate() {
+        masks[folded(byte, insensitive) as usize] |= 1u64 << i;
+    }
+    masks
+}
+
+#[inline]
+fn myers8(pattern: &[u8], text: &[u8], insensitive: bool) -> u32 {
+    let m = pattern.len();
+    let mut masks = [0u8; 256];
+    for (i, &byte) in pattern.iter().enumerate() {
+        masks[folded(byte, insensitive) as usize] |= 1u8 << i;
+    }
+    let mut pv = u8::MAX;
+    let mut mv = 0u8;
+    let mut score = m as u32;
+    let last = 1u8 << (m - 1);
+    for &byte in text {
+        let eq = masks[folded(byte, insensitive) as usize];
+        let xv = eq | mv;
+        let xh = (((eq & pv).wrapping_add(pv)) ^ pv) | eq;
+        let ph = mv | !(xh | pv);
+        let mh = pv & xh;
+        if ph & last != 0 {
+            score += 1;
+        } else if mh & last != 0 {
+            score -= 1;
+        }
+        let ph = (ph << 1) | 1;
+        let mh = mh << 1;
+        pv = mh | !(xv | ph);
+        mv = ph & xv;
+    }
+    score
+}
+
+// Myers' bit-vector recurrence; the pattern is at most one machine word.
+#[inline]
+fn myers(pattern: &[u8], text: &[u8], insensitive: bool) -> u32 {
+    let m = pattern.len();
+    if m == 0 {
+        return text.len() as u32;
+    }
+    let masks = build_masks(pattern, insensitive);
+    let mut pv = u64::MAX;
+    let mut mv = 0u64;
+    let mut score = m as u32;
+    let last = 1u64 << (m - 1);
+    for &byte in text {
+        let eq = masks[folded(byte, insensitive) as usize];
+        let xv = eq | mv;
+        let xh = (((eq & pv).wrapping_add(pv)) ^ pv) | eq;
+        let ph = mv | !(xh | pv);
+        let mh = pv & xh;
+        if ph & last != 0 {
+            score += 1;
+        } else if mh & last != 0 {
+            score -= 1;
+        }
+        let ph = (ph << 1) | 1;
+        let mh = mh << 1;
+        pv = mh | !(xv | ph);
+        mv = ph & xv;
+    }
+    score
+}
+
+// Bit-parallel LCS; substitution-free distance is m + n - 2 * LCS.
+#[inline]
+fn lcs(pattern: &[u8], text: &[u8], insensitive: bool) -> u32 {
+    if pattern.is_empty() {
+        return 0;
+    }
+    let masks = build_masks(pattern, insensitive);
+    let mut s = 0u64;
+    for &byte in text {
+        let x = masks[folded(byte, insensitive) as usize] | s;
+        let y = (s << 1) | 1;
+        s = x & !x.wrapping_sub(y);
+    }
+    s.count_ones()
+}
+
+// Out of line: the scalar fallback is cold for common inputs and inlining it
+// would push the linked binary past the C++ baseline.
+#[inline(never)]
+fn scalar_rows(
+    pattern: &[u8],
+    text: &[u8],
+    row: &mut [u32],
+    allow_replacements: bool,
+    max_distance: u32,
+    insensitive: bool,
+) -> u32 {
+    let m = pattern.len();
+    let n = text.len();
+    for (i, slot) in row.iter_mut().enumerate() {
+        *slot = i as u32;
+    }
+    for y in 1..=m {
+        row[0] = y as u32;
+        let mut previous = (y - 1) as u32;
+        let mut best = y as u32;
+        let a = folded(pattern[y - 1], insensitive);
+        for x in 1..=n {
+            let old = row[x];
+            let b = folded(text[x - 1], insensitive);
+            row[x] = if allow_replacements {
+                (previous + u32::from(a != b))
+                    .min(row[x - 1] + 1)
+                    .min(row[x] + 1)
+            } else if a == b {
+                previous
+            } else {
+                row[x - 1].min(row[x]) + 1
+            };
+            previous = old;
+            best = best.min(row[x]);
+        }
+        if max_distance != 0 && best > max_distance {
+            return max_distance.wrapping_add(1);
+        }
+    }
+    row[n]
+}
+
+#[inline(never)]
+fn scalar_dp(
+    pattern: &[u8],
+    text: &[u8],
+    allow_replacements: bool,
+    insensitive: bool,
+    max_distance: u32,
+) -> u32 {
+    let n = text.len();
+    if n <= 64 {
+        let mut row = [0u32; 65];
+        return scalar_rows(
+            pattern,
+            text,
+            &mut row[..=n],
+            allow_replacements,
+            max_distance,
+            insensitive,
+        );
+    }
+    let count = n.checked_add(1).unwrap_or_else(|| unsafe { abort() });
+    let bytes = count
+        .checked_mul(core::mem::size_of::<u32>())
+        .unwrap_or_else(|| unsafe { abort() });
+    let ptr = unsafe { malloc(bytes) }.cast::<u32>();
+    if ptr.is_null() {
+        unsafe { abort() };
+    }
+    let row = unsafe { core::slice::from_raw_parts_mut(ptr, count) };
+    let result = scalar_rows(
+        pattern,
+        text,
+        row,
+        allow_replacements,
+        max_distance,
+        insensitive,
+    );
+    unsafe { free(ptr.cast()) };
+    result
+}
+
+#[inline]
+fn edit_distance_core(
+    a: &[u8],
+    b: &[u8],
+    allow_replacements: bool,
+    insensitive: bool,
+    max_distance: u32,
+) -> Option<u32> {
+    if max_distance != 0 {
+        let diff = a.len().abs_diff(b.len());
+        if diff > max_distance as usize {
+            return Some(max_distance.wrapping_add(1));
+        }
+        // The C++ early-exit checks the row minimum for the original From/To
+        // orientation, so do not swap the strings on the bounded path.
+        return Some(scalar_dp(
+            a,
+            b,
+            allow_replacements,
+            insensitive,
+            max_distance,
+        ));
+    }
+    let (pattern, text) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let m = pattern.len();
+    let n = text.len();
+    let total = m.checked_add(n)?;
+    if total > u32::MAX as usize {
+        return None;
+    }
+    let distance = if m == 0 {
+        n as u32
+    } else if m > MAX_BITS {
+        scalar_dp(pattern, text, allow_replacements, insensitive, 0)
+    } else if allow_replacements && m <= 8 {
+        myers8(pattern, text, insensitive)
+    } else if allow_replacements {
+        myers(pattern, text, insensitive)
+    } else {
+        total as u32 - 2 * lcs(pattern, text, insensitive)
+    };
+    Some(distance)
+}
+
+/// Computes the Levenshtein distance between two byte strings.
+///
+/// Inputs whose shorter side fits one machine word use bit-parallel Myers or
+/// LCS; longer inputs use a scalar dynamic-programming fallback.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_edit_distance(
+    a: *const u8,
+    a_len: usize,
+    b: *const u8,
+    b_len: usize,
+    allow_replacements: bool,
+    insensitive: bool,
+    max_distance: u32,
+) -> u32 {
+    let a = unsafe { bytes(a, a_len) };
+    let b = unsafe { bytes(b, b_len) };
+    match edit_distance_core(a, b, allow_replacements, insensitive, max_distance) {
+        Some(distance) => distance,
+        None => unsafe { abort() },
+    }
+}
+
 /// Writes the ASCII lowercase or uppercase form of every byte.
 ///
 /// # Safety
@@ -419,6 +675,126 @@ mod tests {
             assert_eq!(lower[i], src[i].to_ascii_lowercase());
             assert_eq!(upper[i], src[i].to_ascii_uppercase());
         }
+    }
+
+    fn ref_edit_distance(
+        a: &[u8],
+        b: &[u8],
+        allow_replacements: bool,
+        insensitive: bool,
+        max_distance: u32,
+    ) -> u32 {
+        let m = a.len();
+        let n = b.len();
+        let diff = m.abs_diff(n);
+        if max_distance != 0 && diff > max_distance as usize {
+            return max_distance.wrapping_add(1);
+        }
+        let mut row: Vec<u32> = (0..=n as u32).collect();
+        for y in 1..=m {
+            row[0] = y as u32;
+            let mut previous = (y - 1) as u32;
+            let mut best = y as u32;
+            for x in 1..=n {
+                let old = row[x];
+                let ca = if insensitive {
+                    a[y - 1].to_ascii_lowercase()
+                } else {
+                    a[y - 1]
+                };
+                let cb = if insensitive {
+                    b[x - 1].to_ascii_lowercase()
+                } else {
+                    b[x - 1]
+                };
+                row[x] = if allow_replacements {
+                    (previous + u32::from(ca != cb))
+                        .min(row[x - 1] + 1)
+                        .min(row[x] + 1)
+                } else if ca == cb {
+                    previous
+                } else {
+                    row[x - 1].min(row[x]) + 1
+                };
+                previous = old;
+                best = best.min(row[x]);
+            }
+            if max_distance != 0 && best > max_distance {
+                return max_distance.wrapping_add(1);
+            }
+        }
+        row[n]
+    }
+
+    #[test]
+    fn edit_distance_matches_dp() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state
+        };
+        for case in 0..4000 {
+            let alen = (next() % 65) as usize;
+            let blen = (next() % 65) as usize;
+            let mut a = vec![0u8; alen];
+            let mut b = vec![0u8; blen];
+            for byte in &mut a {
+                *byte = b"abcXYZ019 "[(next() % 10) as usize];
+            }
+            for byte in &mut b {
+                *byte = b"abcXYZ019 "[(next() % 10) as usize];
+            }
+            for allow in [false, true] {
+                for insensitive in [false, true] {
+                    let maxes = [0, 1, 2, 4, 8, 32, 64, 1000];
+                    let max = maxes[case % maxes.len()];
+                    let got = edit_distance_core(&a, &b, allow, insensitive, max).unwrap();
+                    let want = ref_edit_distance(&a, &b, allow, insensitive, max);
+                    assert_eq!(
+                        got, want,
+                        "case {case} allow {allow} ins {insensitive} max {max} a={a:?} b={b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edit_distance_long_matches_dp() {
+        let mut state = 0x0bad_c0de_dead_beefu64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state
+        };
+        for _ in 0..300 {
+            let alen = 65 + (next() % 136) as usize;
+            let blen = 65 + (next() % 136) as usize;
+            let mut a = vec![0u8; alen];
+            let mut b = vec![0u8; blen];
+            for byte in &mut a {
+                *byte = b"abcXYZ019 "[(next() % 10) as usize];
+            }
+            for byte in &mut b {
+                *byte = b"abcXYZ019 "[(next() % 10) as usize];
+            }
+            for allow in [false, true] {
+                for insensitive in [false, true] {
+                    let max = [0, 3, 16][(next() % 3) as usize];
+                    let got = edit_distance_core(&a, &b, allow, insensitive, max).unwrap();
+                    let want = ref_edit_distance(&a, &b, allow, insensitive, max);
+                    assert_eq!(got, want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edit_distance_long_inputs() {
+        let a = vec![b'a'; 65];
+        let b = vec![b'b'; 65];
+        assert_eq!(edit_distance_core(&a, &b, true, false, 0), Some(65));
+        assert_eq!(edit_distance_core(&a, &b[..64], true, false, 0), Some(65));
+        assert_eq!(edit_distance_core(&a, &b, false, false, 0), Some(130));
     }
 
     #[test]

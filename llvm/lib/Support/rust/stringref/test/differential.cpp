@@ -8,6 +8,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include <algorithm>
 #include <bitset>
@@ -107,6 +108,49 @@ namespace {
   return Result;
 }
 
+[[gnu::noinline]] unsigned ref_edit_distance(StringRef A, StringRef B,
+                                             bool AllowReplacements,
+                                             bool Insensitive,
+                                             unsigned MaxEditDistance) {
+  size_t M = A.size();
+  size_t N = B.size();
+  if (MaxEditDistance) {
+    size_t Diff = M > N ? M - N : N - M;
+    if (Diff > MaxEditDistance)
+      return MaxEditDistance + 1;
+  }
+  SmallVector<unsigned, 64> Row(N + 1);
+  for (size_t I = 1; I <= N; ++I)
+    Row[I] = I;
+  for (size_t Y = 1; Y <= M; ++Y) {
+    Row[0] = Y;
+    unsigned BestThisRow = Y;
+    unsigned Previous = Y - 1;
+    char Cur = A[Y - 1];
+    if (Insensitive)
+      Cur = toLower(Cur);
+    for (size_t X = 1; X <= N; ++X) {
+      unsigned Old = Row[X];
+      char Other = B[X - 1];
+      if (Insensitive)
+        Other = toLower(Other);
+      if (AllowReplacements) {
+        Row[X] = std::min(Previous + (Cur == Other ? 0u : 1u),
+                          std::min(Row[X - 1], Row[X]) + 1);
+      } else if (Cur == Other) {
+        Row[X] = Previous;
+      } else {
+        Row[X] = std::min(Row[X - 1], Row[X]) + 1;
+      }
+      Previous = Old;
+      BestThisRow = std::min(BestThisRow, Row[X]);
+    }
+    if (MaxEditDistance && BestThisRow > MaxEditDistance)
+      return MaxEditDistance + 1;
+  }
+  return Row[N];
+}
+
 struct Counts {
   unsigned long long Checks = 0;
   unsigned long long Failures = 0;
@@ -187,6 +231,39 @@ void testCase(Counts &C, StringRef Hay) {
   }
 }
 
+void testEditDistance(Counts &C) {
+  std::mt19937_64 Rng(0x5eed1234);
+  for (unsigned Case = 0; Case != 5000; ++Case) {
+    std::string A(Rng() % 81, 'a');
+    std::string B(Rng() % 81, 'a');
+    for (char &Byte : A)
+      Byte = "abcXYZ019 "[(Rng() % 10)];
+    for (char &Byte : B)
+      Byte = "abcXYZ019 "[(Rng() % 10)];
+    for (bool Allow : {false, true}) {
+      for (bool Insensitive : {false, true}) {
+        for (unsigned Max : {0u, 1u, 2u, 4u, 8u, 16u, 32u}) {
+          unsigned Got =
+              Insensitive
+                  ? StringRef(A).edit_distance_insensitive(B, Allow, Max)
+                  : StringRef(A).edit_distance(B, Allow, Max);
+          unsigned Want =
+              ref_edit_distance(A, B, Allow, Insensitive, Max);
+          ++C.Checks;
+          if (Got != Want) {
+            ++C.Failures;
+            if (C.Failures <= 10)
+              std::printf("FAIL edit_distance A=%zu B=%zu allow=%d ins=%d "
+                          "max=%u got=%u want=%u\n",
+                          A.size(), B.size(), Allow, Insensitive, Max, Got,
+                          Want);
+          }
+        }
+      }
+    }
+  }
+}
+
 void runGolden(Counts &C) {
   testCase(C, StringRef());
   testCase(C, "Hello, World! 123 {abcXYZ}");
@@ -216,7 +293,7 @@ constexpr bool HasRustBackend = true;
 constexpr bool HasRustBackend = false;
 #endif
 
-void benchmark(BenchBackend Backend) {
+void benchmark(BenchBackend Backend, bool EditOnly) {
   constexpr unsigned Rounds = 2000;
   std::vector<std::string> Corpus;
   for (size_t Len : {32, 64, 256, 1024, 4096}) {
@@ -249,6 +326,22 @@ void benchmark(BenchBackend Backend) {
   std::vector<std::string> TrimCorpus;
   for (size_t Len : {4096, 65536})
     TrimCorpus.emplace_back(Len, ' ');
+  std::vector<std::pair<std::string, std::string>> Edit8;
+  std::vector<std::pair<std::string, std::string>> Edit16;
+  std::vector<std::pair<std::string, std::string>> Edit32;
+  std::vector<std::pair<std::string, std::string>> Edit64;
+  for (size_t Len : {size_t(8), size_t(16), size_t(32), size_t(64)}) {
+    auto &Set = Len == 8 ? Edit8 : Len == 16 ? Edit16 : Len == 32 ? Edit32 : Edit64;
+    for (unsigned Variant = 0; Variant != 64; ++Variant) {
+      std::string A(Len, 'a');
+      std::string B(Len, 'a');
+      for (size_t I = 0; I != Len; ++I) {
+        A[I] = "abcXYZ019 "[(I + Variant) % 10];
+        B[I] = "abcXYZ019 "[(I + Variant + (I % 7 == 0)) % 10];
+      }
+      Set.emplace_back(std::move(A), std::move(B));
+    }
+  }
   std::vector<std::string> ShortFirstCorpus;
   std::vector<std::string> ShortLastCorpus;
   std::vector<std::string> ShortLast64Corpus;
@@ -274,6 +367,20 @@ void benchmark(BenchBackend Backend) {
     Last[Len - 1] = 'x';
     ShortLastCorpus.push_back(std::move(Last));
   }
+  auto TimeEdit = [&](const auto &Set, auto Fn, bool Allow, bool Insensitive,
+                      unsigned Max) {
+    auto Start = std::chrono::steady_clock::now();
+    unsigned long long Sink = 0;
+    for (unsigned R = 0; R != Rounds; ++R)
+      for (const auto &Pair : Set)
+        Sink += Fn(StringRef(Pair.first), StringRef(Pair.second), Allow,
+                   Insensitive, Max);
+    auto End = std::chrono::steady_clock::now();
+    double Ns = std::chrono::duration<double, std::nano>(End - Start).count();
+    std::printf("  sink=%llu\n", Sink);
+    return Ns / (double(Rounds) * Set.size());
+  };
+
   auto TimeFind = [&](const std::vector<std::string> &Set, auto Fn,
                       StringRef Chars) {
     auto Start = std::chrono::steady_clock::now();
@@ -371,6 +478,18 @@ void benchmark(BenchBackend Backend) {
         [](StringRef S, StringRef) { return S.find_last_not_of(' '); }, " ");
     std::printf("benchmark find_last_not_of char: c++ fallback %.2f ns\n",
                 LastNotChar);
+    auto ReportEditFallback = [&](const char *Name, const auto &Set,
+                                  bool Allow, bool Insensitive, unsigned Max) {
+      double Ns = TimeEdit(Set, ref_edit_distance, Allow, Insensitive, Max);
+      std::printf("benchmark %s: c++ fallback %.2f ns\n", Name, Ns);
+    };
+    ReportEditFallback("edit_distance 8B", Edit8, true, false, 0);
+    ReportEditFallback("edit_distance 16B", Edit16, true, false, 0);
+    ReportEditFallback("edit_distance 32B", Edit32, true, false, 0);
+    ReportEditFallback("edit_distance 64B", Edit64, true, false, 0);
+    ReportEditFallback("edit_distance no-replace 32B", Edit32, false, false, 0);
+    ReportEditFallback("edit_distance insensitive 32B", Edit32, true, true, 0);
+    ReportEditFallback("edit_distance max2 32B", Edit32, true, false, 2);
     return;
   }
 
@@ -409,6 +528,45 @@ void benchmark(BenchBackend Backend) {
     if (Backend == BenchBackend::Both)
       std::printf("benchmark %s: speedup %.2fx\n", Name, C / R);
   };
+
+  auto ReportEdit = [&](const char *Name, const auto &Set, bool Allow,
+                        bool Insensitive, unsigned Max) {
+    double C = 0.0;
+    double R = 0.0;
+    if (Backend != BenchBackend::Rust) {
+      C = TimeEdit(Set, ref_edit_distance, Allow, Insensitive, Max);
+      std::printf("benchmark %s: c++ %.2f ns\n", Name, C);
+    }
+    if (Backend != BenchBackend::Cpp) {
+      R = TimeEdit(Set, [](StringRef A, StringRef B, bool Allow, bool Insensitive,
+                           unsigned Max) {
+        return Insensitive ? A.edit_distance_insensitive(B, Allow, Max)
+                           : A.edit_distance(B, Allow, Max);
+      }, Allow, Insensitive, Max);
+      std::printf("benchmark %s: rust %.2f ns\n", Name, R);
+    }
+    if (Backend == BenchBackend::Both)
+      std::printf("benchmark %s: speedup %.2fx\n", Name, C / R);
+  };
+
+  if (EditOnly) {
+    ReportEdit("edit_distance 8B", Edit8, true, false, 0);
+    ReportEdit("edit_distance 16B", Edit16, true, false, 0);
+    ReportEdit("edit_distance 32B", Edit32, true, false, 0);
+    ReportEdit("edit_distance 64B", Edit64, true, false, 0);
+    ReportEdit("edit_distance no-replace 32B", Edit32, false, false, 0);
+    ReportEdit("edit_distance insensitive 32B", Edit32, true, true, 0);
+    ReportEdit("edit_distance max2 32B", Edit32, true, false, 2);
+    return;
+  }
+
+  ReportEdit("edit_distance 8B", Edit8, true, false, 0);
+  ReportEdit("edit_distance 16B", Edit16, true, false, 0);
+  ReportEdit("edit_distance 32B", Edit32, true, false, 0);
+  ReportEdit("edit_distance 64B", Edit64, true, false, 0);
+  ReportEdit("edit_distance no-replace 32B", Edit32, false, false, 0);
+  ReportEdit("edit_distance insensitive 32B", Edit32, true, true, 0);
+  ReportEdit("edit_distance max2 32B", Edit32, true, false, 2);
 
   ReportFind("find_first_of",
              [](StringRef S, StringRef C) { return ref_find_first_of(S, C, 0); },
@@ -522,6 +680,7 @@ void benchmark(BenchBackend Backend) {
 
 int main(int Argc, char **Argv) {
   bool NoChecks = false;
+  bool EditOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   for (int I = 1; I != Argc; ++I) {
     StringRef Arg(Argv[I]);
@@ -531,6 +690,8 @@ int main(int Argc, char **Argv) {
       Backend = BenchBackend::Cpp;
     } else if (Arg == "--bench-backend=rust") {
       Backend = BenchBackend::Rust;
+    } else if (Arg == "--bench=edit") {
+      EditOnly = true;
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", Argv[I]);
       return 2;
@@ -546,12 +707,13 @@ int main(int Argc, char **Argv) {
   if (!NoChecks) {
     runGolden(C);
     runRandom(C);
+    testEditDistance(C);
     std::printf("corpus: %llu checks, %llu mismatches\n", C.Checks,
                 C.Failures);
     if (C.Failures)
       return 1;
   }
-  benchmark(Backend);
+  benchmark(Backend, EditOnly);
   if (!NoChecks)
     std::printf("OK: Rust StringRef case conversion matches C++\n");
   return 0;

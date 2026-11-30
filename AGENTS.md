@@ -424,8 +424,9 @@ call. Both wrappers use branchless ASCII upper-casing.
 ## StringRef port
 
 `llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `upper`,
-`find_first_of`, `find_first_not_of`, `find_last_of`, and `find_last_not_of`
-behind `LLVM_ENABLE_RUST_STRINGREF` (default `OFF`). The public header and class
+`find_first_of`, `find_first_not_of`, `find_last_of`, `find_last_not_of`,
+`edit_distance`, and `edit_distance_insensitive` behind
+`LLVM_ENABLE_RUST_STRINGREF` (default `OFF`). The public header and class
 layout do not change. Lower/upper keep the result `std::string` allocation in
 C++ and let Rust fill the bytes; searches return an index or
 `StringRef::npos`. Option `OFF` compiles the original `map_iterator`,
@@ -446,6 +447,15 @@ unsafe blocks; the C ABI adapters only convert pointers. The SSE2 case/search
 blocks were removed to meet the linked-size gate; non-AVX2 hosts use the scalar
 tails.
 
+The phase 10 extension adds `edit_distance` and `edit_distance_insensitive`.
+A shorter side of at most eight bytes uses an 8-bit Myers bit-vector; up to 64
+bytes uses a 64-bit Myers bit-vector for replacements and a bit-parallel LCS
+recurrence for `AllowReplacements == false`. Inputs longer than 64 bytes use a
+`malloc`-backed scalar row DP; allocation failure aborts. `MaxEditDistance` and
+the ASCII-only insensitive fold match the C++ contract. With the option on the
+C++ DP instantiation is not linked, which keeps the stripped stable binary
+smaller than the option-off build.
+
 ```sh
 (cd llvm/lib/Support/rust/stringref &&
   cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test &&
@@ -462,21 +472,29 @@ corpora and timing loop; only the search function changes. The corpora include
 4 KiB/64 KiB full scans, 1-64 byte early hits, and single-byte searches.
 
 `test/differential.cpp` compares public methods against exact C++ references
-over 1,011,212 checks on 5,006 inputs, including all byte values, embedded
-NULs, eight character sets (empty, ASCII, NUL, high bytes, and mixed sets), and
-five `From` positions for every search. `test/stable.cpp` runs with the option
-on and off. Five pinned runs: lower 1.08x, upper 1.12x, `find_first_of` 9.57x,
-`find_first_not_of` 23.57x, `find_last_of` 21.10x, and `find_last_not_of`
-20.97x on 4 KiB/64 KiB scans. Short 1-64 byte hits are call-bound and measure
+over 1,151,212 checks on 5,006 search inputs plus 5,000 edit-distance pairs,
+including all byte values, embedded NULs, eight character sets (empty, ASCII,
+NUL, high bytes, and mixed sets), five `From` positions for every search, both
+replacement modes, insensitive mode, and seven `MaxEditDistance` values.
+`test/stable.cpp` runs with the option on and off. Five pinned runs: lower
+1.08x, upper 1.12x, `find_first_of` 9.57x, `find_first_not_of` 23.57x,
+`find_last_of` 21.10x, and `find_last_not_of` 20.97x on 4 KiB/64 KiB scans;
+`edit_distance` is 1.27x/2.36x/5.41x/11.52x at 8/16/32/64 bytes, 5.96x with
+no replacements, and 7.84x insensitive. The bounded `MaxEditDistance=2` row is
+0.48x because C++ early-exits on a row minimum; the Rust port preserves that
+exact early-exit result and uses the scalar path there. Keep the bounded row
+visible as the documented exception. Short 1-64 byte hits are call-bound and measure
 0.3-0.7x; the 64B early and 63B-prefix rows verify the scalar check avoids
 AVX2 dispatch, while the 64B miss rows (4.34x and 4.35x) verify both AVX2
 blocks run without a 31-byte scalar tail. The 32-63B miss rows verify the
 scalar path checks the final byte once. Keep those rows visible. The crate uses
-`opt-level = "s"`; the staged archive is 7,632 bytes and the stripped stable
-binary is 3,872 bytes smaller than the C++ fallback (1,575,264 off, 1,571,392
-on). A full clean `LLVMSupport` build from empty directories, five runs with
-`ninja -j4`, measures C++ 52,223 ms vs Rust 53,695 ms (1.03x wall, 322.11 vs
-322.23 MiB peak RSS), so the clean compile and RSS gates pass. A weak
+`opt-level = "s"`; the stripped Rust archive is 2,485,918 bytes and the
+stripped stable binary is 56 bytes smaller than the C++ fallback (1,556,136
+off, 1,556,080 on). Edit-only process rows are C++ 1,581.57 ms / 4.12 MiB and
+Rust 384.95 ms / 4.25 MiB, with both peak ranges 4.12-4.38 MiB (page-granular,
+overlapping). A clean `LLVMSupport` build from empty directories measures C++
+55,122.06 ms and 321.59 MiB vs Rust 54,715.72 ms and 321.49 MiB in the sampled
+run, so the compile and RSS gates pass. A weak
 `rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
 working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
 build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`

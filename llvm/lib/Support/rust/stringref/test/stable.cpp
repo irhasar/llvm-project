@@ -8,6 +8,7 @@
 
 #include "llvm/ADT/StringRef.h"
 #include <cstdio>
+#include <string>
 
 using namespace llvm;
 
@@ -47,6 +48,16 @@ int main() {
   OK &= StringRef("abc").find_first_not_of("") == 0;
   OK &= StringRef("abc").find_last_not_of("") == 2;
   OK &= StringRef("abc").find_last_of("") == StringRef::npos;
+  OK &= StringRef("").edit_distance("abc") == 3;
+  OK &= StringRef("kitten").edit_distance("sitting") == 3;
+  OK &= StringRef("abc").edit_distance("adc", false) == 2;
+  OK &= StringRef("ABC").edit_distance_insensitive("abc") == 0;
+  OK &= StringRef("abc").edit_distance("axy", true, 1) == 2;
+  OK &= StringRef("abc").edit_distance("abc") == 0;
+  OK &= StringRef(std::string(65, 'a')).edit_distance(std::string(65, 'b')) ==
+        65;
+  OK &= StringRef(std::string(65, 'a')).edit_distance(
+             std::string(65, 'b'), false) == 130;
   if (!OK)
     return 1;
   std::printf("stable OK\n");

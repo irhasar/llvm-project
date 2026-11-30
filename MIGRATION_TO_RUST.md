@@ -219,8 +219,8 @@ camel/snake case conversions, tokenization, and its escaped/HTML/lowercase/perce
 (`LLVM_ENABLE_RUST_LINEITERATOR`), the LEB128 size helpers
 (`LLVM_ENABLE_RUST_LEB128`), allocation tokens
 (`LLVM_ENABLE_RUST_ALLOCTOKEN`), and `StringRef` ASCII case conversion plus
-`find_first_of`, `find_first_not_of`, `find_last_of`, and `find_last_not_of`
-(`LLVM_ENABLE_RUST_STRINGREF`).
+`find_first_of`, `find_first_not_of`, `find_last_of`, `find_last_not_of`,
+`edit_distance`, and `edit_distance_insensitive` (`LLVM_ENABLE_RUST_STRINGREF`).
 Selection criteria: small, deterministic,
 byte-buffer in / byte-buffer out, no LLVM types in the interface, existing unit
 tests.
@@ -420,7 +420,7 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
-| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans |
+| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1691,6 +1691,70 @@ packages.
 
 ninja -C build check-llvm-rust-stringref
 ```
+
+## Eighteenth port: StringRef edit distance
+
+`llvm/lib/Support/rust/stringref` also ports `StringRef::edit_distance` and
+`StringRef::edit_distance_insensitive` behind `LLVM_ENABLE_RUST_STRINGREF`.
+The public header, class layout, default arguments, and the C++ option-off
+bodies are unchanged. With the option on, both methods call the same
+`llvm_stringref_edit_distance` entry point with an `insensitive` flag; the
+original C++ dynamic-programming instantiation is not linked in that
+configuration.
+
+The core keeps the exact `AllowReplacements` and `MaxEditDistance` contract.
+For a shorter side of at most eight bytes it uses an 8-bit Myers bit-vector;
+up to 64 bytes it uses a 64-bit Myers bit-vector for replacements and a
+bit-parallel LCS recurrence for `AllowReplacements == false`. The 8-bit path
+avoids the 2 KiB mask array for option-name-sized inputs. Inputs longer than
+64 bytes use a scalar row DP allocated with `malloc`; allocation failure aborts,
+matching LLVM's allocation-failure behavior. `MaxEditDistance` returns
+`MaxEditDistance + 1` once the exact distance exceeds the limit, and the
+size-difference shortcut is preserved. Insensitive comparison folds only
+`A-Z`, matching `llvm::toLower`.
+
+`test/differential.cpp` now compares the public methods with an independent
+C++ row DP over 1,151,212 checks, including random lengths up to 80 bytes,
+both replacement modes, insensitive mode, and seven `MaxEditDistance` values.
+`test/stable.cpp` adds golden checks for empty input, `kitten`/`sitting`, the
+no-replacement path, insensitive input, a bounded search, and 65-byte inputs
+that exercise the scalar fallback. Nine crate tests compare all paths with a
+row-DP oracle, including random 65-200 byte inputs. `cargo fmt`, `cargo clippy
+--all-targets -- -D warnings`, and `cargo test` pass.
+
+Five pinned runs on this Zen 4 host compare the exact C++ row DP (the same
+`SmallVector<unsigned, 64>` shape as the option-off body) with the public Rust
+methods through the C++ wrapper:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `edit_distance` 8 B | 91.20 (87.94-121.48) | 71.56 (71.24-78.65) | 1.27x (1.23-1.54) |
+| `edit_distance` 16 B | 341.59 (338.06-364.22) | 146.95 (143.52-149.19) | 2.36x (2.30-2.44) |
+| `edit_distance` 32 B | 1,498.38 (1,476.73-1,665.78) | 275.89 (272.96-278.84) | 5.41x (5.35-6.04) |
+| `edit_distance` 64 B | 6,276.06 (6,269.34-6,291.59) | 545.21 (544.23-550.92) | 11.52x (11.39-11.53) |
+| no replacements, 32 B | 1,173.66 (1,169.61-1,199.72) | 197.63 (196.88-201.83) | 5.96x (5.80-6.01) |
+| insensitive, 32 B | 2,150.19 (2,145.83-2,187.29) | 275.24 (273.44-303.53) | 7.84x (7.16-7.91) |
+| `MaxEditDistance=2`, 32 B | 696.44 (694.18-753.62) | 1,455.60 (1,453.49-1,470.47) | 0.48x (0.47-0.52) |
+
+The 8 B row is the call-bound case; the gain grows with the quadratic C++ row
+cost. The bounded `MaxEditDistance` row is the exception: C++ early-exits as
+soon as a row minimum exceeds the bound, while the Rust port has to preserve
+that exact early-exit result, so it uses the scalar row path and is 0.48x
+there. The unbounded rows, which are the common `edit_distance` calls, are
+1.27-11.52x faster. Edit-only runtime process rows, measured with
+`--bench=edit --bench-backend=cpp|rust`, five pinned runs: C++ 1,581.57 ms and
+4.12 MiB peak RSS (range 4.12-4.38); Rust 384.95 ms and 4.25 MiB (range
+4.12-4.38). Peak RSS is page-granular and the ranges overlap; the maximum is
+identical. The whole edit benchmark's Rust runtime is 4.11x shorter.
+
+The C++ fallback removal is what keeps the final linked binary inside the size
+gate: the stripped `llvm-stringref-stable` is 1,556,080 bytes with Rust and
+1,556,136 bytes with C++ (56 bytes smaller), and the stripped Rust archive is
+2,485,918 bytes. The scalar fallback above 64 bytes is not part of the speed
+claim; typical command-line, option, and FileCheck inputs fit the bit-vector
+paths. A clean `LLVMSupport` build from empty directories measures 54,715.72 ms
+and 321.49 MiB peak RSS with Rust against 55,122.06 ms and 321.59 MiB with the
+C++ fallback, so the compile and RSS gates pass.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
