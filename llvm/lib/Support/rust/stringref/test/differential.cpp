@@ -86,6 +86,8 @@ void testCase(Counts &C, StringRef Hay) {
   for (StringRef Chars : {StringRef(), StringRef(" ,;"),
                           StringRef("0123456789"),
                           StringRef("abcdefghijklmnopqrstuvwxyz0123456789"),
+                          StringRef("\0", 1), StringRef("\x80\xff", 2),
+                          StringRef("\0\x80\xff;", 4),
                           StringRef(HighBytes)}) {
     for (size_t From : {size_t(0), size_t(1), Hay.size() / 2, Hay.size(),
                         Hay.size() + 1}) {

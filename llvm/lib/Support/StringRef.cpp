@@ -17,6 +17,12 @@
 
 using namespace llvm;
 
+#if defined(LLVM_RUST_STRINGREF) && (defined(__GNUC__) || defined(__clang__))
+// Checked Rust builds can retain core panic routines that reference this
+// symbol even though panic=abort never unwinds through the C++ wrapper.
+extern "C" __attribute__((weak)) void rust_eh_personality() {}
+#endif
+
 #ifdef LLVM_RUST_STRINGREF
 extern "C" {
 size_t llvm_stringref_lower(const char *, size_t, char *);

@@ -125,14 +125,15 @@ Build modes by artifact:
 | Small Rust standalone | `opt-level=3` | off | 1 | off |
 | Large Rust standalone | `opt-level=3` | thin first, fat if measured | 1 | off |
 | StringExtras staticlib | `opt-level=s` | fat | 1 | off |
+| StringRef staticlib | `opt-level=s` | fat | 1 | off |
 | Development/test | dev profile | off | default | on |
 
 LTO on the staticlib reduced the measured archive from about 8.1 MiB to
 5.05 MiB without changing measured runtime; disabling it makes the archive
-larger. StringExtras is the one staticlib at `opt-level=s`: at `opt-level=3`
-the stripped stable test grew by 4,088 bytes even though its Rust FDEs were
-retained, while `s` returns it to parity (-8 bytes) and keeps every measured
-operation at least 1.16x faster than C++.
+larger. StringExtras and StringRef are the staticlibs at `opt-level=s`: at
+`opt-level=3` their stripped stable tests grew by 4,088 and 4,096 bytes even
+though the Rust FDEs were retained, while `s` returns them to parity (-8 and 0
+bytes) and keeps every measured operation faster than C++.
 
 For standalone binaries the opposite holds: LTO rebuilds the standard library
 at link time and raised the VersionTuple build from about 0.23 s to 2.55 s
@@ -418,7 +419,7 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
-| StringRef       | 1.40x lower, 1.27x upper, 19.3x `find_first_of` on long delimiter-free scans |
+| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1598,10 +1599,12 @@ SSE2 16-byte blocks, and a scalar tail. The prologue keeps short or early
 matches from paying SIMD setup.
 
 `test/differential.cpp` compares the public methods with exact C++ references
-over 135,162 checks on 5,006 inputs, including all 256 byte values, embedded
-NULs, empty strings, five character sets (including bytes above 127), and five
-`From` positions for `find_first_of`.
-`test/stable.cpp` checks golden vectors with the option on and off.
+over 210,252 checks on 5,006 inputs, including all 256 byte values, embedded
+NULs, empty strings, eight character sets (empty, ASCII, NUL, high bytes, and
+mixed sets), and five `From` positions for `find_first_of`.
+`test/stable.cpp` checks golden vectors with the option on and off. A weak
+`rust_eh_personality` definition in `StringRef.cpp` covers checked Rust builds
+that retain core panic routines even though `panic = "abort"` never unwinds.
 
 Five pinned runs on this Zen 4 host compare the exact C++ bodies (`map_iterator`
 with `toLower`/`toUpper`, and the `std::bitset` search) with the Rust public
@@ -1609,18 +1612,23 @@ methods:
 
 | Operation | C++ ns | Rust ns | Speedup |
 |-----------|--------|---------|---------|
-| `lower` | 59.98 (58.26-115.48) | 42.95 (41.79-74.45) | 1.40x |
-| `upper` | 58.30 (58.12-115.30) | 45.89 (43.00-63.59) | 1.27x |
-| `find_first_of` | 19,147.18 (18,983.95-19,282.63) | 991.62 (985.76-1,020.92) | 19.31x |
+| `lower` | 64.19 (57.40-96.57) | 47.97 (46.06-75.92) | 1.34x |
+| `upper` | 61.45 (57.34-94.89) | 49.16 (45.78-61.56) | 1.25x |
+| `find_first_of` | 19,308.79 (18,685.97-23,645.37) | 1,982.00 (1,959.86-2,283.94) | 9.74x |
 
 The `find_first_of` row scans 4 KiB and 64 KiB strings with no delimiter until
 the final byte; it exercises the AVX2 path rather than the early-match
-prologue. The staged archive is 8,098 bytes with `PRUNE_ARCHIVE` and
-`STRIP_DEBUG`. The unstripped stable binary grows by 22,568 bytes (1.45%);
-after `strip` it grows by 16,392 bytes (1.35%). `llvm-config --system-libs
-support` emits `-lllvm_stringref`, the archive installs with the `LLVMSupport`
-component, and a downstream `g++` consumer built through `llvm-config` prints
-`abc ABC`.
+prologue. The crate uses `opt-level = "s"` to keep the linked size at parity;
+`opt-level = 3` measured 1.40x/1.27x/19.31x but added 4,096 stripped bytes.
+The staged archive is 5,402 bytes with `PRUNE_ARCHIVE` and `STRIP_DEBUG`. With
+all other Rust ports held equal, the stripped stable binary is byte-identical
+to the C++ fallback and the unstripped binary is 96 bytes larger (0.006%).
+`llvm-config --system-libs support` emits `-lllvm_stringref`; the archive
+installs with the `LLVMSupport` component. Build-tree and installed
+`find_package(LLVM)` consumers link `LLVMSupport` without adding a library
+search directory. `STRINGREF` is listed in `LLVM_CONFIG_RUST_SUPPORT_PORTS`, so
+`LLVMConfig.cmake` creates the `llvm_stringref` imported target in both
+packages.
 
 ```sh
 (cd llvm/lib/Support/rust/stringref &&
@@ -1630,13 +1638,13 @@ component, and a downstream `g++` consumer built through `llvm-config` prints
 ninja -C build check-llvm-rust-stringref
 ```
 
-## Resource measurements for EBCDIC, D, DJB, and Unicode
+## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the
 median and min-max in each cell, using the CMake Release compile command
-(`-O3`) and `cargo build --release --locked` with `-C opt-level=3`. Rust
-wall/user/sys totals sum the crate build and the C++ wrapper object; the C++
-row is the original one-TU object. C++ has no incremental cache, so its
+(`-O3`) and `cargo build --release --locked` with `-C opt-level=3` (StringRef
+uses `-C opt-level=s` for size parity). Rust wall/user/sys totals sum the crate
+build and the C++ wrapper object; the C++ row is the original one-TU object. C++ has no incremental cache, so its
 "incremental" row is another full compile of the same source. Rust incremental
 rows touch `src/lib.rs` and rebuild without cleaning; Unicode's includes the
 copy, conditional prune, strip, and wrapper compile, but not the final link.
@@ -1661,6 +1669,10 @@ wrapper object. Linked bytes are the `*-stable` test binaries.
 | Unicode | C++ | incremental | 414.38 (410.34-429.75) | 348.12 (339.89-353.49) | 68.20 (61.96-79.04) | 96.00 (95.98-96.00) | 8,296 | 20,288 |
 | Unicode | Rust | clean | 141.77 (139.95-153.85) | 66.06 (62.53-68.27) | 79.98 (73.76-83.35) | 94.31 (94.13-94.31) | 6,304 + 1,592 | 16,408 |
 | Unicode | Rust | incremental | 336.84 (334.73-339.64) | 171.83 (168.70-179.48) | 165.42 (160.88-170.97) | 94.32 (94.19-94.32) | 6,304 + 1,592 | 16,408 |
+| StringRef | C++ | clean | 1,025.0 (1,006-1,089) | 912.0 (898-960) | 110.0 (107-121) | 152.04 (151.71-152.08) | 28,880 | 1,576,680 |
+| StringRef | C++ | incremental | 1,025.0 (1,006-1,089) | 912.0 (898-960) | 110.0 (107-121) | 152.04 (151.71-152.08) | 28,880 | 1,576,680 |
+| StringRef | Rust | clean | 1,179.0 (1,153-1,189) | 968.0 (960-995) | 199.0 (190-213) | 149.19 (149.02-149.45) | 5,402 + 28,880 | 1,576,776 |
+| StringRef | Rust | incremental | 1,004.0 (1,002-1,009) | 886.0 (875-891) | 117.0 (110-133) | 149.31 (149.17-149.43) | 5,402 + 28,880 | 1,576,776 |
 
 The Rust archive is about 5 MiB for EBCDIC, D, and DJB because `staticlib`
 carries `compiler_builtins` bitcode; the linked D stable binary is nevertheless
@@ -1685,6 +1697,13 @@ higher. The gate is not waived by a runtime win or by a smaller linked binary.
 Those three ports stay behind their default-`OFF` options as opt-in
 experiments; reducing their `compiler_builtins` payload and crate build
 footprint is a prerequisite for changing that status.
+
+StringRef uses `opt-level = "s"` and fat LTO. Its serial clean sum is 1.15x
+the C++ object because it includes the cargo/rustc invocation and the C++
+wrapper; as with StringExtras, that serial sum is not the compile gate's build
+cost. The actual incremental Ninja build is 0.98x, peak RSS is 1.9% lower, the
+stripped linked binary is identical, and the unstripped binary grows by 96
+bytes. The option stays opt-in.
 
 Runtime process rows use `--no-checks --bench-backend=cpp|rust`, five pinned
 runs, and include startup plus the five benchmark rounds. Throughput is the

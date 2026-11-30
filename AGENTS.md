@@ -445,14 +445,17 @@ ninja -C build check-llvm-rust-stringref
 ```
 
 `test/differential.cpp` compares public methods against exact C++ references
-over 135,162 checks on 5,006 inputs, including all byte values, embedded NULs,
-five character sets (including bytes above 127), and five `From` positions for
-`find_first_of`. `test/stable.cpp` runs with the
-option on and off. Five pinned runs: lower 1.40x, upper 1.27x, and
-`find_first_of` 19.31x on 4 KiB/64 KiB delimiter-free scans. The staged archive
-is 8,098 bytes; the unstripped stable binary grows 1.45%, and the stripped
-binary 1.35%. `llvm-config --system-libs support` emits `-lllvm_stringref`,
-and `cmake --install --component LLVMSupport` installs the archive.
+over 210,252 checks on 5,006 inputs, including all byte values, embedded NULs,
+eight character sets (empty, ASCII, NUL, high bytes, and mixed sets), and five
+`From` positions for `find_first_of`. `test/stable.cpp` runs with the option on
+and off. Five pinned runs: lower 1.34x, upper 1.25x, and `find_first_of` 9.74x
+on 4 KiB/64 KiB delimiter-free scans. The crate uses `opt-level = "s"` so the
+staged archive is 5,402 bytes and the stripped stable binary is byte-identical
+to the C++ fallback; the unstripped binary is 96 bytes larger. A weak
+`rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
+working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
+build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`
+without adding a library search directory.
 
 ## Demangler port
 

@@ -17,6 +17,8 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
-opt-level = 3
+# `s` keeps the stripped linked test at parity with C++ while retaining the
+# Rust `.eh_frame` entries that stack walking needs.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
