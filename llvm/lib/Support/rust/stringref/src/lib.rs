@@ -302,7 +302,7 @@ fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize 
     let mut i = end;
     if simd {
         i -= 1;
-        if bit_set(&bits, unsafe { *hay.get_unchecked(i) }) != invert {
+        if bit_set(&bits, hay[i]) != invert {
             return i;
         }
     }
@@ -316,13 +316,10 @@ fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize 
             i = boundary;
         }
     }
-    while i != 0 {
-        i -= 1;
-        if bit_set(&bits, unsafe { *hay.get_unchecked(i) }) != invert {
-            return i;
-        }
-    }
-    NONE
+    hay[..i]
+        .iter()
+        .rposition(|&b| bit_set(&bits, b) != invert)
+        .unwrap_or(NONE)
 }
 
 /// Finds the last byte in `chars`.
