@@ -551,10 +551,10 @@ Every C++/Rust comparison must measure both sides, not only throughput:
   or instruction counts where relevant.
 - Use the same optimization level (`g++ -O3` against `-C opt-level=3`), input
   corpus, CPU affinity, and warmup. Report at least five repetitions as median
-  and min-max. Never compare `-O2` C++ with `-O3` Rust. StringExtras is the
-  documented exception: it uses `-C opt-level=s` to meet the linked-binary
-  gate while keeping `.eh_frame`; StringRef uses the same exception for the
-  same reason. Still compare both against `g++ -O3`.
+  and min-max. Never compare `-O2` C++ with `-O3` Rust. StringExtras and
+  StringRef are the documented exceptions: both use `-C opt-level=s` to meet
+  the linked-binary gate while keeping `.eh_frame`; still compare both against
+  `g++ -O3`.
 - Toolchain caveat: `cargo build` invokes the installed `rustc`, which uses its
   own bundled LLVM (currently 23.1.6), not the LLVM built from this repository.
   The C++ reference is built by GCC 14.2. The repository's LLVM is used by
