@@ -53,10 +53,21 @@ fn run() -> Result<()> {
             llvm19_compat: llvm19,
         },
     )?;
-    let text = print_module(&module);
+    drop(bytes);
+    let mut text = String::new();
+    if module.source_filename.is_none()
+        && module.data_layout.is_none()
+        && module.target_triple.is_none()
+    {
+        text.push('\n');
+    }
+    text.push_str(&print_module(&module));
     match output.as_deref() {
         Some("-") | None => io::stdout().write_all(text.as_bytes())?,
         Some(path) => fs::write(path, text.as_bytes())?,
     }
-    Ok(())
+    io::stdout().flush()?;
+    // The process is exiting; let the kernel reclaim the module and text
+    // allocations instead of walking the arena and every owned string.
+    std::process::exit(0);
 }

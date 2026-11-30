@@ -82,6 +82,9 @@ fn inline_attr_groups(text: &str) -> String {
     let mut groups = HashMap::new();
     let mut body = Vec::new();
     for line in text.lines() {
+        if line.starts_with("; Function Attrs:") {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("attributes #")
             && let Some((id, tail)) = rest.split_once(" = { ")
             && let Some(inner) = tail.strip_suffix(" }")
@@ -218,6 +221,105 @@ fn rust_bitcode_round_trip_matches_text() {
 }
 
 #[test]
+fn round_trips_exception_handling() {
+    let source = r#"
+declare i32 @may_throw()
+declare i32 @__gxx_personality_v0(...)
+
+define i32 @f() personality ptr @__gxx_personality_v0 {
+entry:
+  %r = invoke i32 @may_throw() to label %normal unwind label %lpad
+
+normal:
+  ret i32 %r
+
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup catch ptr null filter [0 x ptr] zeroinitializer
+  resume { ptr, i32 } %lp
+}
+"#;
+    let mut module = parse_module(source).expect("parse exception handling");
+    let bytes = write_bitcode(&mut module).expect("write exception handling");
+    let read = read_bitcode(&bytes).expect("read exception handling");
+    let text = print_module(&read);
+    assert!(
+        text.contains("personality ptr @__gxx_personality_v0"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "%r = invoke i32 @may_throw()\n          to label %normal unwind label %lpad"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "landingpad { ptr, i32 }\n          cleanup\n          catch ptr null\n          filter [0 x ptr] zeroinitializer"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("resume { ptr, i32 } %lp"), "{text}");
+}
+
+#[test]
+fn round_trips_windows_exception_handling() {
+    let source = r#"
+declare void @may_throw()
+declare i32 @__CxxFrameHandler3(...)
+declare void @dtor(ptr)
+
+define void @f() personality ptr @__CxxFrameHandler3 {
+entry:
+  invoke void @may_throw() to label %cont unwind label %dispatch
+
+dispatch:
+  %cs = catchswitch within none [label %catch1, label %catch2] unwind label %cleanup
+
+catch1:
+  %cp1 = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp1 to label %cont
+
+catch2:
+  %cp2 = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp2 to label %cont
+
+cleanup:
+  %lp = cleanuppad within none [ptr @dtor]
+  cleanupret from %lp unwind to caller
+
+cont:
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse windows exception handling");
+    let bytes = write_bitcode(&mut module).expect("write windows exception handling");
+    let read = read_bitcode(&bytes).expect("read windows exception handling");
+    let text = print_module(&read);
+    assert!(
+        text.contains(
+            "%cs = catchswitch within none [label %catch1, label %catch2] unwind label %cleanup"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("%cp1 = catchpad within %cs [ptr null, i32 64, ptr null]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("catchret from %cp1\n          to label %cont"),
+        "{text}"
+    );
+    assert!(
+        text.contains("%lp = cleanuppad within none [ptr @dtor]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("cleanupret from %lp unwind to caller"),
+        "{text}"
+    );
+}
+
+#[test]
 fn scoped_memory_overrides_are_visible_after_round_trip() {
     let source = r#"declare void @callee()
 declare void @inline_legacy(ptr) readnone #0
@@ -237,17 +339,19 @@ attributes #1 = { readnone }
     let read = read_bitcode(&bytes).expect("read scoped memory");
     let text = print_module(&read);
     assert!(
-        text.contains("declare void @inline_legacy(ptr) memory(argmem: write)"),
+        text.contains("declare void @inline_legacy(ptr) #0"),
         "{text}"
     );
     assert!(
-        text.contains("declare void @inline_modern(ptr) memory(none)"),
+        text.contains("declare void @inline_modern(ptr) #1"),
         "{text}"
     );
     assert!(
-        text.contains("call void @callee() memory(argmem: write)"),
+        text.contains("attributes #0 = { memory(argmem: write) }"),
         "{text}"
     );
+    assert!(text.contains("attributes #1 = { memory(none) }"), "{text}");
+    assert!(text.contains("call void @callee() #0"), "{text}");
 }
 
 #[test]
@@ -267,17 +371,16 @@ entry:
     let read = read_bitcode(&bytes).expect("read AArch64 memory");
     let text = print_module(&read);
     assert!(
-        text.contains(
-            "declare void @read_default_write_inaccessible() memory(read, inaccessiblemem: write, target_mem: write)"
-        ),
+        text.contains("declare void @read_default_write_inaccessible() #0"),
         "{text}"
     );
     assert!(
         text.contains(
-            "call void @callee() memory(read, inaccessiblemem: write, target_mem: write)"
+            "attributes #0 = { memory(read, inaccessiblemem: write, target_mem: write) }"
         ),
         "{text}"
     );
+    assert!(text.contains("call void @callee() #0"), "{text}");
 
     let mut reparsed = parse_module(&text).expect("reparse AArch64 disassembly");
     let second = write_bitcode(&mut reparsed).expect("rewrite AArch64 memory");
@@ -316,15 +419,14 @@ entry:
     );
     assert!(!llvm19.contains("target_mem"), "{llvm19}");
     assert!(
-        llvm19.contains(
-            "declare void @read_default_write_inaccessible() memory(read, inaccessiblemem: write)"
-        ),
+        llvm19.contains("declare void @read_default_write_inaccessible() #0"),
         "{llvm19}"
     );
     assert!(
-        llvm19.contains("call void @callee() memory(read, inaccessiblemem: write)"),
+        llvm19.contains("attributes #0 = { memory(read, inaccessiblemem: write) }"),
         "{llvm19}"
     );
+    assert!(llvm19.contains("call void @callee() #0"), "{llvm19}");
 
     let target_aware = print_module(&read_bitcode(&bytes).expect("read target-aware"));
     assert!(target_aware.contains("target_mem: write"), "{target_aware}");
@@ -406,5 +508,418 @@ fn collapse_alignments_ignores_quoted_strings() {
     assert_eq!(
         collapse_alignments("declare void @f() align 16 align 32".to_string()),
         "declare void @f() align 32"
+    );
+}
+
+#[test]
+fn round_trips_function_local_aggregate_constants() {
+    let source = r#"
+define i32 @literal_extract() {
+entry:
+  %x = extractvalue { i32, i32 } { i32 7, i32 8 }, 1
+  ret i32 %x
+}
+
+define { i32, i32 } @literal_insert() {
+entry:
+  %x = insertvalue { i32, i32 } { i32 7, i32 8 }, i32 9, 0
+  ret { i32, i32 } %x
+}
+"#;
+    let mut module = parse_module(source).expect("parse local aggregate constants");
+    let bytes = write_bitcode(&mut module).expect("write local aggregate constants");
+    let read = read_bitcode(&bytes).expect("read local aggregate constants");
+    let text = print_module(&read);
+    assert!(
+        text.contains("%x = extractvalue { i32, i32 } { i32 7, i32 8 }, 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("%x = insertvalue { i32, i32 } { i32 7, i32 8 }, i32 9, 0"),
+        "{text}"
+    );
+}
+
+#[test]
+fn round_trips_va_arg() {
+    let source = r#"
+%struct.S = type { i32, i64 }
+
+define void @f(ptr %ap) {
+entry:
+  %a = va_arg ptr %ap, i32
+  %b = va_arg ptr %ap, <4 x i32>
+  %c = va_arg ptr %ap, %struct.S
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse va_arg");
+    let bytes = write_bitcode(&mut module).expect("write va_arg");
+    let read = read_bitcode(&bytes).expect("read va_arg");
+    let text = print_module(&read);
+    assert!(text.contains("%a = va_arg ptr %ap, i32"), "{text}");
+    assert!(text.contains("%b = va_arg ptr %ap, <4 x i32>"), "{text}");
+    assert!(text.contains("%c = va_arg ptr %ap, %struct.S"), "{text}");
+}
+
+#[test]
+fn round_trips_forward_element_operands() {
+    let source = r#"
+define i32 @f(i32 %n) {
+entry:
+  br label %def
+use:
+  %x = extractelement <2 x i32> %v, i32 0
+  ret i32 %x
+def:
+  %v = insertelement <2 x i32> zeroinitializer, i32 %n, i32 0
+  ret i32 0
+}
+"#;
+    let mut module = parse_module(source).expect("parse forward element operand");
+    let bytes = write_bitcode(&mut module).expect("write forward element operand");
+    let read = read_bitcode(&bytes).expect("read forward element operand");
+    let text = print_module(&read);
+    assert!(
+        text.contains("%x = extractelement <2 x i32> %v, i32 0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("%v = insertelement <2 x i32> zeroinitializer, i32 %n, i32 0"),
+        "{text}"
+    );
+}
+
+#[test]
+fn round_trips_blockaddress_and_indirectbr() {
+    let source = r#"
+@dispatch = global ptr blockaddress(@f, %case_a)
+@dispatch_aligned = global ptr blockaddress(@f, %case_b), align 8
+
+define void @f(i1 %c) {
+entry:
+  br i1 %c, label %case_a, label %case_b
+
+case_a:
+  br label %exit
+
+case_b:
+  br label %exit
+
+exit:
+  %target = phi ptr [ blockaddress(@f, %case_a), %case_a ], [ blockaddress(@f, %case_b), %case_b ]
+  indirectbr ptr %target, [label %case_a, label %case_b]
+}
+
+define void @empty(ptr %target) {
+entry:
+  indirectbr ptr %target, []
+}
+"#;
+    let mut module = parse_module(source).expect("parse blockaddress");
+    let bytes = write_bitcode(&mut module).expect("write blockaddress");
+    let read = read_bitcode(&bytes).expect("read blockaddress");
+    let text = print_module(&read);
+    assert!(
+        text.contains("@dispatch = global ptr blockaddress(@f, %case_a)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("@dispatch_aligned = global ptr blockaddress(@f, %case_b), align 8"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "%target = phi ptr [ blockaddress(@f, %case_a), %case_a ], [ blockaddress(@f, %case_b), %case_b ]"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("indirectbr ptr %target, [label %case_a, label %case_b]"),
+        "{text}"
+    );
+    assert!(text.contains("indirectbr ptr %target, []"), "{text}");
+}
+
+#[test]
+fn round_trips_inline_asm_and_callbr() {
+    let source = r#"
+define void @jump() {
+entry:
+  callbr void asm sideeffect "jmp ${0:l}", "!i"() to label %fallthrough [label %indirect]
+
+fallthrough:
+  ret void
+
+indirect:
+  ret void
+}
+
+define i32 @with_result(i32 %x) {
+entry:
+  %r = callbr i32 asm "add $0, $1", "=r,r,!i"(i32 %x) to label %fallthrough [label %indirect]
+
+fallthrough:
+  ret i32 %r
+
+indirect:
+  ret i32 0
+}
+
+define void @asm_call() {
+entry:
+  call void asm sideeffect "nop", ""()
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse inline asm");
+    let bytes = write_bitcode(&mut module).expect("write inline asm");
+    let read = read_bitcode(&bytes).expect("read inline asm");
+    let text = print_module(&read);
+    assert!(
+        text.contains(
+            "callbr void asm sideeffect \"jmp ${0:l}\", \"!i\"()\n          to label %fallthrough [label %indirect]"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "%r = callbr i32 asm \"add $0, $1\", \"=r,r,!i\"(i32 %x)\n          to label %fallthrough [label %indirect]"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("call void asm sideeffect \"nop\", \"\"()"),
+        "{text}"
+    );
+}
+
+#[test]
+fn comdat_records_survive_roundtrip() {
+    use llvm_rust_ir::ComdatSelection;
+
+    let source = r#"
+$any = comdat any
+$exact = comdat exactmatch
+$largest = comdat largest
+$nodedup = comdat nodeduplicate
+$samesize = comdat samesize
+$"quoted name" = comdat any
+
+@any = global i32 0, comdat
+@exact = global i32 1, comdat($exact)
+@largest = global i32 2, comdat($largest)
+@nodedup = global i32 3, comdat($nodedup)
+@samesize = global i32 4, comdat($samesize)
+@"quoted global" = global i32 5, comdat($"quoted name")
+
+define void @any() comdat {
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse comdat module");
+    let expected = [
+        ("any", ComdatSelection::Any),
+        ("exact", ComdatSelection::ExactMatch),
+        ("largest", ComdatSelection::Largest),
+        ("nodedup", ComdatSelection::NoDeduplicate),
+        ("samesize", ComdatSelection::SameSize),
+        ("quoted name", ComdatSelection::Any),
+    ];
+    assert_eq!(module.comdats.len(), expected.len());
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(read.comdats.len(), expected.len());
+    for (id, (name, selection)) in expected.iter().enumerate() {
+        let comdat = read
+            .comdat_at(id as u32 + 1)
+            .expect("comdat survives roundtrip");
+        assert_eq!(read.name(comdat.name), *name);
+        assert_eq!(comdat.selection, *selection);
+    }
+
+    let printed = print_module(&read);
+    assert!(printed.contains("$largest = comdat largest"));
+    assert!(printed.contains("@\"quoted global\" = global i32 5, comdat($\"quoted name\")"));
+    assert!(printed.contains("define void @any() comdat {"));
+}
+
+#[test]
+fn operand_bundles_survive_roundtrip() {
+    let source = r#"
+declare void @f()
+declare void @g(i32)
+
+define void @caller(i32 %x) {
+entry:
+  call void @f() [ "deopt"(i32 %x) ]
+  call void @g(i32 %x) [ "tag"(i32 %x), "deopt"(i32 %x) ]
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse operand bundles");
+    let before = print_module(&module);
+    assert!(
+        before.contains(r#"call void @f() [ "deopt"(i32 %x) ]"#),
+        "{before}"
+    );
+    assert!(
+        before.contains(r#"call void @g(i32 %x) [ "tag"(i32 %x), "deopt"(i32 %x) ]"#),
+        "{before}"
+    );
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn custom_sync_scopes_survive_roundtrip() {
+    let source = r#"
+define void @f(ptr %p) {
+entry:
+  %v = load atomic i32, ptr %p syncscope("agent") monotonic, align 4
+  store atomic i32 %v, ptr %p syncscope("agent") release, align 4
+  fence syncscope("agent-one-as") seq_cst
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse custom sync scopes");
+    let before = print_module(&module);
+    assert!(
+        before.contains(r#"load atomic i32, ptr %p syncscope("agent") monotonic, align 4"#),
+        "{before}"
+    );
+    assert!(
+        before.contains(r#"fence syncscope("agent-one-as") seq_cst"#),
+        "{before}"
+    );
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn call_calling_conventions_survive_roundtrip() {
+    let source = r#"
+declare fastcc void @f(i32)
+
+define void @g(i32 %x) {
+entry:
+  call fastcc void @f(i32 %x)
+  call cc 200 void @f(i32 %x)
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse call calling conventions");
+    let before = print_module(&module);
+    assert!(before.contains("call fastcc void @f(i32 %x)"), "{before}");
+    assert!(before.contains("call cc 200 void @f(i32 %x)"), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn forward_alias_references_resolve_to_the_alias() {
+    let source = r#"
+@a = alias void (), ptr @f
+
+define void @f() {
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse forward alias");
+    let before = print_module(&module);
+    assert!(before.contains("@a = alias void (), ptr @f"), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn quoted_numeric_block_labels_survive_roundtrip() {
+    let source = r#"
+define i32 @f() {
+  %1 = alloca i32
+  br label %2
+
+2:
+  br label %"2"
+
+"2":
+  br label %-3
+
+-3:
+  %3 = add i32 1, 1
+  ret i32 %3
+}
+"#;
+    let mut module = parse_module(source).expect("parse quoted block labels");
+    let before = print_module(&module);
+    assert!(before.contains("br label %2"), "{before}");
+    assert!(before.contains(r#"br label %"2""#), "{before}");
+    assert!(before.contains(r#""2":"#), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn byte_escaped_bundle_and_syncscope_names_survive_roundtrip() {
+    let source = r#"
+declare void @g()
+define void @f() {
+  call void @g() [ "\FF"(i32 1) ]
+  fence syncscope("\FE") seq_cst
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse byte escapes");
+    let before = print_module(&module);
+    assert!(before.contains(r#""\FF"(i32 1)"#), "{before}");
+    assert!(before.contains(r#"syncscope("\FE")"#), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn forward_bundle_function_preserves_address_space() {
+    let source = r#"
+declare void @g()
+define void @f() {
+  call void @g() [ "tag"(ptr addrspace(1) @later) ]
+  ret void
+}
+declare void @later() addrspace(1)
+"#;
+    let mut module = parse_module(source).expect("parse bundle address space");
+    let before = print_module(&module);
+    assert!(before.contains("ptr addrspace(1) @later"), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn bitcode_attribute_groups_use_equals_spelling() {
+    let source = r#"
+declare void @aligned() alignstack(16)
+"#;
+    let mut module = parse_module(source).expect("parse alignstack");
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("attributes #0 = { alignstack=16 }"),
+        "{printed}"
     );
 }

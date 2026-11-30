@@ -17,15 +17,21 @@ pub mod ty;
 pub mod value;
 pub mod verify;
 
-pub use constant::{ConstId, ConstKind, Constant};
+pub use constant::{ConstExpr, ConstId, ConstKind, Constant};
 pub use function::{Block, BlockId, FuncId, Function, Local, LocalId, Param};
+pub use function::{calling_conv_name, parse_calling_conv};
 pub use inst::{
-    Attribute, BinOp, CastOp, FastMath, FcmpPred, GepIndex, IcmpPred, InstId, InstKind,
-    Instruction, IntFlags, TailKind, UnOp,
+    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
+    FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind, Instruction, IntFlags,
+    LandingPadClause, OperandBundle, SyncScope, TailKind, UnOp,
 };
 pub use linkage::{Linkage, Visibility};
-pub use module::{Global, GlobalId, Module, ThreadLocal};
-pub use parser::{ParseError, parse_module};
+pub use module::{
+    Comdat, ComdatSelection, Global, GlobalId, GlobalKind, Module, ThreadLocal,
+    canonicalize_data_layout,
+};
+pub use names::{decode_name_bytes, encode_name_bytes};
+pub use parser::{ParseError, ParseOptions, lex_count, parse_module, parse_module_with_options};
 pub use print::print_module;
 pub use ty::{FloatKind, Type, TypeId, TypeTable};
 pub use value::{Operand, OperandKind};

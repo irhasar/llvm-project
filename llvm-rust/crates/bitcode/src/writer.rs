@@ -1,19 +1,17 @@
 //! LLVM bitcode writer for the Track B IR subset.
 
-use std::collections::HashMap;
-
 use llvm_rust_ir::{
-    Attribute, BinOp, BlockId, CastOp, ConstId, ConstKind, FastMath, FcmpPred, FuncId, Function,
-    GlobalId, IcmpPred, InstId, InstKind, IntFlags, Linkage, LocalId, Module, Operand, OperandKind,
-    TailKind, Type, TypeId, Visibility,
+    Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
+    FastMath, FcmpPred, FuncId, Function, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId,
+    InstKind, IntFlags, Linkage, Module, Operand, OperandKind, TailKind, Type, TypeId, Visibility,
 };
-use llvm_rust_support::{Error, Result};
+use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
 use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, encode_attribute, expand_attributes,
     expand_function_attributes, function_attr_index,
 };
-use crate::bitstream::{AbbrevOp, BitWriter};
+use crate::bitstream::{AbbrevOp, BitWriter, Operands};
 
 const MODULE_BLOCK: u32 = 8;
 const PARAMATTR_BLOCK: u32 = 9;
@@ -23,6 +21,8 @@ const FUNCTION_BLOCK: u32 = 12;
 const IDENTIFICATION_BLOCK: u32 = 13;
 const VALUE_SYMTAB_BLOCK: u32 = 14;
 const TYPE_BLOCK: u32 = 17;
+const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
+const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
 const STRTAB_BLOCK: u32 = 23;
 
 const IDENTIFICATION_STRING: u32 = 1;
@@ -32,9 +32,14 @@ const MODULE_VERSION: u32 = 1;
 const MODULE_TRIPLE: u32 = 2;
 const MODULE_DATALAYOUT: u32 = 3;
 const MODULE_SECTIONNAME: u32 = 5;
+const MODULE_GCNAME: u32 = 11;
+const MODULE_COMDAT: u32 = 12;
 const MODULE_GLOBALVAR: u32 = 7;
 const MODULE_FUNCTION: u32 = 8;
+const MODULE_ALIAS: u32 = 14;
+const MODULE_IFUNC: u32 = 18;
 const MODULE_SOURCE_FILENAME: u32 = 16;
+const MODULE_ASM: u32 = 4;
 
 const TYPE_NUMENTRY: u32 = 1;
 const TYPE_VOID: u32 = 2;
@@ -55,8 +60,10 @@ const TYPE_STRUCT_NAME: u32 = 19;
 const TYPE_STRUCT_NAMED: u32 = 20;
 const TYPE_FUNCTION: u32 = 21;
 const TYPE_TOKEN: u32 = 22;
+const TYPE_X86_MMX: u32 = 17;
 const TYPE_BFLOAT: u32 = 23;
 const TYPE_OPAQUE_POINTER: u32 = 25;
+const TYPE_TARGET_TYPE: u32 = 26;
 
 const CST_SETTYPE: u32 = 1;
 const CST_NULL: u32 = 2;
@@ -66,7 +73,17 @@ const CST_WIDE_INTEGER: u32 = 5;
 const CST_FLOAT: u32 = 6;
 const CST_AGGREGATE: u32 = 7;
 const CST_STRING: u32 = 8;
+const CST_CE_BINOP: u32 = 10;
+const CST_CE_INSERTELT: u32 = 15;
+const CST_CE_SHUFFLEVEC: u32 = 16;
+const CST_PTRAUTH: u32 = 33;
+const CST_DSO_LOCAL_EQUIVALENT: u32 = 27;
+const CST_CE_CAST: u32 = 11;
+const CST_CE_GEP_WITH_INRANGE: u32 = 31;
+const CST_CE_GEP: u32 = 32;
 const CST_POISON: u32 = 26;
+const CST_BLOCKADDRESS: u32 = 21;
+const CST_INLINEASM: u32 = 30;
 
 const FUNC_DECLAREBLOCKS: u32 = 1;
 const FUNC_INST_BINOP: u32 = 2;
@@ -74,19 +91,44 @@ const FUNC_INST_CAST: u32 = 3;
 const FUNC_INST_RET: u32 = 10;
 const FUNC_INST_BR: u32 = 11;
 const FUNC_INST_SWITCH: u32 = 12;
+const FUNC_INST_INVOKE: u32 = 13;
 const FUNC_INST_UNREACHABLE: u32 = 15;
+const FUNC_INST_RESUME: u32 = 39;
+const FUNC_INST_LANDINGPAD: u32 = 47;
+const FUNC_INST_CLEANUPRET: u32 = 48;
+const FUNC_INST_CATCHRET: u32 = 49;
+const FUNC_INST_CATCHPAD: u32 = 50;
+const FUNC_INST_CLEANUPPAD: u32 = 51;
+const FUNC_INST_CATCHSWITCH: u32 = 52;
 const FUNC_INST_PHI: u32 = 16;
 const FUNC_INST_ALLOCA: u32 = 19;
 const FUNC_INST_LOAD: u32 = 20;
+const FUNC_INST_LOADATOMIC: u32 = 41;
 const FUNC_INST_CMP2: u32 = 28;
 const FUNC_INST_VSELECT: u32 = 29;
 const FUNC_INST_CALL: u32 = 34;
+const FUNC_INST_CALLBR: u32 = 57;
 const FUNC_INST_GEP: u32 = 43;
 const FUNC_INST_STORE: u32 = 44;
+const FUNC_INST_STOREATOMIC: u32 = 45;
+const FUNC_INST_CMPXCHG: u32 = 46;
+const FUNC_INST_ATOMICRMW: u32 = 59;
 const FUNC_INST_UNOP: u32 = 56;
+const FUNC_INST_EXTRACTELT: u32 = 6;
+const FUNC_INST_INSERTELT: u32 = 7;
+const FUNC_INST_SHUFFLEVEC: u32 = 8;
+const FUNC_INST_FENCE: u32 = 36;
+const FUNC_INST_FREEZE: u32 = 58;
+const FUNC_INST_VAARG: u32 = 23;
+const FUNC_INST_INDIRECTBR: u32 = 31;
+const FUNC_INST_EXTRACTVAL: u32 = 26;
+const FUNC_INST_INSERTVAL: u32 = 27;
+const FUNC_INST_OPERAND_BUNDLE: u32 = 55;
 
 const VST_ENTRY: u32 = 1;
 const VST_BBENTRY: u32 = 2;
+const OPERAND_BUNDLE_TAG: u32 = 1;
+const SYNC_SCOPE_NAME: u32 = 1;
 const STRTAB_BLOB: u32 = 1;
 
 /// Serializes a module to LLVM bitcode.
@@ -104,6 +146,7 @@ pub struct WriteOptions {
 /// Writes a module with explicit options.
 pub fn write_bitcode_with_options(module: &mut Module, options: WriteOptions) -> Result<Vec<u8>> {
     ensure_implicit_alloca(module);
+    ensure_token_none(module);
     let mut writer = Writer::new(module, options.llvm19_compat);
     writer.write()?;
     Ok(writer.finish())
@@ -129,48 +172,142 @@ fn ensure_implicit_alloca(module: &mut Module) {
     }
 }
 
+fn ensure_token_none(module: &mut Module) {
+    let needs_token_none = module.functions.iter().any(|(_, function)| {
+        function.insts.iter().any(|(_, inst)| {
+            matches!(
+                inst.kind,
+                InstKind::CatchSwitch {
+                    parent_pad: None,
+                    ..
+                } | InstKind::CatchPad {
+                    parent_pad: None,
+                    ..
+                } | InstKind::CleanupPad {
+                    parent_pad: None,
+                    ..
+                }
+            )
+        })
+    });
+    if !needs_token_none {
+        return;
+    }
+    let token_ty = module.types.token();
+    let exists = module
+        .constants
+        .iter()
+        .any(|(_, constant)| constant.ty == token_ty && constant.kind == ConstKind::Null);
+    if !exists {
+        module.const_null(token_ty);
+    }
+}
+
+fn intern_string(
+    strtab: &mut Vec<u8>,
+    str_offsets: &mut FastHashMap<String, u32>,
+    text: &str,
+) -> u32 {
+    if let Some(offset) = str_offsets.get(text) {
+        return *offset;
+    }
+    let offset = strtab.len() as u32;
+    strtab.extend_from_slice(text.as_bytes());
+    strtab.push(0);
+    str_offsets.insert(text.to_string(), offset);
+    offset
+}
+
+fn intern_section(
+    sections: &mut Vec<String>,
+    section_ids: &mut FastHashMap<String, u32>,
+    section: &str,
+) -> u32 {
+    if let Some(id) = section_ids.get(section) {
+        return *id;
+    }
+    let id = sections.len() as u32 + 1;
+    sections.push(section.to_string());
+    section_ids.insert(section.to_string(), id);
+    id
+}
+
+fn for_each_sync_scope<'a>(kind: &'a InstKind, f: &mut impl FnMut(&'a llvm_rust_ir::SyncScope)) {
+    match kind {
+        InstKind::Load { syncscope, .. }
+        | InstKind::Store { syncscope, .. }
+        | InstKind::AtomicRmw { syncscope, .. }
+        | InstKind::Fence { syncscope, .. } => f(syncscope),
+        InstKind::CmpXchg { data, .. } => f(&data.syncscope),
+        _ => {}
+    }
+}
+
 struct Writer<'a> {
-    module: &'a Module,
+    module: &'a mut Module,
     stream: BitWriter,
-    type_ids: HashMap<TypeId, u32>,
+    type_ids: Vec<u32>,
     constants: Vec<ConstId>,
-    const_ids: HashMap<ConstId, u32>,
-    globals: HashMap<GlobalId, u32>,
-    functions: HashMap<FuncId, u32>,
+    const_ids: Vec<u32>,
+    globals: Vec<u32>,
+    functions: Vec<u32>,
     base_local: u32,
     strtab: Vec<u8>,
-    str_offsets: HashMap<String, u32>,
+    str_offsets: FastHashMap<String, u32>,
     i32_one: Option<ConstId>,
+    token_none: Option<ConstId>,
     sections: Vec<String>,
-    section_ids: HashMap<String, u32>,
-    function_attr_lists: HashMap<FuncId, u32>,
-    function_aligns: HashMap<FuncId, u64>,
-    call_attr_lists: HashMap<(FuncId, InstId), u32>,
+    section_ids: FastHashMap<String, u32>,
+    operand_bundle_tags: Vec<String>,
+    operand_bundle_ids: FastHashMap<String, u32>,
+    sync_scope_names: Vec<String>,
+    sync_scope_ids: FastHashMap<String, u64>,
+    comdat_ids: Vec<u64>,
+    function_attr_lists: FastHashMap<FuncId, u32>,
+    function_aligns: FastHashMap<FuncId, u64>,
+    call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     paramattr_groups: Vec<(u32, Vec<Attribute>)>,
-    paramattr_group_ids: HashMap<(u32, Vec<Attribute>), u64>,
+    paramattr_group_ids: FastHashMap<(u32, Vec<Attribute>), u64>,
     paramattr_lists: Vec<Vec<u64>>,
-    paramattr_list_ids: HashMap<Vec<u64>, u32>,
-    local_values: HashMap<LocalId, u32>,
+    paramattr_list_ids: FastHashMap<Vec<u64>, u32>,
+    local_values: Vec<u32>,
     llvm19_compat: bool,
     #[cfg(test)]
     split_attr_slots: bool,
 }
 
 impl<'a> Writer<'a> {
-    fn new(module: &'a Module, llvm19_compat: bool) -> Self {
-        let mut type_ids = HashMap::new();
-        for (index, (id, _)) in module.types.iter().enumerate() {
-            type_ids.insert(id, index as u32);
+    fn new(module: &'a mut Module, llvm19_compat: bool) -> Self {
+        let type_order = enumerate_type_order(module);
+        let mut type_ids = vec![u32::MAX; module.types.len()];
+        for (index, id) in type_order.iter().enumerate() {
+            type_ids[*id as usize] = index as u32;
         }
-        let mut globals = HashMap::new();
-        for id in module.ordered_globals() {
-            let index = globals.len() as u32;
-            globals.insert(id, index);
+        let global_ids: Vec<GlobalId> = module.ordered_globals().into_iter().collect();
+        let function_ids: Vec<FuncId> = module.ordered_functions().into_iter().collect();
+        let alias_ids: Vec<GlobalId> = module.ordered_aliases().into_iter().collect();
+        let ifunc_ids: Vec<GlobalId> = module.ordered_ifuncs().into_iter().collect();
+        let used_comdats = module.used_comdats();
+        let mut comdat_ids = vec![0u64; module.comdats.len()];
+        for (index, id) in used_comdats.iter().enumerate() {
+            comdat_ids[*id as usize - 1] = index as u64 + 1;
         }
-        let mut functions = HashMap::new();
-        for id in module.ordered_functions() {
-            let index = functions.len() as u32;
-            functions.insert(id, globals.len() as u32 + index);
+        let mut globals = vec![u32::MAX; module.globals.len()];
+        for (index, id) in global_ids.iter().enumerate() {
+            globals[id.index()] = index as u32;
+        }
+        let function_base = global_ids.len() as u32;
+        let mut functions = vec![u32::MAX; module.functions.len()];
+        for (index, id) in function_ids.iter().enumerate() {
+            functions[id.index()] = function_base + index as u32;
+        }
+        let alias_base = function_base + function_ids.len() as u32;
+        for (index, id) in alias_ids.iter().enumerate() {
+            globals[id.index()] = alias_base + index as u32;
+        }
+        let ifunc_base = alias_base + alias_ids.len() as u32;
+        for (index, id) in ifunc_ids.iter().enumerate() {
+            globals[id.index()] = ifunc_base + index as u32;
         }
         let mut constants = Vec::new();
         for (id, constant) in module.constants.iter() {
@@ -178,10 +315,10 @@ impl<'a> Writer<'a> {
                 constants.push(id);
             }
         }
-        let mut const_ids = HashMap::new();
-        let base_const = globals.len() as u32 + functions.len() as u32;
+        let base_const = ifunc_base + ifunc_ids.len() as u32;
+        let mut const_ids = vec![u32::MAX; module.constants.len()];
         for (index, id) in constants.iter().enumerate() {
-            const_ids.insert(*id, base_const + index as u32);
+            const_ids[id.index()] = base_const + index as u32;
         }
         let base_local = base_const + constants.len() as u32;
         let i32_ty = module.types.iter().find_map(|(id, ty)| match ty {
@@ -195,7 +332,101 @@ impl<'a> Writer<'a> {
                 .find(|(_, constant)| constant.ty == ty && constant.kind == ConstKind::Int(1))
                 .map(|(id, _)| id)
         });
-        let mut writer = Self {
+        let token_ty = module.types.iter().find_map(|(id, ty)| match ty {
+            Type::Token => Some(id),
+            _ => None,
+        });
+        let token_none = token_ty.and_then(|ty| {
+            module
+                .constants
+                .iter()
+                .find(|(_, constant)| constant.ty == ty && constant.kind == ConstKind::Null)
+                .map(|(id, _)| id)
+        });
+        let mut strtab = Vec::new();
+        let mut str_offsets = FastHashMap::default();
+        for id in &used_comdats {
+            if let Some(comdat) = module.comdat_at(*id) {
+                intern_string(&mut strtab, &mut str_offsets, module.name(comdat.name));
+            }
+        }
+        for id in module.ordered_globals() {
+            let global = &module.globals[id];
+            if !module.is_unnamed_global(id) {
+                intern_string(&mut strtab, &mut str_offsets, module.name(global.name));
+            }
+        }
+        for id in module.ordered_functions() {
+            let function = &module.functions[id];
+            if !module.is_unnamed_function(id) {
+                intern_string(&mut strtab, &mut str_offsets, module.name(function.name));
+            }
+        }
+        for id in module.ordered_aliases() {
+            let alias = &module.globals[id];
+            if !module.is_unnamed_global(id) {
+                intern_string(&mut strtab, &mut str_offsets, module.name(alias.name));
+            }
+        }
+        for id in module.ordered_ifuncs() {
+            let ifunc = &module.globals[id];
+            if !module.is_unnamed_global(id) {
+                intern_string(&mut strtab, &mut str_offsets, module.name(ifunc.name));
+            }
+        }
+        let mut sections = Vec::new();
+        let mut section_ids = FastHashMap::default();
+        for id in module.ordered_globals() {
+            let global = &module.globals[id];
+            if let Some(section) = &global.section {
+                intern_section(&mut sections, &mut section_ids, section);
+            }
+        }
+        for id in module.ordered_functions() {
+            let function = &module.functions[id];
+            if let Some(section) = &function.section {
+                intern_section(&mut sections, &mut section_ids, section);
+            }
+        }
+        let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
+        let mut operand_bundle_tags = Vec::new();
+        let mut operand_bundle_ids = FastHashMap::default();
+        for function_id in &function_ids {
+            for (_, inst) in module.functions[*function_id].insts.iter() {
+                let data = match &inst.kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => Some(&**data),
+                    _ => None,
+                };
+                let Some(data) = data else {
+                    continue;
+                };
+                for bundle in &data.operand_bundles {
+                    if !operand_bundle_ids.contains_key(&bundle.tag) {
+                        let id = operand_bundle_tags.len() as u32;
+                        operand_bundle_tags.push(bundle.tag.clone());
+                        operand_bundle_ids.insert(bundle.tag.clone(), id);
+                    }
+                }
+            }
+            for (_, inst) in module.functions[*function_id].insts.iter() {
+                for_each_sync_scope(&inst.kind, &mut |syncscope| {
+                    if let llvm_rust_ir::SyncScope::Custom(index) = syncscope
+                        && let Some(name) = module.sync_scope_name(*index)
+                        && !sync_scope_names.iter().any(|existing| existing == name)
+                    {
+                        sync_scope_names.push(name.to_string());
+                    }
+                });
+            }
+        }
+        let sync_scope_ids: FastHashMap<String, u64> = sync_scope_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.clone(), index as u64))
+            .collect();
+        Self {
             module,
             stream: BitWriter::new(),
             type_ids,
@@ -204,63 +435,33 @@ impl<'a> Writer<'a> {
             globals,
             functions,
             base_local,
-            strtab: Vec::new(),
-            str_offsets: HashMap::new(),
+            strtab,
+            str_offsets,
             i32_one,
-            sections: Vec::new(),
-            section_ids: HashMap::new(),
-            function_attr_lists: HashMap::new(),
-            function_aligns: HashMap::new(),
-            call_attr_lists: HashMap::new(),
+            token_none,
+            sections,
+            section_ids,
+            operand_bundle_tags,
+            operand_bundle_ids,
+            sync_scope_names,
+            sync_scope_ids,
+            comdat_ids,
+            function_attr_lists: FastHashMap::default(),
+            function_aligns: FastHashMap::default(),
+            call_attr_lists: FastHashMap::default(),
             paramattr_groups: Vec::new(),
-            paramattr_group_ids: HashMap::new(),
+            paramattr_group_ids: FastHashMap::default(),
             paramattr_lists: Vec::new(),
-            paramattr_list_ids: HashMap::new(),
-            local_values: HashMap::new(),
+            paramattr_list_ids: FastHashMap::default(),
+            local_values: Vec::new(),
             llvm19_compat,
             #[cfg(test)]
             split_attr_slots: false,
-        };
-        for id in module.ordered_globals() {
-            let global = &module.globals[id];
-            if !module.is_unnamed_global(id) {
-                writer.add_string(module.name(global.name));
-            }
         }
-        for id in module.ordered_functions() {
-            let function = &module.functions[id];
-            if !module.is_unnamed_function(id) {
-                writer.add_string(module.name(function.name));
-            }
-        }
-        for id in module.ordered_globals() {
-            let global = &module.globals[id];
-            if let Some(section) = &global.section {
-                writer.section_id(section);
-            }
-        }
-        writer
-    }
-
-    fn section_id(&mut self, section: &str) -> u32 {
-        if let Some(id) = self.section_ids.get(section) {
-            return *id;
-        }
-        let id = self.sections.len() as u32 + 1;
-        self.sections.push(section.to_string());
-        self.section_ids.insert(section.to_string(), id);
-        id
     }
 
     fn add_string(&mut self, text: &str) -> u32 {
-        if let Some(offset) = self.str_offsets.get(text) {
-            return *offset;
-        }
-        let offset = self.strtab.len() as u32;
-        self.strtab.extend_from_slice(text.as_bytes());
-        self.strtab.push(0);
-        self.str_offsets.insert(text.to_string(), offset);
-        offset
+        intern_string(&mut self.strtab, &mut self.str_offsets, text)
     }
 
     fn write(&mut self) -> Result<()> {
@@ -281,10 +482,19 @@ impl<'a> Writer<'a> {
             let operands: Vec<u64> = filename.bytes().map(|b| b as u64).collect();
             self.stream.emit_record(MODULE_SOURCE_FILENAME, &operands);
         }
+        for text in &self.module.module_asm {
+            let operands: Vec<u64> = text.bytes().map(|b| b as u64).collect();
+            self.stream.emit_record(MODULE_ASM, &operands);
+        }
         self.write_sections();
+        self.write_gc_names();
+        self.write_comdats();
         self.write_globals()?;
         self.write_functions()?;
+        self.write_aliases()?;
         self.write_constants()?;
+        self.write_operand_bundle_tags();
+        self.write_sync_scope_names();
         self.write_bodies()?;
         self.stream.exit_block();
         self.write_strtab();
@@ -306,17 +516,70 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn write_gc_names(&mut self) {
+        let mut seen: Vec<String> = Vec::new();
+        for id in self.module.ordered_functions() {
+            if let Some(gc) = &self.module.functions[id].gc
+                && !seen.contains(gc)
+            {
+                seen.push(gc.clone());
+                let operands: Vec<u64> = gc.bytes().map(|b| b as u64).collect();
+                self.stream.emit_record(MODULE_GCNAME, &operands);
+            }
+        }
+    }
+
+    fn gc_index(&self, gc: &str) -> u64 {
+        let mut seen: Vec<&str> = Vec::new();
+        for id in self.module.ordered_functions() {
+            if let Some(name) = &self.module.functions[id].gc
+                && !seen.contains(&name.as_str())
+            {
+                seen.push(name);
+            }
+        }
+        seen.iter()
+            .position(|name| *name == gc)
+            .map(|index| index as u64 + 1)
+            .unwrap_or(0)
+    }
+
+    fn write_comdats(&mut self) {
+        let used = self.module.used_comdats();
+        for id in used {
+            let Some(comdat) = self.module.comdat_at(id) else {
+                continue;
+            };
+            let name = self.module.name(comdat.name).to_string();
+            let selection = comdat.selection;
+            let offset = self.add_string(&name) as u64;
+            self.stream.emit_record(
+                MODULE_COMDAT,
+                &[offset, name.len() as u64, selection.bitcode_code()],
+            );
+        }
+    }
+
+    fn comdat_bitcode_id(&self, comdat: Option<Symbol>) -> u64 {
+        let Some(name) = comdat else {
+            return 0;
+        };
+        let Some(id) = self.module.comdat_id(name) else {
+            return 0;
+        };
+        self.comdat_ids.get(id as usize - 1).copied().unwrap_or(0)
+    }
+
     fn write_types(&mut self) -> Result<()> {
         self.stream.enter_subblock(TYPE_BLOCK, 4);
-        self.stream
-            .emit_record(TYPE_NUMENTRY, &[self.type_ids.len() as u64]);
-        let types: Vec<(TypeId, Type)> = self
-            .module
-            .types
+        let count = self
+            .type_ids
             .iter()
-            .map(|(id, ty)| (id, ty.clone()))
-            .collect();
-        for (id, ty) in types {
+            .filter(|index| **index != u32::MAX)
+            .count();
+        self.stream.emit_record(TYPE_NUMENTRY, &[count as u64]);
+        for id in enumerate_type_order(self.module) {
+            let ty = self.module.types.get(id).clone();
             self.write_type(id, &ty)?;
         }
         self.stream.exit_block();
@@ -328,6 +591,7 @@ impl<'a> Writer<'a> {
             Type::Void => self.stream.emit_record(TYPE_VOID, &[]),
             Type::Label => self.stream.emit_record(TYPE_LABEL, &[]),
             Type::Token => self.stream.emit_record(TYPE_TOKEN, &[]),
+            Type::X86Mmx => self.stream.emit_record(TYPE_X86_MMX, &[]),
             Type::Metadata => self.stream.emit_record(TYPE_METADATA, &[]),
             Type::Opaque => self.stream.emit_record(TYPE_OPAQUE, &[0]),
             Type::Int(bits) => self.stream.emit_record(TYPE_INTEGER, &[*bits as u64]),
@@ -343,8 +607,9 @@ impl<'a> Writer<'a> {
                 };
                 self.stream.emit_record(code, &[]);
             }
-            Type::Pointer => {
-                self.stream.emit_record(TYPE_OPAQUE_POINTER, &[0]);
+            Type::Pointer(addrspace) => {
+                self.stream
+                    .emit_record(TYPE_OPAQUE_POINTER, &[u64::from(*addrspace)]);
             }
             Type::Array { elem, len } => {
                 let elem = self.type_index(*elem)?;
@@ -361,6 +626,16 @@ impl<'a> Writer<'a> {
                     operands.push(1);
                 }
                 self.stream.emit_record(TYPE_VECTOR, &operands);
+            }
+            Type::Target { name, types, ints } => {
+                let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
+                self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
+                let mut operands = vec![types.len() as u64];
+                for ty in types {
+                    operands.push(self.type_index(*ty)? as u64);
+                }
+                operands.extend(ints.iter().map(|value| u64::from(*value)));
+                self.stream.emit_record(TYPE_TARGET_TYPE, &operands);
             }
             Type::Struct {
                 fields,
@@ -404,80 +679,28 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn take_function(&mut self, id: FuncId) -> Function {
+        let name = self.module.functions[id].name;
+        std::mem::replace(
+            &mut self.module.functions[id],
+            Function::new(name, llvm_rust_ir::ty::INVALID_TYPE),
+        )
+    }
+
     fn write_attributes(&mut self) -> Result<()> {
-        let functions: Vec<(FuncId, Function)> = self
-            .module
-            .functions
-            .iter()
-            .map(|(id, function)| (id, function.clone()))
-            .collect();
-        for (function_id, function) in &functions {
-            if !self.module.types.is_valid(function.ty) {
+        let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        for function_id in functions {
+            if !self
+                .module
+                .types
+                .is_valid(self.module.functions[function_id].ty)
+            {
                 continue;
             }
-            let mut entries = Vec::new();
-            let ret_attrs = expand_attributes(self.module, &function.ret_attrs)?;
-            if !ret_attrs.is_empty() {
-                entries.push((0, ret_attrs));
-            }
-            for (index, param) in function.params.iter().enumerate() {
-                let attrs = expand_attributes(self.module, &param.attrs)?;
-                if !attrs.is_empty() {
-                    entries.push((index as u32 + 1, attrs));
-                }
-            }
-            let mut function_attrs =
-                expand_function_attributes(self.module, &function.attrs, !self.llvm19_compat)?;
-            let mut function_align = None;
-            function_attrs.retain(|attr| {
-                if let Some(value) = parse_align_attribute(&attr.0) {
-                    function_align = Some(value);
-                    false
-                } else {
-                    true
-                }
-            });
-            if let Some(value) = function_align {
-                self.function_aligns.insert(*function_id, value);
-            }
-            if !function_attrs.is_empty() {
-                entries.push((function_attr_index(), function_attrs));
-            }
-            let list = self.add_attr_list(entries);
-            if list != 0 {
-                self.function_attr_lists.insert(*function_id, list);
-            }
-
-            for (inst_id, inst) in function.insts.iter() {
-                let InstKind::Call {
-                    ret_attrs,
-                    attrs,
-                    arg_attrs,
-                    ..
-                } = &inst.kind
-                else {
-                    continue;
-                };
-                let mut entries = Vec::new();
-                let ret_attrs = expand_attributes(self.module, ret_attrs)?;
-                if !ret_attrs.is_empty() {
-                    entries.push((0, ret_attrs));
-                }
-                for (index, attrs) in arg_attrs.iter().enumerate() {
-                    let attrs = expand_attributes(self.module, attrs)?;
-                    if !attrs.is_empty() {
-                        entries.push((index as u32 + 1, attrs));
-                    }
-                }
-                let attrs = expand_function_attributes(self.module, attrs, !self.llvm19_compat)?;
-                if !attrs.is_empty() {
-                    entries.push((function_attr_index(), attrs));
-                }
-                let list = self.add_attr_list(entries);
-                if list != 0 {
-                    self.call_attr_lists.insert((*function_id, inst_id), list);
-                }
-            }
+            let function = self.take_function(function_id);
+            let result = self.write_attributes_for_function(function_id, &function);
+            self.module.functions[function_id] = function;
+            result?;
         }
 
         if self.paramattr_groups.is_empty() {
@@ -598,6 +821,77 @@ impl<'a> Writer<'a> {
         id
     }
 
+    fn write_attributes_for_function(
+        &mut self,
+        function_id: FuncId,
+        function: &Function,
+    ) -> Result<()> {
+        if !self.module.types.is_valid(function.ty) {
+            return Ok(());
+        }
+        let mut entries = Vec::new();
+        let ret_attrs = expand_attributes(self.module, &function.ret_attrs)?;
+        if !ret_attrs.is_empty() {
+            entries.push((0, ret_attrs));
+        }
+        for (index, param) in function.params.iter().enumerate() {
+            let attrs = expand_attributes(self.module, &param.attrs)?;
+            if !attrs.is_empty() {
+                entries.push((index as u32 + 1, attrs));
+            }
+        }
+        let mut function_attrs =
+            expand_function_attributes(self.module, &function.attrs, !self.llvm19_compat)?;
+        let mut function_align = None;
+        function_attrs.retain(|attr| {
+            if let Some(value) = parse_align_attribute(&attr.0) {
+                function_align = Some(value);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(value) = function_align {
+            self.function_aligns.insert(function_id, value);
+        }
+        if !function_attrs.is_empty() {
+            entries.push((function_attr_index(), function_attrs));
+        }
+        let list = self.add_attr_list(entries);
+        if list != 0 {
+            self.function_attr_lists.insert(function_id, list);
+        }
+
+        for (inst_id, inst) in function.insts.iter() {
+            let (ret_attrs, attrs, arg_attrs) = match &inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::CallBr { data, .. }
+                | InstKind::Invoke { data, .. } => (&data.ret_attrs, &data.attrs, &data.arg_attrs),
+                _ => continue,
+            };
+            let mut entries = Vec::new();
+            let ret_attrs = expand_attributes(self.module, ret_attrs)?;
+            if !ret_attrs.is_empty() {
+                entries.push((0, ret_attrs));
+            }
+            for (index, attrs) in arg_attrs.iter().enumerate() {
+                let attrs = expand_attributes(self.module, attrs)?;
+                if !attrs.is_empty() {
+                    entries.push((index as u32 + 1, attrs));
+                }
+            }
+            let attrs = expand_function_attributes(self.module, attrs, !self.llvm19_compat)?;
+            if !attrs.is_empty() {
+                entries.push((function_attr_index(), attrs));
+            }
+            let list = self.add_attr_list(entries);
+            if list != 0 {
+                self.call_attr_lists.insert((function_id, inst_id), list);
+            }
+        }
+        Ok(())
+    }
+
     fn write_globals(&mut self) -> Result<()> {
         let globals: Vec<(GlobalId, llvm_rust_ir::Global)> = self
             .module
@@ -606,14 +900,14 @@ impl<'a> Writer<'a> {
             .map(|id| (id, self.module.globals[id].clone()))
             .collect();
         for (global_id, global) in globals {
-            let name = self.module.name(global.name);
+            let name = self.module.name(global.name).to_string();
             let (name_offset, name_len) = if self.module.is_unnamed_global(global_id) {
                 (0, 0)
             } else {
-                (self.add_string(name) as u64, name.len() as u64)
+                (self.add_string(&name) as u64, name.len() as u64)
             };
             let type_id = self.type_index(global.ty)? as u64;
-            let flags = 2 | global.is_const as u64;
+            let flags = 2 | global.is_const as u64 | (u64::from(global.addrspace) << 2);
             let init = match global.init {
                 Some(id) => self.const_value_id(id)? as u64 + 1,
                 None => 0,
@@ -634,9 +928,9 @@ impl<'a> Writer<'a> {
                 visibility_code(global.visibility) as u64,
                 global.tls_model.bitcode_code(),
                 unnamed_addr_code(global.unnamed_addr, global.local_unnamed_addr),
+                global.externally_initialized as u64,
                 0,
-                0,
-                0,
+                self.comdat_bitcode_id(global.comdat),
                 0,
                 global.dso_local as u64,
                 0,
@@ -649,56 +943,209 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn write_functions(&mut self) -> Result<()> {
-        let functions: Vec<(FuncId, Function)> = self
+    fn write_aliases(&mut self) -> Result<()> {
+        let ids = self
             .module
-            .ordered_functions()
+            .ordered_aliases()
             .into_iter()
-            .map(|id| (id, self.module.functions[id].clone()))
-            .collect();
-        for (function_id, function) in functions {
-            let name = self.module.name(function.name);
-            let (name_offset, name_len) = if self.module.is_unnamed_function(function_id) {
+            .chain(self.module.ordered_ifuncs());
+        for alias_id in ids {
+            let alias = self.module.globals[alias_id].clone();
+            let name = self.module.name(alias.name).to_string();
+            let (name_offset, name_len) = if self.module.is_unnamed_global(alias_id) {
                 (0, 0)
             } else {
-                (self.add_string(name) as u64, name.len() as u64)
+                (self.add_string(&name) as u64, name.len() as u64)
             };
-            let type_id = self.type_index(function.ty)? as u64;
-            let attr_list = self
-                .function_attr_lists
-                .get(&function_id)
-                .copied()
-                .unwrap_or(0) as u64;
-            let operands = vec![
+            let type_id = self.type_index(alias.ty)? as u64;
+            let aliasee = match alias.init {
+                Some(init) => self.const_value_id(init)? as u64,
+                None => return Err(Error::bitcode("alias is missing its target")),
+            };
+            let aliasee_addrspace = match self
+                .module
+                .types
+                .get(self.module.constant(alias.init.unwrap()).ty)
+            {
+                llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
+                _ => alias.addrspace,
+            };
+            let ifunc = alias.kind == GlobalKind::IFunc;
+            let mut operands = vec![
                 name_offset,
                 name_len,
                 type_id,
-                0,
-                function.is_declaration as u64,
-                linkage_code(function.linkage) as u64,
-                attr_list,
-                encode_align(
-                    self.function_aligns
-                        .get(&function_id)
-                        .copied()
-                        .or(function.align),
-                ) as u64,
-                0,
-                visibility_code(function.visibility) as u64,
-                0,
-                unnamed_addr_code(function.unnamed_addr, function.local_unnamed_addr),
-                0,
-                0,
-                0,
-                0,
-                0,
-                function.dso_local as u64,
-                0,
-                0,
-                0,
-                0,
+                u64::from(aliasee_addrspace),
+                aliasee,
+                linkage_code(alias.linkage) as u64,
+                visibility_code(alias.visibility) as u64,
             ];
-            self.stream.emit_record(MODULE_FUNCTION, &operands);
+            if ifunc {
+                operands.push(alias.dso_local as u64);
+                operands.extend([0, 0]);
+            } else {
+                operands.extend([
+                    0,
+                    alias.tls_model.bitcode_code(),
+                    unnamed_addr_code(alias.unnamed_addr, alias.local_unnamed_addr),
+                    alias.dso_local as u64,
+                    0,
+                    0,
+                ]);
+            }
+            let code = if ifunc { MODULE_IFUNC } else { MODULE_ALIAS };
+            self.stream.emit_record(code, &operands);
+        }
+        Ok(())
+    }
+
+    fn write_functions(&mut self) -> Result<()> {
+        for function_id in self.module.ordered_functions() {
+            let gc_id = self.module.functions[function_id]
+                .gc
+                .as_deref()
+                .map(|gc| self.gc_index(gc))
+                .unwrap_or(0);
+            let function = self.take_function(function_id);
+            let result = self.write_function_record(function_id, &function, gc_id);
+            self.module.functions[function_id] = function;
+            result?;
+        }
+        Ok(())
+    }
+
+    fn write_function_record(
+        &mut self,
+        function_id: FuncId,
+        function: &Function,
+        gc_id: u64,
+    ) -> Result<()> {
+        let name = self.module.name(function.name).to_string();
+        let (name_offset, name_len) = if self.module.is_unnamed_function(function_id) {
+            (0, 0)
+        } else {
+            (self.add_string(&name) as u64, name.len() as u64)
+        };
+        let type_id = self.type_index(function.ty)? as u64;
+        let attr_list = self
+            .function_attr_lists
+            .get(&function_id)
+            .copied()
+            .unwrap_or(0) as u64;
+        let personality = match function.personality {
+            Some(personality) => self.operand_value_id(&personality)? as u64 + 1,
+            None => 0,
+        };
+        let prefix = match function.prefix {
+            Some(prefix) => self.operand_value_id(&prefix)? as u64 + 1,
+            None => 0,
+        };
+        let prologue = match function.prologue {
+            Some(prologue) => self.operand_value_id(&prologue)? as u64 + 1,
+            None => 0,
+        };
+        let section = match &function.section {
+            Some(section) => self
+                .section_ids
+                .get(section)
+                .copied()
+                .ok_or_else(|| Error::bitcode("function section was not interned"))?
+                as u64,
+            None => 0,
+        };
+        let gc = gc_id;
+        let operands = vec![
+            name_offset,
+            name_len,
+            type_id,
+            function.calling_conv as u64,
+            function.is_declaration as u64,
+            linkage_code(function.linkage) as u64,
+            attr_list,
+            encode_align(
+                self.function_aligns
+                    .get(&function_id)
+                    .copied()
+                    .or(function.align),
+            ) as u64,
+            section,
+            visibility_code(function.visibility) as u64,
+            gc,
+            unnamed_addr_code(function.unnamed_addr, function.local_unnamed_addr),
+            prologue,
+            0,
+            self.comdat_bitcode_id(function.comdat),
+            prefix,
+            personality,
+            function.dso_local as u64,
+            u64::from(function.addrspace),
+            0,
+            0,
+            0,
+        ];
+        self.stream.emit_record(MODULE_FUNCTION, &operands);
+        Ok(())
+    }
+
+    fn write_operand_bundle_tags(&mut self) {
+        if self.operand_bundle_tags.is_empty() {
+            return;
+        }
+        self.stream.enter_subblock(OPERAND_BUNDLE_TAGS_BLOCK, 3);
+        let tags = self.operand_bundle_tags.clone();
+        for tag in tags {
+            let operands: Vec<u64> = llvm_rust_ir::encode_name_bytes(&tag)
+                .into_iter()
+                .map(u64::from)
+                .collect();
+            self.stream.emit_record(OPERAND_BUNDLE_TAG, &operands);
+        }
+        self.stream.exit_block();
+    }
+
+    fn write_sync_scope_names(&mut self) {
+        self.stream.enter_subblock(SYNC_SCOPE_NAMES_BLOCK, 2);
+        let names = self.sync_scope_names.clone();
+        for name in names {
+            let operands: Vec<u64> = llvm_rust_ir::encode_name_bytes(&name)
+                .into_iter()
+                .map(u64::from)
+                .collect();
+            self.stream.emit_record(SYNC_SCOPE_NAME, &operands);
+        }
+        self.stream.exit_block();
+    }
+
+    fn syncscope_code(&self, syncscope: &llvm_rust_ir::SyncScope) -> Result<u64> {
+        if let Some(code) = syncscope.builtin_code() {
+            return Ok(code);
+        }
+        let llvm_rust_ir::SyncScope::Custom(index) = syncscope else {
+            unreachable!("built-in sync scopes return above");
+        };
+        let name = self
+            .module
+            .sync_scope_name(*index)
+            .ok_or_else(|| Error::bitcode("sync scope index is out of range"))?;
+        self.sync_scope_ids
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::bitcode("sync scope name was not interned"))
+    }
+
+    fn write_operand_bundles(&mut self, data: &CallData, inst_id: u32) -> Result<()> {
+        for bundle in &data.operand_bundles {
+            let tag = self
+                .operand_bundle_ids
+                .get(&bundle.tag)
+                .copied()
+                .ok_or_else(|| Error::bitcode("operand bundle tag was not interned"))?;
+            let mut operands = Operands::new();
+            operands.push(u64::from(tag));
+            for input in &bundle.inputs {
+                self.push_value_and_type(&mut operands, input, inst_id)?;
+            }
+            self.stream.emit_record(FUNC_INST_OPERAND_BUNDLE, &operands);
         }
         Ok(())
     }
@@ -726,6 +1173,10 @@ impl<'a> Writer<'a> {
                 ConstKind::Int(value) => {
                     let bits = self.module.types.get(constant.ty).int_bits().unwrap_or(64);
                     if bits > 128 {
+                        if value == 0 {
+                            self.stream.emit_record(CST_NULL, &[]);
+                            continue;
+                        }
                         return Err(Error::bitcode(format!(
                             "integer constants wider than 128 bits are not supported (i{bits})"
                         )));
@@ -748,10 +1199,149 @@ impl<'a> Writer<'a> {
                     let words = self.float_words(constant.ty, bits)?;
                     self.stream.emit_record(CST_FLOAT, &words);
                 }
+                ConstKind::Float128(bits) => {
+                    let words = self.float128_words(constant.ty, bits)?;
+                    self.stream.emit_record(CST_FLOAT, &words);
+                }
                 ConstKind::MetadataString(_) => {
                     return Err(Error::bitcode(
                         "metadata strings are not supported in bitcode yet",
                     ));
+                }
+                ConstKind::Expr(expr) => match expr {
+                    ConstExpr::Gep {
+                        flags,
+                        inrange,
+                        source_ty,
+                        ptr,
+                        indices,
+                    } => {
+                        let mut operands = vec![self.type_index(source_ty)? as u64];
+                        if let Some((lower, upper)) = inrange {
+                            operands.push(u64::from(flags));
+                            operands.push(64);
+                            operands.push(encode_signed(lower as i64));
+                            operands.push(encode_signed(upper as i64));
+                        } else {
+                            operands.push(u64::from(flags));
+                        }
+                        operands.push(self.type_index(ptr.ty)? as u64);
+                        operands.push(self.operand_value_id(&ptr)? as u64);
+                        for index in indices {
+                            operands.push(self.type_index(index.ty)? as u64);
+                            operands.push(self.operand_value_id(&index.value)? as u64);
+                        }
+                        let code = if inrange.is_some() {
+                            CST_CE_GEP_WITH_INRANGE
+                        } else {
+                            CST_CE_GEP
+                        };
+                        self.stream.emit_record(code, &operands);
+                    }
+                    ConstExpr::Cast { op, value } => {
+                        let operands = [
+                            encode_cast_op(op),
+                            self.type_index(value.ty)? as u64,
+                            self.operand_value_id(&value)? as u64,
+                        ];
+                        self.stream.emit_record(CST_CE_CAST, &operands);
+                    }
+                    ConstExpr::DsoLocalEquivalent { value } => {
+                        let operands = [
+                            self.type_index(value.ty)? as u64,
+                            self.operand_value_id(&value)? as u64,
+                        ];
+                        self.stream.emit_record(CST_DSO_LOCAL_EQUIVALENT, &operands);
+                    }
+                    ConstExpr::Binary {
+                        op,
+                        lhs,
+                        rhs,
+                        flags,
+                    } => {
+                        let mut operands = vec![
+                            binop_code(op) as u64,
+                            self.operand_value_id(&lhs)? as u64,
+                            self.operand_value_id(&rhs)? as u64,
+                        ];
+                        if flags != 0 {
+                            operands.push(u64::from(flags));
+                        }
+                        self.stream.emit_record(CST_CE_BINOP, &operands);
+                    }
+                    ConstExpr::InsertElement {
+                        vector,
+                        value,
+                        index,
+                    } => {
+                        let operands = [
+                            self.operand_value_id(&vector)? as u64,
+                            self.operand_value_id(&value)? as u64,
+                            self.operand_value_id(&index)? as u64,
+                        ];
+                        self.stream.emit_record(CST_CE_INSERTELT, &operands);
+                    }
+                    ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+                        let operands = [
+                            self.operand_value_id(&lhs)? as u64,
+                            self.operand_value_id(&rhs)? as u64,
+                            self.operand_value_id(&mask)? as u64,
+                        ];
+                        self.stream.emit_record(CST_CE_SHUFFLEVEC, &operands);
+                    }
+                    ConstExpr::Ptrauth { operands } => {
+                        let mut values = Vec::with_capacity(operands.len());
+                        for operand in operands {
+                            values.push(self.operand_value_id(&operand)? as u64);
+                        }
+                        self.stream.emit_record(CST_PTRAUTH, &values);
+                    }
+                },
+                ConstKind::BlockAddress { function, block } => {
+                    let function_ref = self
+                        .module
+                        .functions
+                        .try_get(function)
+                        .ok_or_else(|| Error::bitcode("unknown blockaddress function"))?;
+                    let function_ty = function_ref.ty;
+                    let block_id = function_ref
+                        .block_named(block)
+                        .ok_or_else(|| Error::bitcode("unknown blockaddress block"))?;
+                    let block_index = block_index(function_ref, block_id)?;
+                    let function_value = self
+                        .functions
+                        .get(function.index())
+                        .copied()
+                        .filter(|index| *index != u32::MAX)
+                        .ok_or_else(|| Error::bitcode("unknown blockaddress function value"))?;
+                    let operands = [
+                        self.type_index(function_ty)? as u64,
+                        function_value as u64,
+                        block_index as u64,
+                    ];
+                    self.stream.emit_record(CST_BLOCKADDRESS, &operands);
+                }
+                ConstKind::InlineAsm {
+                    fn_ty,
+                    asm,
+                    constraints,
+                    sideeffect,
+                    alignstack,
+                    inteldialect,
+                    unwind,
+                } => {
+                    let flags = sideeffect as u64
+                        | (alignstack as u64) << 1
+                        | (inteldialect as u64) << 2
+                        | (unwind as u64) << 3;
+                    let mut operands = Vec::with_capacity(3 + asm.len() + 1 + constraints.len());
+                    operands.push(self.type_index(fn_ty)? as u64);
+                    operands.push(flags);
+                    operands.push(asm.len() as u64);
+                    operands.extend(asm.iter().map(|byte| *byte as u64));
+                    operands.push(constraints.len() as u64);
+                    operands.extend(constraints.iter().map(|byte| *byte as u64));
+                    self.stream.emit_record(CST_INLINEASM, &operands);
                 }
                 ConstKind::String(bytes) => {
                     let operands: Vec<u64> = bytes.iter().map(|b| *b as u64).collect();
@@ -788,18 +1378,30 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn float128_words(&self, ty: TypeId, bits: u128) -> Result<Vec<u64>> {
+        match self.module.types.get(ty) {
+            Type::Float(llvm_rust_ir::FloatKind::Fp128)
+            | Type::Float(llvm_rust_ir::FloatKind::PpcFp128) => {
+                Ok(vec![(bits >> 64) as u64, bits as u64])
+            }
+            Type::Float(llvm_rust_ir::FloatKind::X86Fp80) => {
+                let low = bits as u64;
+                let high = ((bits >> 64) & 0xffff) as u64;
+                Ok(vec![(high << 48) | (low >> 16), low & 0xffff])
+            }
+            _ => Err(Error::bitcode("wide float constant with a non-wide type")),
+        }
+    }
+
     fn write_bodies(&mut self) -> Result<()> {
-        let functions: Vec<(FuncId, Function)> = self
-            .module
-            .ordered_functions()
-            .into_iter()
-            .map(|id| (id, self.module.functions[id].clone()))
-            .collect();
-        for (function_id, function) in functions {
-            if function.is_declaration {
+        for function_id in self.module.ordered_functions() {
+            if self.module.functions[function_id].is_declaration {
                 continue;
             }
-            self.write_body(function_id, &function)?;
+            let function = self.take_function(function_id);
+            let result = self.write_body(function_id, &function);
+            self.module.functions[function_id] = function;
+            result?;
         }
         Ok(())
     }
@@ -809,17 +1411,16 @@ impl<'a> Writer<'a> {
         self.stream
             .emit_record(FUNC_DECLAREBLOCKS, &[function.blocks.len() as u64]);
         self.local_values.clear();
+        self.local_values.resize(function.locals.len(), u32::MAX);
         let mut next_local = function.params.len() as u32;
         for index in 0..function.params.len() {
-            self.local_values
-                .insert(index as LocalId, self.base_local + index as u32);
+            self.local_values[index] = self.base_local + index as u32;
         }
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
                 if let Some(local) = inst.result {
-                    self.local_values
-                        .insert(local, self.base_local + next_local);
+                    self.local_values[local as usize] = self.base_local + next_local;
                     next_local += 1;
                 }
             }
@@ -844,7 +1445,7 @@ impl<'a> Writer<'a> {
         let has_names = function.locals.iter().any(|local| local.name.is_some())
             || function
                 .blocks_in_order()
-                .any(|(_, block)| block.name.is_some());
+                .any(|(_, block)| block.name.is_some() && !block.name_is_slot);
         if !has_names {
             return Ok(());
         }
@@ -856,22 +1457,25 @@ impl<'a> Writer<'a> {
                 }
                 let value = self
                     .local_values
-                    .get(&(local_id as LocalId))
+                    .get(local_id)
                     .copied()
+                    .filter(|value| *value != u32::MAX)
                     .ok_or_else(|| {
                         Error::bitcode("local value is missing from the bitcode value map")
                     })?;
-                let mut operands = vec![value as u64];
+                let mut operands = Operands::new();
+                operands.push(value as u64);
                 operands.extend(self.module.name(name).bytes().map(|b| b as u64));
                 self.stream.emit_record(VST_ENTRY, &operands);
             }
         }
         for (index, (_, block)) in function.blocks_in_order().enumerate() {
+            if block.name_is_slot {
+                continue;
+            }
             if let Some(name) = block.name {
-                if is_unnamed_slot(self.module.name(name)) {
-                    continue;
-                }
-                let mut operands = vec![index as u64];
+                let mut operands = Operands::new();
+                operands.push(index as u64);
                 operands.extend(self.module.name(name).bytes().map(|b| b as u64));
                 self.stream.emit_record(VST_BBENTRY, &operands);
             }
@@ -896,7 +1500,7 @@ impl<'a> Writer<'a> {
                 lhs,
                 rhs,
             } => {
-                let mut operands = Vec::new();
+                let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, lhs, inst_id)?;
                 self.push_value(&mut operands, rhs, inst_id)?;
                 operands.push(binop_code(*op) as u64);
@@ -907,7 +1511,7 @@ impl<'a> Writer<'a> {
                 self.stream.emit_record(FUNC_INST_BINOP, &operands);
             }
             InstKind::FNeg { flags, value } => {
-                let mut operands = Vec::new();
+                let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, value, inst_id)?;
                 operands.push(0);
                 let flags = fmf_bits(*flags);
@@ -917,7 +1521,7 @@ impl<'a> Writer<'a> {
                 self.stream.emit_record(FUNC_INST_UNOP, &operands);
             }
             InstKind::ICmp { pred, lhs, rhs } => {
-                let mut operands = Vec::new();
+                let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, lhs, inst_id)?;
                 self.push_value(&mut operands, rhs, inst_id)?;
                 operands.push(icmp_code(*pred) as u64);
@@ -929,7 +1533,7 @@ impl<'a> Writer<'a> {
                 lhs,
                 rhs,
             } => {
-                let mut operands = Vec::new();
+                let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, lhs, inst_id)?;
                 self.push_value(&mut operands, rhs, inst_id)?;
                 operands.push(fcmp_code(*pred) as u64);
@@ -943,6 +1547,8 @@ impl<'a> Writer<'a> {
                 elem_ty,
                 count,
                 align,
+                inalloca,
+                addrspace,
             } => {
                 let elem = self.type_index(*elem_ty)? as u64;
                 let (size_ty, size_value) = match count {
@@ -964,13 +1570,16 @@ impl<'a> Writer<'a> {
                     }
                 };
                 let align = encode_align(*align) as u64;
-                let packed = (align & 0x1f) | (1 << 6) | ((align >> 5) << 8);
-                let operands = vec![
-                    elem,
-                    self.type_index(size_ty)? as u64,
-                    size_value as u64,
-                    packed,
-                ];
+                let packed =
+                    (align & 0x1f) | ((*inalloca as u64) << 5) | (1 << 6) | ((align >> 5) << 8);
+                let mut operands = Operands::new();
+                operands.push(elem);
+                operands.push(self.type_index(size_ty)? as u64);
+                operands.push(size_value as u64);
+                operands.push(packed);
+                if *addrspace != self.module.alloca_address_space() {
+                    operands.push(u64::from(*addrspace));
+                }
                 self.stream.emit_record(FUNC_INST_ALLOCA, &operands);
             }
             InstKind::Load {
@@ -978,55 +1587,134 @@ impl<'a> Writer<'a> {
                 ptr,
                 align,
                 volatile,
+                ordering,
+                syncscope,
             } => {
-                let mut operands = Vec::new();
+                if ordering.is_atomic() && (align.is_none() || !ordering.is_load_valid()) {
+                    return Err(Error::bitcode("invalid atomic load"));
+                }
+                let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, ptr, inst_id)?;
                 operands.push(self.type_index(*ty)? as u64);
                 operands.push(encode_align(*align) as u64);
                 operands.push(*volatile as u64);
-                self.stream.emit_record(FUNC_INST_LOAD, &operands);
+                let code = if ordering.is_atomic() {
+                    operands.push(ordering.code());
+                    operands.push(self.syncscope_code(syncscope)?);
+                    FUNC_INST_LOADATOMIC
+                } else {
+                    FUNC_INST_LOAD
+                };
+                self.stream.emit_record(code, &operands);
             }
             InstKind::Store {
                 value,
                 ptr,
                 align,
                 volatile,
+                ordering,
+                syncscope,
             } => {
-                let mut operands = Vec::new();
+                if ordering.is_atomic() && (align.is_none() || !ordering.is_store_valid()) {
+                    return Err(Error::bitcode("invalid atomic store"));
+                }
+                let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, ptr, inst_id)?;
                 self.push_value_and_type(&mut operands, value, inst_id)?;
                 operands.push(encode_align(*align) as u64);
                 operands.push(*volatile as u64);
-                self.stream.emit_record(FUNC_INST_STORE, &operands);
+                let code = if ordering.is_atomic() {
+                    operands.push(ordering.code());
+                    operands.push(self.syncscope_code(syncscope)?);
+                    FUNC_INST_STOREATOMIC
+                } else {
+                    FUNC_INST_STORE
+                };
+                self.stream.emit_record(code, &operands);
+            }
+            InstKind::AtomicRmw {
+                op,
+                ptr,
+                value,
+                align,
+                volatile,
+                ordering,
+                syncscope,
+            } => {
+                if !ordering.is_rmw_valid() {
+                    return Err(Error::bitcode("invalid atomicrmw"));
+                }
+                let mut operands = Operands::new();
+                self.push_value_and_type(&mut operands, ptr, inst_id)?;
+                self.push_value_and_type(&mut operands, value, inst_id)?;
+                operands.push(op.code());
+                operands.push(*volatile as u64);
+                operands.push(ordering.code());
+                operands.push(self.syncscope_code(syncscope)?);
+                operands.push(encode_align(*align) as u64);
+                self.stream.emit_record(FUNC_INST_ATOMICRMW, &operands);
+            }
+            InstKind::CmpXchg { data } => {
+                let CmpXchgData {
+                    ptr,
+                    cmp,
+                    new,
+                    align,
+                    volatile,
+                    success,
+                    failure,
+                    syncscope,
+                    weak,
+                } = &**data;
+                if align.is_none()
+                    || !success.is_cmpxchg_success_valid()
+                    || !failure.is_cmpxchg_failure_valid()
+                {
+                    return Err(Error::bitcode("invalid cmpxchg"));
+                }
+                let mut operands = Operands::new();
+                self.push_value_and_type(&mut operands, ptr, inst_id)?;
+                self.push_value_and_type(&mut operands, cmp, inst_id)?;
+                self.push_value(&mut operands, new, inst_id)?;
+                operands.push(*volatile as u64);
+                operands.push(success.code());
+                operands.push(self.syncscope_code(syncscope)?);
+                operands.push(failure.code());
+                operands.push(*weak as u64);
+                operands.push(encode_align(*align) as u64);
+                self.stream.emit_record(FUNC_INST_CMPXCHG, &operands);
             }
             InstKind::Gep {
-                inbounds,
+                flags,
                 source_ty,
                 ptr,
                 indices,
             } => {
-                let mut operands = vec![*inbounds as u64, self.type_index(*source_ty)? as u64];
+                let mut operands = Operands::new();
+                operands.push(u64::from(*flags));
+                operands.push(self.type_index(*source_ty)? as u64);
                 self.push_value_and_type(&mut operands, ptr, inst_id)?;
                 for index in indices {
                     self.push_value_and_type(&mut operands, &index.value, inst_id)?;
                 }
                 self.stream.emit_record(FUNC_INST_GEP, &operands);
             }
-            InstKind::Call {
-                tail,
-                fn_ty,
-                callee,
-                args,
-                arg_attrs: _,
-                fastmath,
-                ..
-            } => {
+            InstKind::Call { tail, data } => {
+                let CallData {
+                    fn_ty,
+                    callee,
+                    args,
+                    fastmath,
+                    calling_conv,
+                    ..
+                } = &**data;
                 let attr_list = self
                     .call_attr_lists
                     .get(&(function_id, arena_id))
                     .copied()
                     .unwrap_or(0) as u64;
-                let mut operands = vec![attr_list];
+                let mut operands = Operands::new();
+                operands.push(attr_list);
                 let mut flags = match tail {
                     TailKind::None => 0,
                     TailKind::Tail => 1,
@@ -1034,6 +1722,7 @@ impl<'a> Writer<'a> {
                     TailKind::NoTail => 1 << 16,
                 };
                 flags |= 1 << 15;
+                flags |= u64::from(*calling_conv) << 1;
                 let fmf = fmf_bits(*fastmath);
                 if fmf != 0 {
                     flags |= 1 << 17;
@@ -1058,11 +1747,171 @@ impl<'a> Writer<'a> {
                         self.push_value_and_type(&mut operands, arg, inst_id)?;
                     }
                 }
+                self.write_operand_bundles(data, inst_id)?;
                 self.stream.emit_record(FUNC_INST_CALL, &operands);
+            }
+            InstKind::CallBr {
+                data,
+                default_dest,
+                indirect_dests,
+            } => {
+                let CallData {
+                    fn_ty,
+                    callee,
+                    args,
+                    calling_conv,
+                    ..
+                } = &**data;
+                let attr_list = self
+                    .call_attr_lists
+                    .get(&(function_id, arena_id))
+                    .copied()
+                    .unwrap_or(0) as u64;
+                let mut operands = Operands::new();
+                operands.push(attr_list);
+                operands.push((u64::from(*calling_conv) << 1) | (1 << 15));
+                operands.push(block_index(function, *default_dest)? as u64);
+                operands.push(indirect_dests.len() as u64);
+                for destination in indirect_dests {
+                    operands.push(block_index(function, *destination)? as u64);
+                }
+                operands.push(self.type_index(*fn_ty)? as u64);
+                self.push_value_and_type(&mut operands, callee, inst_id)?;
+                let (fixed, varargs) = match self.module.types.get(*fn_ty) {
+                    Type::Function {
+                        params, varargs, ..
+                    } => (params.len(), *varargs),
+                    _ => (args.len(), false),
+                };
+                for arg in args.iter().take(fixed) {
+                    self.push_value(&mut operands, arg, inst_id)?;
+                }
+                if varargs {
+                    for arg in args.iter().skip(fixed) {
+                        self.push_value_and_type(&mut operands, arg, inst_id)?;
+                    }
+                }
+                self.write_operand_bundles(data, inst_id)?;
+                self.stream.emit_record(FUNC_INST_CALLBR, &operands);
+            }
+            InstKind::Invoke {
+                data,
+                normal_dest,
+                unwind_dest,
+            } => {
+                let CallData {
+                    fn_ty,
+                    callee,
+                    args,
+                    calling_conv,
+                    ..
+                } = &**data;
+                let attr_list = self
+                    .call_attr_lists
+                    .get(&(function_id, arena_id))
+                    .copied()
+                    .unwrap_or(0) as u64;
+                let mut operands = Operands::new();
+                operands.push(attr_list);
+                operands.push(u64::from(*calling_conv) | (1 << 13));
+                operands.push(block_index(function, *normal_dest)? as u64);
+                operands.push(block_index(function, *unwind_dest)? as u64);
+                operands.push(self.type_index(*fn_ty)? as u64);
+                self.push_value_and_type(&mut operands, callee, inst_id)?;
+                let (fixed, varargs) = match self.module.types.get(*fn_ty) {
+                    Type::Function {
+                        params, varargs, ..
+                    } => (params.len(), *varargs),
+                    _ => (args.len(), false),
+                };
+                for arg in args.iter().take(fixed) {
+                    self.push_value(&mut operands, arg, inst_id)?;
+                }
+                if varargs {
+                    for arg in args.iter().skip(fixed) {
+                        self.push_value_and_type(&mut operands, arg, inst_id)?;
+                    }
+                }
+                self.write_operand_bundles(data, inst_id)?;
+                self.stream.emit_record(FUNC_INST_INVOKE, &operands);
+            }
+            InstKind::LandingPad {
+                ty,
+                cleanup,
+                clauses,
+            } => {
+                let mut operands = Operands::new();
+                operands.push(self.type_index(*ty)? as u64);
+                operands.push(*cleanup as u64);
+                operands.push(clauses.len() as u64);
+                for (clause, value) in clauses {
+                    operands.push(match clause {
+                        llvm_rust_ir::LandingPadClause::Catch => 0,
+                        llvm_rust_ir::LandingPadClause::Filter => 1,
+                    });
+                    self.push_value_and_type(&mut operands, value, inst_id)?;
+                }
+                self.stream.emit_record(FUNC_INST_LANDINGPAD, &operands);
+            }
+            InstKind::Resume { value } => {
+                let mut operands = Operands::new();
+                self.push_value_and_type(&mut operands, value, inst_id)?;
+                self.stream.emit_record(FUNC_INST_RESUME, &operands);
+            }
+            InstKind::CatchSwitch {
+                parent_pad,
+                handlers,
+                unwind_dest,
+            } => {
+                let mut operands = Operands::new();
+                self.push_parent_pad(&mut operands, *parent_pad, inst_id)?;
+                operands.push(handlers.len() as u64);
+                for handler in handlers {
+                    operands.push(block_index(function, *handler)? as u64);
+                }
+                if let Some(unwind_dest) = unwind_dest {
+                    operands.push(block_index(function, *unwind_dest)? as u64);
+                }
+                self.stream.emit_record(FUNC_INST_CATCHSWITCH, &operands);
+            }
+            InstKind::CatchPad { parent_pad, args } | InstKind::CleanupPad { parent_pad, args } => {
+                let mut operands = Operands::new();
+                self.push_parent_pad(&mut operands, *parent_pad, inst_id)?;
+                operands.push(args.len() as u64);
+                for arg in args {
+                    self.push_value_and_type(&mut operands, arg, inst_id)?;
+                }
+                let code = if matches!(inst.kind, InstKind::CatchPad { .. }) {
+                    FUNC_INST_CATCHPAD
+                } else {
+                    FUNC_INST_CLEANUPPAD
+                };
+                self.stream.emit_record(code, &operands);
+            }
+            InstKind::CatchRet {
+                catch_pad,
+                successor,
+            } => {
+                let mut operands = Operands::new();
+                self.push_value(&mut operands, catch_pad, inst_id)?;
+                operands.push(block_index(function, *successor)? as u64);
+                self.stream.emit_record(FUNC_INST_CATCHRET, &operands);
+            }
+            InstKind::CleanupRet {
+                cleanup_pad,
+                unwind_dest,
+            } => {
+                let mut operands = Operands::new();
+                self.push_value(&mut operands, cleanup_pad, inst_id)?;
+                if let Some(unwind_dest) = unwind_dest {
+                    operands.push(block_index(function, *unwind_dest)? as u64);
+                }
+                self.stream.emit_record(FUNC_INST_CLEANUPRET, &operands);
             }
             InstKind::Phi { incoming } => {
                 let ty = result_type(function, inst)?;
-                let mut operands = vec![self.type_index(ty)? as u64];
+                let mut operands = Operands::new();
+                operands.push(self.type_index(ty)? as u64);
                 for (value, block) in incoming {
                     let value_id = self.operand_value_id(value)?;
                     let diff = inst_id as i64 - value_id as i64;
@@ -1077,7 +1926,7 @@ impl<'a> Writer<'a> {
                 on_false,
                 fastmath,
             } => {
-                let mut operands = Vec::new();
+                let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, on_true, inst_id)?;
                 self.push_value(&mut operands, on_false, inst_id)?;
                 self.push_value_and_type(&mut operands, cond, inst_id)?;
@@ -1087,19 +1936,39 @@ impl<'a> Writer<'a> {
                 }
                 self.stream.emit_record(FUNC_INST_VSELECT, &operands);
             }
-            InstKind::Cast { op, value, to } => {
-                let mut operands = Vec::new();
+            InstKind::Cast {
+                op,
+                value,
+                to,
+                flags,
+            } => {
+                let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, value, inst_id)?;
                 operands.push(self.type_index(*to)? as u64);
                 operands.push(cast_code(*op) as u64);
+                if *flags != 0 {
+                    operands.push(u64::from(*flags));
+                }
                 self.stream.emit_record(FUNC_INST_CAST, &operands);
             }
             InstKind::Ret { value } => {
-                let mut operands = Vec::new();
+                let mut operands = Operands::new();
                 if let Some(value) = value {
                     self.push_value_and_type(&mut operands, value, inst_id)?;
                 }
                 self.stream.emit_record(FUNC_INST_RET, &operands);
+            }
+            InstKind::IndirectBr {
+                address,
+                destinations,
+            } => {
+                let mut operands = Operands::new();
+                operands.push(self.type_index(address.ty)? as u64);
+                self.push_value(&mut operands, address, inst_id)?;
+                for destination in destinations {
+                    operands.push(block_index(function, *destination)? as u64);
+                }
+                self.stream.emit_record(FUNC_INST_INDIRECTBR, &operands);
             }
             InstKind::Br { dest } => {
                 self.stream
@@ -1110,10 +1979,9 @@ impl<'a> Writer<'a> {
                 then_block,
                 else_block,
             } => {
-                let mut operands = vec![
-                    block_index(function, *then_block)? as u64,
-                    block_index(function, *else_block)? as u64,
-                ];
+                let mut operands = Operands::new();
+                operands.push(block_index(function, *then_block)? as u64);
+                operands.push(block_index(function, *else_block)? as u64);
                 self.push_value(&mut operands, cond, inst_id)?;
                 self.stream.emit_record(FUNC_INST_BR, &operands);
             }
@@ -1122,7 +1990,8 @@ impl<'a> Writer<'a> {
                 default,
                 cases,
             } => {
-                let mut operands = vec![self.type_index(value.ty)? as u64];
+                let mut operands = Operands::new();
+                operands.push(self.type_index(value.ty)? as u64);
                 self.push_value(&mut operands, value, inst_id)?;
                 operands.push(block_index(function, *default)? as u64);
                 for (case, block) in cases {
@@ -1131,12 +2000,98 @@ impl<'a> Writer<'a> {
                 }
                 self.stream.emit_record(FUNC_INST_SWITCH, &operands);
             }
+            InstKind::ExtractValue { aggregate, indices } => {
+                let mut operands = Operands::new();
+                self.push_value_and_type(&mut operands, aggregate, inst_id)?;
+                operands.extend(indices.iter().map(|index| u64::from(*index)));
+                self.stream.emit_record(FUNC_INST_EXTRACTVAL, &operands);
+            }
+            InstKind::InsertValue { data } => {
+                let InsertValueData {
+                    aggregate,
+                    value,
+                    indices,
+                } = &**data;
+                let mut operands = Operands::new();
+                self.push_value_and_type(&mut operands, aggregate, inst_id)?;
+                self.push_value_and_type(&mut operands, value, inst_id)?;
+                operands.extend(indices.iter().map(|index| u64::from(*index)));
+                self.stream.emit_record(FUNC_INST_INSERTVAL, &operands);
+            }
+            InstKind::ExtractElement { vector, index } => {
+                let mut operands = Operands::new();
+                self.push_value_and_type(&mut operands, vector, inst_id)?;
+                self.push_value_and_type(&mut operands, index, inst_id)?;
+                self.stream.emit_record(FUNC_INST_EXTRACTELT, &operands);
+            }
+            InstKind::InsertElement {
+                vector,
+                value,
+                index,
+            } => {
+                let mut operands = Operands::new();
+                self.push_value_and_type(&mut operands, vector, inst_id)?;
+                self.push_value(&mut operands, value, inst_id)?;
+                self.push_value_and_type(&mut operands, index, inst_id)?;
+                self.stream.emit_record(FUNC_INST_INSERTELT, &operands);
+            }
+            InstKind::ShuffleVector {
+                first,
+                second,
+                mask,
+            } => {
+                let mut operands = Operands::new();
+                self.push_value_and_type(&mut operands, first, inst_id)?;
+                self.push_value(&mut operands, second, inst_id)?;
+                self.push_value(&mut operands, mask, inst_id)?;
+                self.stream.emit_record(FUNC_INST_SHUFFLEVEC, &operands);
+            }
+            InstKind::Freeze { value } => {
+                let mut operands = Operands::new();
+                self.push_value_and_type(&mut operands, value, inst_id)?;
+                self.stream.emit_record(FUNC_INST_FREEZE, &operands);
+            }
+            InstKind::Fence {
+                ordering,
+                syncscope,
+            } => {
+                self.stream.emit_record(
+                    FUNC_INST_FENCE,
+                    &[ordering.code(), self.syncscope_code(syncscope)?],
+                );
+            }
+            InstKind::VaArg { list, ty } => {
+                let mut operands = Operands::new();
+                operands.push(self.type_index(list.ty)? as u64);
+                self.push_value(&mut operands, list, inst_id)?;
+                operands.push(self.type_index(*ty)? as u64);
+                self.stream.emit_record(FUNC_INST_VAARG, &operands);
+            }
             InstKind::Unreachable => self.stream.emit_record(FUNC_INST_UNREACHABLE, &[]),
         }
         Ok(())
     }
 
-    fn push_value(&mut self, operands: &mut Vec<u64>, value: &Operand, inst_id: u32) -> Result<()> {
+    fn push_parent_pad(
+        &mut self,
+        operands: &mut Operands,
+        parent_pad: Option<Operand>,
+        inst_id: u32,
+    ) -> Result<()> {
+        match parent_pad {
+            Some(parent_pad) => self.push_value(operands, &parent_pad, inst_id),
+            None => {
+                let id = self
+                    .token_none
+                    .ok_or_else(|| Error::bitcode("missing token none constant"))?;
+                let value_id = self.const_value_id(id)?;
+                operands.push(inst_id.wrapping_sub(value_id) as u64);
+                Ok(())
+            }
+        }
+    }
+
+    fn push_value(&mut self, operands: &mut Operands, value: &Operand, inst_id: u32) -> Result<()> {
         let value_id = self.operand_value_id(value)?;
         operands.push(inst_id.wrapping_sub(value_id) as u64);
         Ok(())
@@ -1144,7 +2099,7 @@ impl<'a> Writer<'a> {
 
     fn push_value_and_type(
         &mut self,
-        operands: &mut Vec<u64>,
+        operands: &mut Operands,
         value: &Operand,
         inst_id: u32,
     ) -> Result<()> {
@@ -1160,20 +2115,29 @@ impl<'a> Writer<'a> {
         match value.kind {
             OperandKind::Local(id) => self
                 .local_values
-                .get(&id)
+                .get(id as usize)
                 .copied()
+                .filter(|value| *value != u32::MAX)
                 .ok_or_else(|| Error::bitcode("local operand is missing from the value map")),
             OperandKind::Const(id) => self.const_value_id(id),
             OperandKind::Global(id) => self
                 .globals
-                .get(&id)
+                .get(id.index())
                 .copied()
+                .filter(|index| *index != u32::MAX)
                 .ok_or_else(|| Error::bitcode("unknown global operand")),
             OperandKind::Function(id) => self
                 .functions
-                .get(&id)
+                .get(id.index())
                 .copied()
-                .ok_or_else(|| Error::bitcode("unknown function operand")),
+                .filter(|index| *index != u32::MAX)
+                .ok_or_else(|| {
+                    Error::bitcode(format!(
+                        "unknown function operand {} of {}",
+                        id.index(),
+                        self.functions.len()
+                    ))
+                }),
         }
     }
 
@@ -1181,26 +2145,30 @@ impl<'a> Writer<'a> {
         match &self.module.constant(id).kind {
             ConstKind::Global(global) => self
                 .globals
-                .get(global)
+                .get(global.index())
                 .copied()
+                .filter(|index| *index != u32::MAX)
                 .ok_or_else(|| Error::bitcode("unknown global constant")),
             ConstKind::Function(function) => self
                 .functions
-                .get(function)
+                .get(function.index())
                 .copied()
+                .filter(|index| *index != u32::MAX)
                 .ok_or_else(|| Error::bitcode("unknown function constant")),
             _ => self
                 .const_ids
-                .get(&id)
+                .get(id.index())
                 .copied()
+                .filter(|index| *index != u32::MAX)
                 .ok_or_else(|| Error::bitcode("unknown constant")),
         }
     }
 
     fn type_index(&self, ty: TypeId) -> Result<u32> {
         self.type_ids
-            .get(&ty)
+            .get(ty as usize)
             .copied()
+            .filter(|index| *index != u32::MAX)
             .ok_or_else(|| Error::bitcode("type missing from bitcode type table"))
     }
 
@@ -1217,6 +2185,46 @@ impl<'a> Writer<'a> {
     fn finish(self) -> Vec<u8> {
         self.stream.finish()
     }
+}
+
+fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
+    fn visit(module: &Module, id: TypeId, state: &mut [u8], order: &mut Vec<TypeId>) {
+        let index = id as usize;
+        if state.get(index).copied().unwrap_or(2) != 0 {
+            return;
+        }
+        state[index] = 1;
+        match module.types.get(id) {
+            Type::Array { elem, .. } => visit(module, *elem, state, order),
+            Type::Vector { elem, .. } => visit(module, *elem, state, order),
+            Type::Struct { fields, .. } => {
+                for field in fields {
+                    visit(module, *field, state, order);
+                }
+            }
+            Type::Target { types, .. } => {
+                for ty in types {
+                    visit(module, *ty, state, order);
+                }
+            }
+            Type::Function { ret, params, .. } => {
+                visit(module, *ret, state, order);
+                for param in params {
+                    visit(module, *param, state, order);
+                }
+            }
+            _ => {}
+        }
+        state[index] = 2;
+        order.push(id);
+    }
+
+    let mut state = vec![0u8; module.types.len()];
+    let mut order = Vec::with_capacity(module.types.len());
+    for (id, _) in module.types.iter() {
+        visit(module, id, &mut state, &mut order);
+    }
+    order
 }
 
 fn unnamed_addr_code(unnamed: bool, local: bool) -> u64 {
@@ -1420,6 +2428,7 @@ fn binary_flags(op: BinOp, flags: IntFlags, fastmath: FastMath) -> u64 {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl => {
             flags.nuw as u64 | ((flags.nsw as u64) << 1)
         }
+        BinOp::Or => flags.disjoint as u64,
         _ => 0,
     }
 }
@@ -1435,6 +2444,24 @@ fn fmf_bits(flags: FastMath) -> u64 {
         | (flags.contract as u64) << 5
         | (flags.afn as u64) << 6
         | (flags.reassoc as u64) << 7
+}
+
+fn encode_cast_op(op: CastOp) -> u64 {
+    match op {
+        CastOp::Trunc => 0,
+        CastOp::ZExt => 1,
+        CastOp::SExt => 2,
+        CastOp::FPToUI => 3,
+        CastOp::FPToSI => 4,
+        CastOp::UIToFP => 5,
+        CastOp::SIToFP => 6,
+        CastOp::FPTrunc => 7,
+        CastOp::FPExt => 8,
+        CastOp::PtrToInt => 9,
+        CastOp::IntToPtr => 10,
+        CastOp::BitCast => 11,
+        CastOp::AddrSpaceCast => 12,
+    }
 }
 
 #[cfg(test)]
@@ -1464,7 +2491,7 @@ mod tests {
         let dup2 = module.function_named(dup2_name).expect("dup2");
         module.functions[dup2].params[0].attrs = attrs;
 
-        let mut writer = Writer::new(&module, false);
+        let mut writer = Writer::new(&mut module, false);
         writer.split_attr_slots = true;
         writer.write().expect("write");
         let bytes = writer.finish();

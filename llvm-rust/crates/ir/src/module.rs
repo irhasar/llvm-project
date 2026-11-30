@@ -1,10 +1,10 @@
 //! The IR module: types, globals, functions, and constants.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use llvm_rust_support::{Arena, Idx, Interner, Symbol};
+use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
-use crate::constant::{ConstId, ConstKind, Constant, ConstantPool};
+use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::function::{FuncId, Function};
 use crate::inst::InstKind;
 use crate::linkage::{Linkage, Visibility};
@@ -14,11 +14,30 @@ use crate::value::{Operand, OperandKind};
 /// Handle to a global variable.
 pub type GlobalId = Idx<Global>;
 
-/// A global variable or constant definition.
+/// The kind of a module-level global value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlobalKind {
+    #[default]
+    Variable,
+    Alias,
+    IFunc,
+}
+
+impl GlobalKind {
+    pub const fn is_alias(self) -> bool {
+        matches!(self, Self::Alias | Self::IFunc)
+    }
+}
+
+/// A global variable, alias, or ifunc definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Global {
     pub name: Symbol,
+    pub kind: GlobalKind,
+    /// Value type. For aliases and ifuncs this is the aliased value type, not
+    /// the pointer type stored in `init`.
     pub ty: TypeId,
+    /// Initializer for a variable, or the aliasee/resolver for an alias/ifunc.
     pub init: Option<ConstId>,
     pub linkage: Linkage,
     pub visibility: Visibility,
@@ -27,8 +46,97 @@ pub struct Global {
     pub unnamed_addr: bool,
     pub local_unnamed_addr: bool,
     pub dso_local: bool,
+    pub externally_initialized: bool,
+    pub addrspace: u32,
     pub align: Option<u64>,
     pub section: Option<String>,
+    pub comdat: Option<Symbol>,
+}
+
+/// COMDAT selection kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ComdatSelection {
+    #[default]
+    Any,
+    ExactMatch,
+    Largest,
+    NoDeduplicate,
+    SameSize,
+}
+
+impl ComdatSelection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::ExactMatch => "exactmatch",
+            Self::Largest => "largest",
+            Self::NoDeduplicate => "nodeduplicate",
+            Self::SameSize => "samesize",
+        }
+    }
+
+    pub const fn bitcode_code(self) -> u64 {
+        match self {
+            Self::Any => 1,
+            Self::ExactMatch => 2,
+            Self::Largest => 3,
+            Self::NoDeduplicate => 4,
+            Self::SameSize => 5,
+        }
+    }
+
+    pub const fn from_bitcode(code: u64) -> Option<Self> {
+        Some(match code {
+            1 => Self::Any,
+            2 => Self::ExactMatch,
+            3 => Self::Largest,
+            4 => Self::NoDeduplicate,
+            5 => Self::SameSize,
+            _ => return None,
+        })
+    }
+}
+
+/// One `$name = comdat <kind>` declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comdat {
+    pub name: Symbol,
+    pub selection: ComdatSelection,
+}
+
+/// Key for the scalar constant cache.
+///
+/// Aggregates, strings, constant expressions, inline asm, and unresolved
+/// block addresses are left
+/// un-uniqued; their payloads are large enough that a second copy in the key
+/// would cost more than the duplicate they replace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ConstantKey {
+    Int(TypeId, u128),
+    Float(TypeId, u64),
+    Null(TypeId),
+    Undef(TypeId),
+    Poison(TypeId),
+    Zero(TypeId),
+    Global(TypeId, GlobalId),
+    Function(TypeId, FuncId),
+}
+
+impl ConstantKey {
+    fn new(constant: &Constant) -> Option<Self> {
+        let ty = constant.ty;
+        Some(match constant.kind {
+            ConstKind::Int(value) => Self::Int(ty, value),
+            ConstKind::Float(bits) => Self::Float(ty, bits),
+            ConstKind::Null => Self::Null(ty),
+            ConstKind::Undef => Self::Undef(ty),
+            ConstKind::Poison => Self::Poison(ty),
+            ConstKind::ZeroInitializer => Self::Zero(ty),
+            ConstKind::Global(id) => Self::Global(ty, id),
+            ConstKind::Function(id) => Self::Function(ty, id),
+            _ => return None,
+        })
+    }
 }
 
 /// Thread-local storage model for a global.
@@ -84,22 +192,30 @@ pub struct Module {
     pub source_filename: Option<String>,
     pub target_triple: Option<String>,
     pub data_layout: Option<String>,
+    /// Selects LLVM 19's target-extension layout rules while parsing.
+    pub llvm19_compat: bool,
+    pub module_asm: Vec<String>,
     pub types: TypeTable,
     pub constants: ConstantPool,
     pub globals: Arena<Global>,
     pub functions: Arena<Function>,
+    pub comdats: Vec<Comdat>,
     pub interner: Interner,
+    constant_keys: FastHashMap<ConstantKey, ConstId>,
     pub named_types: Vec<TypeId>,
+    type_aliases: FastHashMap<Symbol, TypeId>,
     pub attr_groups: Vec<(u32, String)>,
-    global_names: HashMap<Symbol, GlobalId>,
-    function_names: HashMap<Symbol, FuncId>,
-    global_order: HashMap<GlobalId, u32>,
-    function_order: HashMap<FuncId, u32>,
+    global_names: FastHashMap<Symbol, GlobalId>,
+    function_names: FastHashMap<Symbol, FuncId>,
+    comdat_names: FastHashMap<Symbol, u32>,
+    global_order: FastHashMap<GlobalId, u32>,
+    function_order: FastHashMap<FuncId, u32>,
     next_order: u32,
     unnamed_globals: HashSet<GlobalId>,
     unnamed_functions: HashSet<FuncId>,
-    unnamed_global_slots: HashMap<GlobalId, u32>,
-    unnamed_function_slots: HashMap<FuncId, u32>,
+    unnamed_global_slots: FastHashMap<GlobalId, u32>,
+    unnamed_function_slots: FastHashMap<FuncId, u32>,
+    sync_scopes: Vec<Symbol>,
 }
 
 impl Module {
@@ -108,14 +224,96 @@ impl Module {
         Self::default()
     }
 
+    /// Records a non-struct named type alias.
+    pub fn add_type_alias(&mut self, name: Symbol, ty: TypeId) {
+        self.type_aliases.insert(name, ty);
+    }
+
+    /// Resolves a named type alias.
+    pub fn type_alias(&self, name: Symbol) -> Option<TypeId> {
+        self.type_aliases.get(&name).copied()
+    }
+
     /// Interns a name.
     pub fn intern(&mut self, name: &str) -> Symbol {
         self.interner.intern(name)
     }
 
+    /// Interns a custom synchronization scope name.
+    pub fn intern_sync_scope(&mut self, name: &str) -> Option<u8> {
+        let symbol = self.intern(name);
+        if let Some(index) = self.sync_scopes.iter().position(|scope| *scope == symbol) {
+            return Some(index as u8);
+        }
+        let index = u8::try_from(self.sync_scopes.len()).ok()?;
+        self.sync_scopes.push(symbol);
+        Some(index)
+    }
+
+    /// Resolves a custom synchronization scope name.
+    pub fn sync_scope_name(&self, index: u8) -> Option<&str> {
+        self.sync_scopes
+            .get(index as usize)
+            .map(|symbol| self.name(*symbol))
+    }
+
     /// Resolves a name.
     pub fn name(&self, symbol: Symbol) -> &str {
         self.interner.resolve(symbol)
+    }
+
+    /// Adds a COMDAT declaration and returns its one-based bitcode ID.
+    pub fn add_comdat(&mut self, name: Symbol, selection: ComdatSelection) -> Option<u32> {
+        if self.comdat_names.contains_key(&name) {
+            return None;
+        }
+        let id = u32::try_from(self.comdats.len()).ok()? + 1;
+        self.comdats.push(Comdat { name, selection });
+        self.comdat_names.insert(name, id);
+        Some(id)
+    }
+
+    /// Looks up a COMDAT by name.
+    pub fn comdat_named(&self, name: Symbol) -> Option<&Comdat> {
+        self.comdat_names
+            .get(&name)
+            .and_then(|id| self.comdats.get(*id as usize - 1))
+    }
+
+    /// Returns the one-based bitcode ID for a COMDAT name.
+    pub fn comdat_id(&self, name: Symbol) -> Option<u32> {
+        self.comdat_names.get(&name).copied()
+    }
+
+    /// Returns a COMDAT by one-based bitcode ID.
+    pub fn comdat_at(&self, id: u32) -> Option<&Comdat> {
+        self.comdats.get(id.checked_sub(1)? as usize)
+    }
+
+    /// Returns the indices of COMDATs referenced by globals or functions in
+    /// module order.
+    pub fn used_comdats(&self) -> Vec<u32> {
+        let mut seen = HashSet::new();
+        let mut used = Vec::new();
+        for id in self.ordered_globals() {
+            if let Some(name) = self.globals[id].comdat {
+                if let Some(comdat_id) = self.comdat_id(name) {
+                    if seen.insert(comdat_id) {
+                        used.push(comdat_id);
+                    }
+                }
+            }
+        }
+        for id in self.ordered_functions() {
+            if let Some(name) = self.functions[id].comdat {
+                if let Some(comdat_id) = self.comdat_id(name) {
+                    if seen.insert(comdat_id) {
+                        used.push(comdat_id);
+                    }
+                }
+            }
+        }
+        used
     }
 
     /// Adds a global variable.
@@ -139,6 +337,7 @@ impl Module {
         }
         let id = self.globals.alloc(Global {
             name,
+            kind: GlobalKind::Variable,
             ty: INVALID_TYPE,
             init: None,
             linkage: Linkage::External,
@@ -148,8 +347,11 @@ impl Module {
             unnamed_addr: false,
             local_unnamed_addr: false,
             dso_local: false,
+            externally_initialized: false,
+            addrspace: 0,
             align: None,
             section: None,
+            comdat: None,
         });
         self.global_names.insert(name, id);
         id
@@ -185,27 +387,126 @@ impl Module {
         id
     }
 
+    fn is_forward_function_placeholder(&self, id: FuncId) -> bool {
+        let function = &self.functions[id];
+        (function.is_declaration || !self.types.is_valid(function.ty))
+            && self.global_named(function.name).is_some()
+    }
+
     /// Resolves constants that named a symbol before its kind was known.
     ///
     /// Forward references start as function placeholders. Once parsing is
     /// complete, constants pointing at an unresolved placeholder are retargeted
     /// to the real global or function with the same name.
     pub fn resolve_forward_references(&mut self) {
+        let mut function_to_global = FastHashMap::default();
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for id in function_ids {
+            if self.is_forward_function_placeholder(id) {
+                let global = self.global_named(self.functions[id].name).unwrap();
+                function_to_global.insert(id, global);
+            }
+        }
+        let mut global_to_function = FastHashMap::default();
+        for (id, global) in self.globals.iter() {
+            if !self.types.is_valid(global.ty)
+                && let Some(function) = self.function_named(global.name)
+            {
+                global_to_function.insert(id, function);
+            }
+        }
+
         let mut rewrites = Vec::new();
         for (id, constant) in self.constants.iter() {
-            match constant.kind {
-                ConstKind::Function(function)
-                    if !self.types.is_valid(self.functions[function].ty) =>
-                {
-                    let name = self.functions[function].name;
-                    if let Some(global) = self.global_named(name) {
-                        rewrites.push((id, ConstKind::Global(global)));
+            match &constant.kind {
+                ConstKind::Function(function) => {
+                    if let Some(global) = function_to_global.get(function) {
+                        rewrites.push((id, ConstKind::Global(*global)));
                     }
                 }
-                ConstKind::Global(global) if !self.types.is_valid(self.globals[global].ty) => {
-                    let name = self.globals[global].name;
-                    if let Some(function) = self.function_named(name) {
-                        rewrites.push((id, ConstKind::Function(function)));
+                ConstKind::Global(global) => {
+                    if let Some(function) = global_to_function.get(global) {
+                        rewrites.push((id, ConstKind::Function(*function)));
+                    }
+                }
+                ConstKind::Expr(expr) => {
+                    let mut expr = expr.clone();
+                    let changed = match &mut expr {
+                        ConstExpr::Gep { ptr, indices, .. } => {
+                            let mut changed = rewrite_forward_operand(
+                                ptr,
+                                &function_to_global,
+                                &global_to_function,
+                            );
+                            for index in indices {
+                                changed |= rewrite_forward_operand(
+                                    &mut index.value,
+                                    &function_to_global,
+                                    &global_to_function,
+                                );
+                            }
+                            changed
+                        }
+                        ConstExpr::Cast { value, .. } => {
+                            rewrite_forward_operand(value, &function_to_global, &global_to_function)
+                        }
+                        ConstExpr::DsoLocalEquivalent { value } => {
+                            rewrite_forward_operand(value, &function_to_global, &global_to_function)
+                        }
+                        ConstExpr::Binary { lhs, rhs, .. } => {
+                            rewrite_forward_operand(lhs, &function_to_global, &global_to_function)
+                                | rewrite_forward_operand(
+                                    rhs,
+                                    &function_to_global,
+                                    &global_to_function,
+                                )
+                        }
+                        ConstExpr::InsertElement {
+                            vector,
+                            value,
+                            index,
+                        } => {
+                            rewrite_forward_operand(
+                                vector,
+                                &function_to_global,
+                                &global_to_function,
+                            ) | rewrite_forward_operand(
+                                value,
+                                &function_to_global,
+                                &global_to_function,
+                            ) | rewrite_forward_operand(
+                                index,
+                                &function_to_global,
+                                &global_to_function,
+                            )
+                        }
+                        ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+                            rewrite_forward_operand(lhs, &function_to_global, &global_to_function)
+                                | rewrite_forward_operand(
+                                    rhs,
+                                    &function_to_global,
+                                    &global_to_function,
+                                )
+                                | rewrite_forward_operand(
+                                    mask,
+                                    &function_to_global,
+                                    &global_to_function,
+                                )
+                        }
+                        ConstExpr::Ptrauth { operands } => {
+                            let mut changed = false;
+                            for operand in operands {
+                                changed |= rewrite_forward_operand(
+                                    operand,
+                                    &function_to_global,
+                                    &global_to_function,
+                                );
+                            }
+                            changed
+                        }
+                    };
+                    if changed {
+                        rewrites.push((id, ConstKind::Expr(expr)));
                     }
                 }
                 _ => {}
@@ -218,9 +519,9 @@ impl Module {
 
     /// Retargets instruction operands that named a symbol before its kind was
     /// known, mirroring [`Self::resolve_forward_references`] for constants.
-    pub fn resolve_forward_operands(&mut self) {
-        let mut global_to_function = HashMap::new();
-        let mut invalid_globals = HashMap::new();
+    pub fn resolve_forward_operands(&mut self) -> Result<()> {
+        let mut global_to_function = FastHashMap::default();
+        let mut invalid_globals = FastHashMap::default();
         for (id, global) in self.globals.iter() {
             if !self.types.is_valid(global.ty) {
                 invalid_globals.insert(id, global.name);
@@ -229,19 +530,52 @@ impl Module {
                 }
             }
         }
-        let mut function_to_global = HashMap::new();
-        let mut invalid_functions = HashMap::new();
-        for (id, function) in self.functions.iter() {
+        let mut function_to_global = FastHashMap::default();
+        let mut invalid_functions = FastHashMap::default();
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for id in function_ids {
+            let function = &self.functions[id];
+            if self.is_forward_function_placeholder(id) {
+                let global = self.global_named(function.name).unwrap();
+                function_to_global.insert(function.name, global);
+            }
             if !self.types.is_valid(function.ty) {
                 invalid_functions.insert(id, function.name);
-                if let Some(global) = self.global_named(function.name) {
-                    function_to_global.insert(function.name, global);
-                }
             }
         }
-        let pointer = self.types.pointer();
+        if invalid_globals.is_empty() && function_to_global.is_empty() {
+            return Ok(());
+        }
         let functions: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        let function_addrspaces: FastHashMap<FuncId, u32> = self
+            .functions
+            .iter()
+            .map(|(id, function)| (id, function.addrspace))
+            .collect();
+        let global_addrspaces: FastHashMap<GlobalId, u32> = self
+            .globals
+            .iter()
+            .map(|(id, global)| (id, global.addrspace))
+            .collect();
         for function_id in functions {
+            for slot in 0..3 {
+                let operand = match slot {
+                    0 => &mut self.functions[function_id].personality,
+                    1 => &mut self.functions[function_id].prefix,
+                    _ => &mut self.functions[function_id].prologue,
+                };
+                let Some(operand) = operand else { continue };
+                if let OperandKind::Function(function) = operand.kind
+                    && let Some(name) = invalid_functions.get(&function)
+                    && let Some(global) = function_to_global.get(name).copied()
+                {
+                    let expected = self
+                        .types
+                        .pointer_in(global_addrspaces.get(&global).copied().unwrap_or(0));
+                    retarget_operand_type(&self.types, operand, expected)?;
+                    operand.kind = OperandKind::Global(global);
+                }
+            }
             let insts: Vec<_> = self.functions[function_id]
                 .insts
                 .iter()
@@ -249,27 +583,48 @@ impl Module {
                 .collect();
             for inst_id in insts {
                 let inst = &mut self.functions[function_id].insts[inst_id];
+                let mut retarget_error = None;
                 for_each_operand_mut(&mut inst.kind, |operand| match operand.kind {
                     OperandKind::Global(global) => {
                         if let Some(name) = invalid_globals.get(&global)
                             && let Some(function) = global_to_function.get(name).copied()
                         {
+                            let expected = self.types.pointer_in(
+                                function_addrspaces.get(&function).copied().unwrap_or(0),
+                            );
+                            if let Err(error) =
+                                retarget_operand_type(&self.types, operand, expected)
+                            {
+                                retarget_error = Some(error);
+                                return;
+                            }
                             operand.kind = OperandKind::Function(function);
-                            operand.ty = pointer;
                         }
                     }
                     OperandKind::Function(function) => {
                         if let Some(name) = invalid_functions.get(&function)
                             && let Some(global) = function_to_global.get(name).copied()
                         {
+                            let expected = self
+                                .types
+                                .pointer_in(global_addrspaces.get(&global).copied().unwrap_or(0));
+                            if let Err(error) =
+                                retarget_operand_type(&self.types, operand, expected)
+                            {
+                                retarget_error = Some(error);
+                                return;
+                            }
                             operand.kind = OperandKind::Global(global);
-                            operand.ty = pointer;
                         }
                     }
                     _ => {}
                 });
+                if let Some(error) = retarget_error {
+                    return Err(error);
+                }
             }
         }
+        Ok(())
     }
 
     /// Replaces a placeholder function with its definition.
@@ -300,7 +655,7 @@ impl Module {
         self.unnamed_functions.contains(&id)
     }
 
-    /// Returns the emitted slot number for an unnamed global.
+    /// Returns the emitted slot number for an unnamed global or alias.
     pub fn unnamed_global_slot(&self, id: GlobalId) -> Option<u32> {
         if let Some(slot) = self.unnamed_global_slots.get(&id) {
             return Some(*slot);
@@ -312,6 +667,22 @@ impl Module {
         for global in self.ordered_globals() {
             if self.is_unnamed_global(global) {
                 if global == id {
+                    return Some(slot);
+                }
+                slot += 1;
+            }
+        }
+        for alias in self.ordered_aliases() {
+            if self.is_unnamed_global(alias) {
+                if alias == id {
+                    return Some(slot);
+                }
+                slot += 1;
+            }
+        }
+        for ifunc in self.ordered_ifuncs() {
+            if self.is_unnamed_global(ifunc) {
+                if ifunc == id {
                     return Some(slot);
                 }
                 slot += 1;
@@ -331,6 +702,8 @@ impl Module {
         let mut slot = self
             .ordered_globals()
             .into_iter()
+            .chain(self.ordered_aliases())
+            .chain(self.ordered_ifuncs())
             .filter(|global| self.is_unnamed_global(*global))
             .count() as u32;
         for function in self.ordered_functions() {
@@ -350,12 +723,27 @@ impl Module {
     }
 
     /// Assigns unnamed slots in the order the printer and bitcode writer emit
-    /// definitions: all globals first, then all functions.
+    /// definitions: variables, aliases, ifuncs, then functions.
     pub fn assign_unnamed_slots(&mut self) {
         self.unnamed_global_slots.clear();
         self.unnamed_function_slots.clear();
+        if self.unnamed_globals.is_empty() && self.unnamed_functions.is_empty() {
+            return;
+        }
         let mut slot = 0;
         for id in self.ordered_globals() {
+            if self.is_unnamed_global(id) {
+                self.unnamed_global_slots.insert(id, slot);
+                slot += 1;
+            }
+        }
+        for id in self.ordered_aliases() {
+            if self.is_unnamed_global(id) {
+                self.unnamed_global_slots.insert(id, slot);
+                slot += 1;
+            }
+        }
+        for id in self.ordered_ifuncs() {
             if self.is_unnamed_global(id) {
                 self.unnamed_global_slots.insert(id, slot);
                 slot += 1;
@@ -389,33 +777,74 @@ impl Module {
         }
     }
 
-    /// Globals in definition order, skipping unresolved placeholders.
+    /// Global variables in definition order, skipping unresolved placeholders.
     pub fn ordered_globals(&self) -> Vec<GlobalId> {
-        let mut ids: Vec<GlobalId> = self
-            .globals
-            .iter()
-            .filter(|(_, global)| self.types.is_valid(global.ty))
-            .map(|(id, _)| id)
-            .collect();
-        ids.sort_by_key(|id| self.global_order.get(id).copied().unwrap_or(u32::MAX));
+        let mut ids = Vec::with_capacity(self.globals.len());
+        ids.extend(
+            self.globals
+                .iter()
+                .filter(|(_, global)| !global.kind.is_alias() && self.types.is_valid(global.ty))
+                .map(|(id, _)| id),
+        );
+        ids.sort_unstable_by_key(|id| self.global_order.get(id).copied().unwrap_or(u32::MAX));
+        ids
+    }
+
+    /// Aliases in definition order, skipping unresolved placeholders.
+    pub fn ordered_aliases(&self) -> Vec<GlobalId> {
+        self.ordered_globals_of(GlobalKind::Alias)
+    }
+
+    /// IFuncs in definition order, skipping unresolved placeholders.
+    pub fn ordered_ifuncs(&self) -> Vec<GlobalId> {
+        self.ordered_globals_of(GlobalKind::IFunc)
+    }
+
+    fn ordered_globals_of(&self, kind: GlobalKind) -> Vec<GlobalId> {
+        let mut ids = Vec::with_capacity(self.globals.len());
+        ids.extend(
+            self.globals
+                .iter()
+                .filter(|(_, global)| global.kind == kind && self.types.is_valid(global.ty))
+                .map(|(id, _)| id),
+        );
+        ids.sort_unstable_by_key(|id| self.global_order.get(id).copied().unwrap_or(u32::MAX));
         ids
     }
 
     /// Functions in definition order, skipping unresolved placeholders.
     pub fn ordered_functions(&self) -> Vec<FuncId> {
-        let mut ids: Vec<FuncId> = self
-            .functions
-            .iter()
-            .filter(|(_, function)| self.types.is_valid(function.ty))
-            .map(|(id, _)| id)
-            .collect();
-        ids.sort_by_key(|id| self.function_order.get(id).copied().unwrap_or(u32::MAX));
+        let mut ids = Vec::with_capacity(self.functions.len());
+        ids.extend(
+            self.functions
+                .iter()
+                .filter(|(_, function)| self.types.is_valid(function.ty))
+                .map(|(id, _)| id),
+        );
+        ids.sort_unstable_by_key(|id| self.function_order.get(id).copied().unwrap_or(u32::MAX));
         ids
     }
 
-    /// Adds a constant to the module pool.
+    /// Adds a constant to the module pool, reusing an identical scalar.
     pub fn add_constant(&mut self, constant: Constant) -> ConstId {
-        self.constants.alloc(constant)
+        let Some(key) = ConstantKey::new(&constant) else {
+            return self.constants.alloc(constant);
+        };
+        if let Some(&id) = self.constant_keys.get(&key) {
+            return id;
+        }
+        let id = self.constants.alloc(constant);
+        self.constant_keys.insert(key, id);
+        id
+    }
+
+    /// Reserves a constant slot without uniquing it.
+    ///
+    /// Bitcode reader uses this for function-local constants: they can refer to
+    /// later entries, so each record needs its own stable handle before the
+    /// values are known.
+    pub fn add_constant_slot(&mut self, ty: TypeId) -> ConstId {
+        self.constants.alloc(Constant::new(ty, ConstKind::Null))
     }
 
     /// Creates an integer constant.
@@ -446,6 +875,11 @@ impl Module {
     /// Creates a floating-point constant from raw bits.
     pub fn const_float_bits(&mut self, ty: TypeId, bits: u64) -> ConstId {
         self.add_constant(Constant::new(ty, ConstKind::Float(bits)))
+    }
+
+    /// Creates a wide floating-point constant from raw bits.
+    pub fn const_float128(&mut self, ty: TypeId, bits: u128) -> ConstId {
+        self.add_constant(Constant::new(ty, ConstKind::Float128(bits)))
     }
 
     /// Creates a floating-point constant from a `f64`.
@@ -506,6 +940,29 @@ impl Module {
     }
 }
 
+fn rewrite_forward_operand(
+    operand: &mut Operand,
+    function_to_global: &FastHashMap<FuncId, GlobalId>,
+    global_to_function: &FastHashMap<GlobalId, FuncId>,
+) -> bool {
+    match operand.kind {
+        OperandKind::Function(function) => {
+            if let Some(global) = function_to_global.get(&function) {
+                operand.kind = OperandKind::Global(*global);
+                return true;
+            }
+        }
+        OperandKind::Global(global) => {
+            if let Some(function) = global_to_function.get(&global) {
+                operand.kind = OperandKind::Function(*function);
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 fn half_bits(value: f64) -> u16 {
     let bits = (value as f32).to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -560,6 +1017,7 @@ mod tests {
         let global_name = module.intern("\0unnamed1");
         let global = Global {
             name: global_name,
+            kind: GlobalKind::Variable,
             ty: i32_ty,
             init: None,
             linkage: Linkage::External,
@@ -569,8 +1027,11 @@ mod tests {
             unnamed_addr: false,
             local_unnamed_addr: false,
             dso_local: false,
+            externally_initialized: false,
+            addrspace: 0,
             align: None,
             section: None,
+            comdat: None,
         };
         let global_id = module.add_global(global);
         module.mark_unnamed_global(global_id);
@@ -582,6 +1043,7 @@ mod tests {
         let named_name = module.intern("named");
         let named = Global {
             name: named_name,
+            kind: GlobalKind::Variable,
             ty: i32_ty,
             init: None,
             linkage: Linkage::External,
@@ -591,8 +1053,11 @@ mod tests {
             unnamed_addr: false,
             local_unnamed_addr: false,
             dso_local: false,
+            externally_initialized: false,
+            addrspace: 0,
             align: None,
             section: None,
+            comdat: None,
         };
         module.add_global(named);
         assert!(!module.unnamed_function_slots.is_empty());
@@ -607,6 +1072,316 @@ mod tests {
         assert_eq!(module.constant(id).kind, ConstKind::Int(7));
         let null = module.const_null(i32_ty);
         assert_eq!(module.constant(null).kind, ConstKind::Null);
+    }
+
+    #[test]
+    fn integer_alignments_follow_default_entries() {
+        let mut module = Module::new();
+        let i128_ty = module.types.int(128);
+        assert_eq!(module.abi_alignment(i128_ty), 4);
+        assert_eq!(module.preferred_alignment(i128_ty), 8);
+        let i64_ty = module.types.int(64);
+        assert_eq!(module.abi_alignment(i64_ty), 4);
+        assert_eq!(module.preferred_alignment(i64_ty), 8);
+        module.data_layout = Some("e-i128:128:128".to_string());
+        assert_eq!(module.abi_alignment(i128_ty), 16);
+        assert_eq!(module.preferred_alignment(i128_ty), 16);
+    }
+
+    #[test]
+    fn packed_struct_abi_alignment_is_one() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-a:64:64".to_string());
+        let i32_ty = module.types.int(32);
+        let packed = module.types.intern(Type::Struct {
+            fields: vec![i32_ty],
+            packed: true,
+            name: None,
+        });
+        let unpacked = module.types.intern(Type::Struct {
+            fields: vec![i32_ty],
+            packed: false,
+            name: None,
+        });
+        assert_eq!(module.abi_alignment(packed), 1);
+        assert_eq!(module.preferred_alignment(packed), 8);
+        assert_eq!(module.abi_alignment(unpacked), 8);
+        module.data_layout = Some("e-a:64:64-p1:128:128".to_string());
+        let pointer = module.types.pointer_in(1);
+        let packed_pointer = module.types.intern(Type::Struct {
+            fields: vec![pointer],
+            packed: true,
+            name: None,
+        });
+        assert_eq!(module.abi_alignment(packed_pointer), 1);
+        assert_eq!(module.preferred_alignment(packed_pointer), 8);
+    }
+
+    #[test]
+    fn array_gep_stride_uses_element_allocation_size() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-i32:64".to_string());
+        let i32_ty = module.types.int(32);
+        let array = module.types.array(i32_ty, 2);
+        assert_eq!(module.type_alloc_size(i32_ty), 8);
+        assert_eq!(module.type_store_size(array), 16);
+        let nested = module.types.array(array, 2);
+        assert_eq!(module.type_store_size(nested), 32);
+    }
+
+    #[test]
+    fn recursive_struct_is_unsized() {
+        let mut module = Module::new();
+        let named = module.types.named("T");
+        module
+            .types
+            .define_named("T", vec![named], false)
+            .expect("define recursive struct");
+        assert!(!module.is_sized_type(named));
+    }
+
+    #[test]
+    fn shared_struct_sizedness_is_memoized() {
+        let mut module = Module::new();
+        let empty = module.types.intern(Type::Struct {
+            fields: Vec::new(),
+            packed: false,
+            name: None,
+        });
+        let mut current = empty;
+        for _ in 0..64 {
+            current = module.types.intern(Type::Struct {
+                fields: vec![current, current],
+                packed: false,
+                name: None,
+            });
+        }
+        assert!(module.is_sized_type(current));
+        assert_eq!(module.type_store_size(current), 0);
+        assert_eq!(module.abi_alignment(current), 1);
+        assert_eq!(module.preferred_alignment(current), 8);
+    }
+
+    #[test]
+    fn target_extensions_follow_llvm_layout_rules() {
+        let mut module = Module::new();
+        let void = module.types.void();
+        let image = module.types.intern(Type::Target {
+            name: "spirv.Image".into(),
+            types: vec![void],
+            ints: vec![1, 0, 0, 0, 0, 0, 0],
+        });
+        let literal = module.types.intern(Type::Target {
+            name: "spirv.Literal".into(),
+            types: Vec::new(),
+            ints: Vec::new(),
+        });
+        assert!(module.is_sized_type(image));
+        assert!(!module.is_sized_type(literal));
+        assert_eq!(module.type_store_size(image), 8);
+        assert_eq!(module.abi_alignment(image), 8);
+
+        module.data_layout = Some("e-p:32:32".to_string());
+        assert_eq!(module.type_store_size(image), 4);
+        assert_eq!(module.abi_alignment(image), 4);
+        assert_eq!(module.preferred_alignment(image), 4);
+
+        module.llvm19_compat = true;
+        assert!(module.is_sized_type(literal));
+        assert_eq!(module.type_store_size(literal), 4);
+        assert_eq!(module.abi_alignment(literal), 4);
+
+        let padding = module.types.intern(Type::Target {
+            name: "spirv.Padding".into(),
+            types: Vec::new(),
+            ints: vec![7],
+        });
+        assert_eq!(module.type_store_size(padding), 4);
+        assert_eq!(module.abi_alignment(padding), 4);
+        module.llvm19_compat = false;
+        assert_eq!(module.type_store_size(padding), 7);
+        assert_eq!(module.abi_alignment(padding), 1);
+
+        let barrier = module.types.intern(Type::Target {
+            name: "amdgcn.named.barrier".into(),
+            types: Vec::new(),
+            ints: vec![1],
+        });
+        assert_eq!(module.type_store_size(barrier), 16);
+        assert_eq!(module.type_alloc_size(barrier), 16);
+        assert_eq!(module.type_bit_width(barrier), Some(128));
+
+        let svcount = module.types.intern(Type::Target {
+            name: "aarch64.svcount".into(),
+            types: Vec::new(),
+            ints: Vec::new(),
+        });
+        assert_eq!(module.type_store_size(svcount), 2);
+        assert_eq!(module.type_bit_width(svcount), Some(16));
+
+        let i8_ty = module.types.int(8);
+        let tuple_vector = module.types.intern(Type::Vector {
+            elem: i8_ty,
+            len: 4,
+            scalable: true,
+        });
+        let tuple = module.types.intern(Type::Target {
+            name: "riscv.vector.tuple".into(),
+            types: vec![tuple_vector],
+            ints: vec![2],
+        });
+        assert_eq!(module.type_store_size(tuple), 16);
+        assert_eq!(module.type_bit_width(tuple), Some(128));
+    }
+
+    #[test]
+    fn vector_alignment_respects_element_alignment_flag() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-i32:64-ve".to_string());
+        let barrier = module.types.intern(Type::Target {
+            name: "amdgcn.named.barrier".into(),
+            types: Vec::new(),
+            ints: vec![1],
+        });
+        assert_eq!(module.abi_alignment(barrier), 8);
+        assert_eq!(module.preferred_alignment(barrier), 8);
+
+        module.data_layout = Some("e-i32:64".to_string());
+        assert_eq!(module.abi_alignment(barrier), 16);
+        assert_eq!(module.preferred_alignment(barrier), 16);
+
+        module.data_layout = Some("e-i32:64-v128:32".to_string());
+        assert_eq!(module.abi_alignment(barrier), 4);
+        assert_eq!(module.preferred_alignment(barrier), 4);
+
+        module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
+        assert_eq!(module.abi_alignment(barrier), 4);
+        assert_eq!(module.preferred_alignment(barrier), 4);
+
+        let i32_ty = module.types.int(32);
+        let vector = module.types.intern(Type::Vector {
+            elem: i32_ty,
+            len: 4,
+            scalable: false,
+        });
+        module.data_layout = Some("e-i32:64-ve".to_string());
+        assert_eq!(module.abi_alignment(vector), 8);
+        module.data_layout = Some("e-i32:64".to_string());
+        assert_eq!(module.abi_alignment(vector), 16);
+
+        let float_ty = module.types.float(FloatKind::Float);
+        let float_vector = module.types.intern(Type::Vector {
+            elem: float_ty,
+            len: 1,
+            scalable: false,
+        });
+        module.data_layout = Some("e-i32:64-ve".to_string());
+        assert_eq!(module.abi_alignment(float_vector), 4);
+        assert_eq!(module.preferred_alignment(float_vector), 4);
+
+        let ptr_ty = module.types.pointer_in(1);
+        let ptr_vector = module.types.intern(Type::Vector {
+            elem: ptr_ty,
+            len: 1,
+            scalable: false,
+        });
+        module.data_layout = Some("e-p:64:64-p1:32:32-ve".to_string());
+        assert_eq!(module.abi_alignment(ptr_vector), 4);
+        assert_eq!(module.preferred_alignment(ptr_vector), 4);
+
+        module.data_layout = Some("e-f32:64-f32:32-ve".to_string());
+        assert_eq!(module.abi_alignment(float_vector), 4);
+        assert_eq!(module.preferred_alignment(float_vector), 4);
+    }
+
+    #[test]
+    fn layout_spellings_normalize_and_keep_last_entry() {
+        let mut module = Module::new();
+        module.data_layout =
+            Some("e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32".to_string());
+        let ptr = module.types.pointer_in(0);
+        assert_eq!(module.pointer_size(0), 4);
+        assert_eq!(module.abi_alignment(ptr), 4);
+        assert_eq!(module.preferred_alignment(ptr), 4);
+
+        let ptr1 = module.types.pointer_in(1);
+        assert_eq!(module.pointer_size(1), 4);
+        assert_eq!(module.abi_alignment(ptr1), 4);
+
+        let float_ty = module.types.float(FloatKind::Float);
+        assert_eq!(module.abi_alignment(float_ty), 4);
+        assert_eq!(module.preferred_alignment(float_ty), 4);
+
+        let i32_ty = module.types.int(32);
+        let struct_ty = module.types.intern(Type::Struct {
+            fields: vec![i32_ty],
+            packed: false,
+            name: None,
+        });
+        assert_eq!(module.abi_alignment(struct_ty), 4);
+        assert_eq!(module.preferred_alignment(struct_ty), 4);
+    }
+
+    #[test]
+    fn x86_defaults_do_not_shadow_flagged_pointer_specs() {
+        let layout =
+            canonicalize_data_layout("e-m:e-pe270:64:64", Some("x86_64-unknown-linux-gnu"));
+        assert!(layout.contains("pe270:64:64"), "{layout}");
+        assert!(!layout.contains("-p270:"), "{layout}");
+    }
+
+    #[test]
+    fn pointer_width_and_flags_are_preserved() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-p0:36:32-v64:256".to_string());
+        let ptr2 = module.types.pointer_in(2);
+        assert_eq!(module.pointer_size(2), 5);
+        assert_eq!(module.pointer_bits(2), 36);
+        assert_eq!(module.abi_alignment(ptr2), 4);
+        let vector = module.types.intern(Type::Vector {
+            elem: ptr2,
+            len: 2,
+            scalable: false,
+        });
+        assert_eq!(module.type_bit_width(vector), Some(72));
+        assert_eq!(module.abi_alignment(vector), 16);
+
+        module.data_layout = Some("e-p0:32:32".to_string());
+        let ptr1 = module.types.pointer_in(1);
+        assert_eq!(module.abi_alignment(ptr1), 4);
+
+        module.data_layout = Some("e-p0:32:32-pe200:64:64:64:32".to_string());
+        let ptr200 = module.types.pointer_in(200);
+        assert_eq!(module.pointer_size(200), 8);
+        assert_eq!(module.abi_alignment(ptr200), 8);
+        assert_eq!(module.preferred_alignment(ptr200), 8);
+    }
+
+    #[test]
+    fn vector_override_precedes_element_alignment() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
+        let barrier = module.types.intern(Type::Target {
+            name: "amdgcn.named.barrier".into(),
+            types: Vec::new(),
+            ints: vec![1],
+        });
+        assert_eq!(module.abi_alignment(barrier), 4);
+        assert_eq!(module.preferred_alignment(barrier), 4);
+    }
+
+    #[test]
+    fn spirv_type_array_uses_padded_element_stride() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-i64:128".to_string());
+        let ty = module.types.intern(Type::Target {
+            name: "spirv.Type".into(),
+            types: Vec::new(),
+            ints: vec![0, 16, 64],
+        });
+        assert_eq!(module.type_store_size(ty), 32);
+        assert_eq!(module.type_alloc_size(ty), 32);
+        assert_eq!(module.type_bit_width(ty), Some(256));
     }
 
     #[test]
@@ -638,11 +1413,25 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
             visit(value);
             visit(ptr);
         }
+        InstKind::AtomicRmw { ptr, value, .. } => {
+            visit(ptr);
+            visit(value);
+        }
+        InstKind::CmpXchg { data } => {
+            visit(&mut data.ptr);
+            visit(&mut data.cmp);
+            visit(&mut data.new);
+        }
         InstKind::Gep { ptr, .. } => visit(ptr),
-        InstKind::Call { callee, args, .. } => {
-            visit(callee);
-            for arg in args {
+        InstKind::Call { data, .. } => {
+            visit(&mut data.callee);
+            for arg in &mut data.args {
                 visit(arg);
+            }
+            for bundle in &mut data.operand_bundles {
+                for input in &mut bundle.inputs {
+                    visit(input);
+                }
             }
         }
         InstKind::Phi { incoming } => {
@@ -667,6 +1456,674 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
         }
         InstKind::CondBr { cond, .. } => visit(cond),
         InstKind::Switch { value, .. } => visit(value),
-        InstKind::Br { .. } | InstKind::Unreachable => {}
+        InstKind::ExtractValue { aggregate, .. } => visit(aggregate),
+        InstKind::InsertValue { data } => {
+            visit(&mut data.aggregate);
+            visit(&mut data.value);
+        }
+        InstKind::ExtractElement { vector, index } => {
+            visit(vector);
+            visit(index);
+        }
+        InstKind::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            visit(vector);
+            visit(value);
+            visit(index);
+        }
+        InstKind::ShuffleVector {
+            first,
+            second,
+            mask,
+        } => {
+            visit(first);
+            visit(second);
+            visit(mask);
+        }
+        InstKind::Freeze { value } => visit(value),
+        InstKind::VaArg { list, .. } => visit(list),
+        InstKind::IndirectBr { address, .. } => visit(address),
+        InstKind::CallBr { data, .. } | InstKind::Invoke { data, .. } => {
+            visit(&mut data.callee);
+            for arg in &mut data.args {
+                visit(arg);
+            }
+            for bundle in &mut data.operand_bundles {
+                for input in &mut bundle.inputs {
+                    visit(input);
+                }
+            }
+        }
+        InstKind::LandingPad { clauses, .. } => {
+            for (_, value) in clauses {
+                visit(value);
+            }
+        }
+        InstKind::Resume { value } => visit(value),
+        InstKind::CatchSwitch { parent_pad, .. } => {
+            if let Some(parent_pad) = parent_pad {
+                visit(parent_pad);
+            }
+        }
+        InstKind::CatchPad { parent_pad, args } | InstKind::CleanupPad { parent_pad, args } => {
+            if let Some(parent_pad) = parent_pad {
+                visit(parent_pad);
+            }
+            for arg in args {
+                visit(arg);
+            }
+        }
+        InstKind::CatchRet { catch_pad, .. } => visit(catch_pad),
+        InstKind::CleanupRet { cleanup_pad, .. } => visit(cleanup_pad),
+        InstKind::Fence { .. } | InstKind::Br { .. } | InstKind::Unreachable => {}
     }
+}
+
+/// Adds the LLVM 19 default layout entries that the assembly writer always
+/// prints, so textual and bitcode round trips agree with `llvm-dis`.
+impl Module {
+    /// Returns the data layout's default alloca address space.
+    pub fn alloca_address_space(&self) -> u32 {
+        self.data_layout
+            .as_deref()
+            .and_then(|layout| {
+                layout
+                    .split('-')
+                    .find_map(|part| part.strip_prefix('A'))
+                    .and_then(|value| value.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    /// Returns the ABI alignment of a type from the module data layout.
+    pub fn abi_alignment(&self, ty: TypeId) -> u64 {
+        self.alignment_for(ty, false)
+    }
+
+    /// Returns the preferred alignment of a type from the module data layout.
+    pub fn preferred_alignment(&self, ty: TypeId) -> u64 {
+        self.alignment_for(ty, true)
+    }
+
+    fn layout_spec(&self, key: &str) -> Option<(u64, Option<u64>)> {
+        let layout = self.data_layout.as_deref()?;
+        let key = normalize_layout_key(key)?;
+        let mut spec = None;
+        for part in layout.split('-') {
+            let Some((name, rest)) = part.split_once(':') else {
+                continue;
+            };
+            if normalize_layout_key(name) != Some(key) {
+                continue;
+            }
+            let mut values = rest.split(':');
+            let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+                continue;
+            };
+            let preferred = values
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|value| value / 8);
+            spec = Some((abi / 8, preferred));
+        }
+        spec
+    }
+
+    /// Decodes `p[addrspace]:size:abi[:preferred[:index]]` in bits.
+    fn pointer_layout(&self, addrspace: u32) -> Option<(u64, u64, u64)> {
+        let layout = self.data_layout.as_deref()?;
+        let mut exact = None;
+        let mut address_space_zero = None;
+        for part in layout.split('-') {
+            let Some((name, rest)) = part.split_once(':') else {
+                continue;
+            };
+            let Some(spec_addrspace) = parse_pointer_addrspace(name) else {
+                continue;
+            };
+            let mut values = rest.split(':');
+            let Some(size) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+                continue;
+            };
+            let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+                continue;
+            };
+            if size == 0 || size > MAX_POINTER_BITS {
+                continue;
+            }
+            let size_bits = size;
+            let abi = (abi / 8).max(1);
+            let preferred = values
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|value| (value / 8).max(1))
+                .unwrap_or(abi);
+            let spec = (size_bits, abi, preferred);
+            if spec_addrspace == 0 {
+                address_space_zero = Some(spec);
+            }
+            if spec_addrspace == addrspace {
+                exact = Some(spec);
+            }
+        }
+        exact.or(address_space_zero)
+    }
+
+    fn pointer_size(&self, addrspace: u32) -> u64 {
+        self.pointer_bits(addrspace).div_ceil(8)
+    }
+
+    fn pointer_bits(&self, addrspace: u32) -> u64 {
+        self.pointer_layout(addrspace)
+            .map(|(size_bits, _, _)| size_bits)
+            .unwrap_or(64)
+    }
+
+    fn pointer_alignment(&self, addrspace: u32, preferred: bool) -> u64 {
+        self.pointer_layout(addrspace)
+            .map(|(_, abi, pref)| if preferred { pref } else { abi })
+            .unwrap_or(8)
+    }
+
+    fn aggregate_alignment(&self) -> (u64, u64) {
+        self.layout_spec("a")
+            .map(|(abi, pref)| (abi, pref.unwrap_or(abi)))
+            .unwrap_or((1, 8))
+    }
+
+    pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
+        match self.types.get(ty) {
+            Type::Int(bits) => Some(u64::from(*bits)),
+            Type::Float(kind) => Some(u64::from(kind.bits())),
+            Type::Pointer(addrspace) => Some(self.pointer_bits(*addrspace)),
+            Type::Array { elem, len } => self.type_bit_width(*elem)?.checked_mul(*len),
+            Type::Vector { elem, len, .. } => {
+                self.type_bit_width(*elem)?.checked_mul(u64::from(*len))
+            }
+            Type::Struct { .. } => self.type_store_size(ty).checked_mul(8),
+            Type::X86Mmx => Some(64),
+            Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
+                TargetLayout::Pointer(addrspace) => Some(self.pointer_bits(addrspace)),
+                TargetLayout::Int(bits) => Some(u64::from(bits)),
+                TargetLayout::Array { elem_bits, len } => {
+                    Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
+                }
+                TargetLayout::FixedVector { elem_bits, len }
+                | TargetLayout::ScalableVector { elem_bits, len } => {
+                    Some(u64::from(elem_bits).checked_mul(len)?)
+                }
+                TargetLayout::Void => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Returns true when a type has a complete by-value layout.
+    pub fn is_sized_type(&self, ty: TypeId) -> bool {
+        self.is_sized_type_inner(ty, &mut HashSet::new(), &mut FastHashMap::default())
+    }
+
+    fn is_sized_type_inner(
+        &self,
+        ty: TypeId,
+        active: &mut HashSet<TypeId>,
+        completed: &mut FastHashMap<TypeId, bool>,
+    ) -> bool {
+        if let Some(sized) = completed.get(&ty) {
+            return *sized;
+        }
+        if !active.insert(ty) {
+            return false;
+        }
+        let sized = match self.types.get(ty) {
+            Type::Int(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx => true,
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                self.is_sized_type_inner(*elem, active, completed)
+            }
+            Type::Struct { fields, .. } => fields
+                .iter()
+                .all(|field| self.is_sized_type_inner(*field, active, completed)),
+            Type::Target { name, types, ints } => {
+                !matches!(self.target_layout(name, types, ints), TargetLayout::Void)
+            }
+            _ => false,
+        };
+        active.remove(&ty);
+        completed.insert(ty, sized);
+        sized
+    }
+
+    /// Returns the allocation size of a type in bytes.
+    pub fn type_alloc_size(&self, ty: TypeId) -> u64 {
+        let mut cache = LayoutCache::default();
+        self.type_alloc_size_cached(ty, &mut cache)
+    }
+
+    fn type_alloc_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
+        let store = self.type_store_size_cached(ty, cache);
+        let align = self.alignment_for_cached(ty, false, cache).max(1);
+        store.div_ceil(align) * align
+    }
+
+    /// Returns the store size of a type in bytes.
+    pub fn type_store_size(&self, ty: TypeId) -> u64 {
+        let mut cache = LayoutCache::default();
+        self.type_store_size_cached(ty, &mut cache)
+    }
+
+    fn type_store_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
+        if let Some(size) = cache.store_size.get(&ty) {
+            return *size;
+        }
+        let size = match self.types.get(ty) {
+            Type::Int(bits) => u64::from(*bits).div_ceil(8),
+            Type::Float(kind) => u64::from(kind.bits()).div_ceil(8),
+            Type::Pointer(addrspace) => self.pointer_size(*addrspace),
+            Type::Array { elem, len } => self
+                .type_alloc_size_cached(*elem, cache)
+                .saturating_mul(*len),
+            Type::Vector { .. } => self.type_bit_width(ty).map_or(0, |bits| bits.div_ceil(8)),
+            Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
+                TargetLayout::Pointer(addrspace) => self.pointer_size(addrspace),
+                TargetLayout::Int(bits) => u64::from(bits).div_ceil(8),
+                TargetLayout::Array { elem_bits, len } => self.target_array_size(elem_bits, len),
+                TargetLayout::FixedVector { elem_bits, len }
+                | TargetLayout::ScalableVector { elem_bits, len } => {
+                    u64::from(elem_bits).saturating_mul(len).div_ceil(8)
+                }
+                TargetLayout::Void => 0,
+            },
+            Type::Struct { fields, packed, .. } => {
+                let mut offset = 0u64;
+                let mut align = 1u64;
+                for field in fields {
+                    let field_align = if *packed {
+                        1
+                    } else {
+                        self.alignment_for_cached(*field, false, cache)
+                    };
+                    align = align.max(field_align);
+                    if !*packed {
+                        offset = offset.div_ceil(field_align) * field_align;
+                    }
+                    offset = offset.saturating_add(self.type_store_size_cached(*field, cache));
+                }
+                if *packed {
+                    offset
+                } else {
+                    offset.div_ceil(align) * align
+                }
+            }
+            Type::X86Mmx => 8,
+            _ => 0,
+        };
+        cache.store_size.insert(ty, size);
+        size
+    }
+
+    fn integer_alignment(&self, bits: u32, preferred: bool) -> u64 {
+        const DEFAULTS: [(u32, u64, u64); 5] =
+            [(1, 1, 1), (8, 1, 1), (16, 2, 2), (32, 4, 4), (64, 4, 8)];
+        if let Some((abi, pref)) = self.layout_spec(&format!("i{bits}")) {
+            return if preferred { pref.unwrap_or(abi) } else { abi };
+        }
+        let mut best: Option<(u32, u64, u64)> = None;
+        let mut largest = DEFAULTS[4];
+        let mut consider = |width: u32, abi: u64, pref: u64| {
+            if width >= largest.0 {
+                largest = (width, abi, pref);
+            }
+            if width >= bits && best.is_none_or(|(best_width, _, _)| width <= best_width) {
+                best = Some((width, abi, pref));
+            }
+        };
+        for &(width, abi, pref) in &DEFAULTS {
+            consider(width, abi, pref);
+        }
+        if let Some(layout) = self.data_layout.as_deref() {
+            for part in layout.split('-') {
+                let Some(rest) = part.strip_prefix('i') else {
+                    continue;
+                };
+                let Some((width, rest)) = rest.split_once(':') else {
+                    continue;
+                };
+                let Ok(width) = width.parse::<u32>() else {
+                    continue;
+                };
+                let mut values = rest.split(':');
+                let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let pref = values
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(abi);
+                consider(width, (abi / 8).max(1), (pref / 8).max(1));
+            }
+        }
+        let (_, abi, pref) = best.unwrap_or(largest);
+        if preferred { pref } else { abi }
+    }
+
+    fn alignment_for(&self, ty: TypeId, preferred: bool) -> u64 {
+        if !matches!(self.types.get(ty), Type::Array { .. } | Type::Struct { .. }) {
+            return self.scalar_alignment(ty, preferred).unwrap_or(1);
+        }
+        let mut cache = LayoutCache::default();
+        self.alignment_for_cached(ty, preferred, &mut cache)
+    }
+
+    fn scalar_alignment(&self, ty: TypeId, preferred: bool) -> Option<u64> {
+        Some(match self.types.get(ty) {
+            Type::Int(bits) => self.integer_alignment(*bits, preferred),
+            Type::Float(kind) => {
+                let key = format!("f{}", kind.bits());
+                self.layout_spec(&key)
+                    .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
+                    .unwrap_or_else(|| {
+                        let bytes = u64::from(kind.bits()).div_ceil(8);
+                        bytes.next_power_of_two().max(1)
+                    })
+            }
+            Type::Pointer(addrspace) => self.pointer_alignment(*addrspace, preferred),
+            Type::Vector { elem, .. } => {
+                let bits = self.type_bit_width(ty).unwrap_or(0);
+                self.vector_alignment(bits, preferred, || self.alignment_for(*elem, preferred))
+            }
+            Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
+                TargetLayout::Pointer(addrspace) => self.pointer_alignment(addrspace, preferred),
+                TargetLayout::Int(bits) => self.integer_alignment(bits, preferred),
+                TargetLayout::Array { elem_bits, .. } => {
+                    self.integer_alignment(elem_bits, preferred)
+                }
+                TargetLayout::FixedVector { elem_bits, len }
+                | TargetLayout::ScalableVector { elem_bits, len } => {
+                    self.vector_alignment(u64::from(elem_bits) * len, preferred, || {
+                        self.integer_alignment(elem_bits, preferred)
+                    })
+                }
+                TargetLayout::Void => 1,
+            },
+            _ => return None,
+        })
+    }
+
+    fn alignment_for_cached(&self, ty: TypeId, preferred: bool, cache: &mut LayoutCache) -> u64 {
+        if let Some(align) = cache.alignment(ty, preferred) {
+            return align;
+        }
+        let align = match self.types.get(ty) {
+            Type::Array { elem, .. } => self.alignment_for_cached(*elem, preferred, cache),
+            Type::Struct { fields, packed, .. } => {
+                if *packed && !preferred {
+                    1
+                } else {
+                    let layout = if *packed {
+                        1
+                    } else {
+                        fields
+                            .iter()
+                            .map(|field| self.alignment_for_cached(*field, false, cache))
+                            .max()
+                            .unwrap_or(1)
+                    };
+                    let (abi, pref) = self.aggregate_alignment();
+                    (if preferred { pref } else { abi }).max(layout)
+                }
+            }
+            _ => self.scalar_alignment(ty, preferred).unwrap_or(1),
+        };
+        cache.set_alignment(ty, preferred, align);
+        align
+    }
+
+    fn target_layout(&self, name: &str, types: &[TypeId], ints: &[u32]) -> TargetLayout {
+        if self.llvm19_compat && name.starts_with("spirv.") {
+            return TargetLayout::Pointer(0);
+        }
+        match name {
+            "spirv.Image" | "spirv.SignedImage" => TargetLayout::Pointer(0),
+            "spirv.IntegralConstant" | "spirv.Literal" => TargetLayout::Void,
+            "spirv.Type" => {
+                let size = ints.get(1).copied().unwrap_or(0);
+                let alignment = ints.get(2).copied().unwrap_or(0);
+                if size > 0 && alignment > 0 {
+                    TargetLayout::Array {
+                        elem_bits: alignment,
+                        len: u64::from(size) * 8 / u64::from(alignment),
+                    }
+                } else {
+                    TargetLayout::Int(32)
+                }
+            }
+            "spirv.Padding" | "dx.Padding" => TargetLayout::Array {
+                elem_bits: 8,
+                len: u64::from(ints.first().copied().unwrap_or(0)),
+            },
+            "amdgpu.stridemark" => TargetLayout::Void,
+            _ if name.starts_with("spirv.") => TargetLayout::Pointer(0),
+            "llvm.test.vectorelement" => TargetLayout::Int(32),
+            _ if name.starts_with("dx.") => TargetLayout::Pointer(0),
+            "wasm.funcref" | "wasm.externref" => TargetLayout::Pointer(0),
+            "aarch64.svcount" => TargetLayout::ScalableVector {
+                elem_bits: 1,
+                len: 16,
+            },
+            "riscv.vector.tuple" => {
+                let min_len = types
+                    .first()
+                    .and_then(|ty| match self.types.get(*ty) {
+                        Type::Vector {
+                            len,
+                            scalable: true,
+                            ..
+                        } => Some(u64::from(*len)),
+                        _ => None,
+                    })
+                    .unwrap_or(1);
+                TargetLayout::ScalableVector {
+                    elem_bits: 8,
+                    len: min_len.max(8) * u64::from(ints.first().copied().unwrap_or(1)),
+                }
+            }
+            "amdgcn.named.barrier" => TargetLayout::FixedVector {
+                elem_bits: 32,
+                len: 4,
+            },
+            _ => TargetLayout::Void,
+        }
+    }
+
+    fn target_array_size(&self, elem_bits: u32, len: u64) -> u64 {
+        let elem_size = u64::from(elem_bits).div_ceil(8);
+        let align = self.integer_alignment(elem_bits, false).max(1);
+        elem_size
+            .div_ceil(align)
+            .saturating_mul(align)
+            .saturating_mul(len)
+    }
+
+    fn vector_alignment<F>(&self, bits: u64, preferred: bool, element_alignment: F) -> u64
+    where
+        F: FnOnce() -> u64,
+    {
+        if let Some((abi, pref)) = self.layout_spec(&format!("v{bits}")) {
+            return if preferred { pref.unwrap_or(abi) } else { abi };
+        }
+        if self
+            .data_layout
+            .as_deref()
+            .is_some_and(|layout| layout.split('-').any(|part| part == "ve"))
+        {
+            return element_alignment();
+        }
+        bits.div_ceil(8).next_power_of_two().max(1)
+    }
+}
+
+const MAX_POINTER_BITS: u64 = (1 << 24) - 1;
+
+pub(crate) fn validate_data_layout(layout: &str) -> core::result::Result<(), String> {
+    for part in layout.split('-') {
+        let Some((name, rest)) = part.split_once(':') else {
+            continue;
+        };
+        if parse_pointer_addrspace(name).is_none() {
+            continue;
+        }
+        let size = rest
+            .split(':')
+            .next()
+            .and_then(|value| value.parse::<u64>().ok());
+        if !matches!(size, Some(size) if size != 0 && size <= MAX_POINTER_BITS) {
+            return Err("pointer size must be a non-zero 24-bit integer".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn normalize_layout_key(name: &str) -> Option<(u8, u32)> {
+    let (specifier, rest) = name.split_at_checked(1)?;
+    let specifier = *specifier.as_bytes().first()?;
+    match specifier {
+        b'a' => {
+            if rest.is_empty() || rest.parse::<u32>().ok() == Some(0) {
+                Some((b'a', 0))
+            } else {
+                None
+            }
+        }
+        b'i' | b'f' | b'v' => Some((specifier, rest.parse::<u32>().ok()?)),
+        _ => None,
+    }
+}
+
+fn parse_pointer_addrspace(name: &str) -> Option<u32> {
+    let mut rest = name.strip_prefix('p')?;
+    while let Some(flag) = rest.chars().next() {
+        match flag {
+            'e' | 'u' | 'z' | 'o' => rest = &rest[1..],
+            c if c.is_ascii_alphabetic() => return None,
+            _ => break,
+        }
+    }
+    if rest.is_empty() {
+        Some(0)
+    } else {
+        rest.parse::<u32>().ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetLayout {
+    Void,
+    Pointer(u32),
+    Int(u32),
+    Array { elem_bits: u32, len: u64 },
+    FixedVector { elem_bits: u32, len: u64 },
+    ScalableVector { elem_bits: u32, len: u64 },
+}
+
+#[derive(Default)]
+struct LayoutCache {
+    abi_alignment: FastHashMap<TypeId, u64>,
+    preferred_alignment: FastHashMap<TypeId, u64>,
+    store_size: FastHashMap<TypeId, u64>,
+}
+
+impl LayoutCache {
+    fn alignment(&self, ty: TypeId, preferred: bool) -> Option<u64> {
+        if preferred {
+            self.preferred_alignment.get(&ty).copied()
+        } else {
+            self.abi_alignment.get(&ty).copied()
+        }
+    }
+
+    fn set_alignment(&mut self, ty: TypeId, preferred: bool, align: u64) {
+        if preferred {
+            self.preferred_alignment.insert(ty, align);
+        } else {
+            self.abi_alignment.insert(ty, align);
+        }
+    }
+}
+
+pub fn canonicalize_data_layout(layout: &str, triple: Option<&str>) -> String {
+    let mut parts: Vec<String> = layout.split('-').map(str::to_string).collect();
+    let triple = triple.unwrap_or("");
+    let is_x86 = matches!(
+        triple.split('-').next().unwrap_or(""),
+        "i386" | "i486" | "i586" | "i686" | "x86_64" | "amd64"
+    ) || triple.starts_with("x86_64");
+    if is_x86 && parts.iter().any(|part| part == "m:e") {
+        let mut index = 0;
+        while index < parts.len()
+            && (parts[index] == "e"
+                || parts[index] == "E"
+                || parts[index].starts_with("m:")
+                || parts[index].starts_with('p'))
+        {
+            index += 1;
+        }
+        for spec in ["p270:32:32", "p271:32:32", "p272:64:64"] {
+            let key = spec.split(':').next().unwrap();
+            let addrspace = parse_pointer_addrspace(key).unwrap();
+            let present = parts.iter().any(|part| {
+                part.split_once(':')
+                    .and_then(|(name, _)| parse_pointer_addrspace(name))
+                    == Some(addrspace)
+            });
+            if !present {
+                parts.insert(index, spec.to_string());
+                index += 1;
+            }
+        }
+    }
+    if is_x86
+        && !triple.contains("-iamcu")
+        && parts.iter().any(|part| {
+            part.starts_with('i')
+                && part.split(':').next().is_some_and(|width| {
+                    width.len() > 1 && width[1..].chars().all(|ch| ch.is_ascii_digit())
+                })
+        })
+        && !parts.iter().any(|part| part.starts_with("i128:"))
+    {
+        let index = parts
+            .iter()
+            .position(|part| {
+                part.starts_with('f')
+                    || part.starts_with('v')
+                    || part.starts_with('a')
+                    || part.starts_with('s')
+                    || part.starts_with('n')
+                    || part.starts_with('S')
+            })
+            .unwrap_or(parts.len());
+        parts.insert(index, "i128:128".to_string());
+    }
+    parts.join("-")
+}
+
+fn retarget_operand_type(types: &TypeTable, operand: &mut Operand, expected: TypeId) -> Result<()> {
+    if !types.is_valid(operand.ty) {
+        operand.ty = expected;
+        return Ok(());
+    }
+    let (Type::Pointer(actual), Type::Pointer(wanted)) =
+        (types.get(operand.ty), types.get(expected))
+    else {
+        return Ok(());
+    };
+    if actual != wanted {
+        return Err(Error::parse(format!(
+            "forward reference uses pointer address space {actual}, but the declaration uses {wanted}"
+        )));
+    }
+    Ok(())
 }

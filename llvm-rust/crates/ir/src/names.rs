@@ -19,7 +19,7 @@ pub fn is_unquoted_name(name: &str) -> bool {
 }
 
 fn is_name_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'$' | b'.' | b'_')
+    byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'.' | b'_')
 }
 
 fn is_name_char(byte: u8) -> bool {
@@ -35,7 +35,7 @@ pub fn write_name(f: &mut impl fmt::Write, name: &str) -> fmt::Result {
     for byte in name.bytes() {
         match byte {
             b'"' => f.write_str("\\22")?,
-            b'\\' => f.write_str("\\5C")?,
+            b'\\' => f.write_str("\\\\")?,
             0x20..=0x7e => f.write_char(byte as char)?,
             _ => write!(f, "\\{byte:02X}")?,
         }
@@ -109,7 +109,19 @@ mod tests {
         assert_eq!(quote_name("main"), "main");
         assert_eq!(quote_name("a b"), "\"a b\"");
         assert_eq!(quote_name("a\"b"), "\"a\\22b\"");
-        assert_eq!(quote_name("a\\b"), "\"a\\5Cb\"");
+        assert_eq!(quote_name("a\\b"), "\"a\\\\b\"");
+    }
+
+    #[test]
+    fn quotes_bytes_with_hex_escapes() {
+        assert_eq!(quote_bytes(b"a\"b\\\x00\x1f"), "\"a\\22b\\\\\\00\\1F\"");
+    }
+
+    #[test]
+    fn name_bytes_round_trip() {
+        let bytes = [0x00, 0x41, 0x7f, 0x80, 0xff];
+        assert_eq!(encode_name_bytes(&decode_name_bytes(&bytes)), bytes);
+        assert_eq!(encode_name_bytes("α"), "α".as_bytes());
     }
 
     #[test]
@@ -121,18 +133,50 @@ mod tests {
     }
 }
 
-/// Formats a byte string as an LLVM string literal, including quotes.
-pub fn quote_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() + 2);
+/// Decodes raw LLVM name bytes into a string that preserves every byte.
+pub fn decode_name_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| *byte as char).collect()
+}
+
+/// Encodes a string produced by [`decode_name_bytes`] back to raw bytes.
+///
+/// Characters up to `U+00FF` represent one raw byte; wider characters are
+/// UTF-8 encoded so direct callers can pass ordinary Rust strings.
+pub fn encode_name_bytes(name: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(name.len());
+    let mut buffer = [0u8; 4];
+    for ch in name.chars() {
+        if ch as u32 <= 0xFF {
+            bytes.push(ch as u8);
+        } else {
+            bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+        }
+    }
+    bytes
+}
+
+/// Writes a byte string as an LLVM string literal, including quotes.
+pub fn write_quoted_bytes(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     out.push('"');
     for &byte in bytes {
         match byte {
             b'"' => out.push_str("\\22"),
-            b'\\' => out.push_str("\\5C"),
+            b'\\' => out.push_str("\\\\"),
             0x20..=0x7e => out.push(byte as char),
-            _ => out.push_str(&format!("\\{byte:02X}")),
+            _ => {
+                out.push('\\');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
         }
     }
     out.push('"');
+}
+
+/// Formats a byte string as an LLVM string literal, including quotes.
+pub fn quote_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 2);
+    write_quoted_bytes(&mut out, bytes);
     out
 }

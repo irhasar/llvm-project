@@ -1,10 +1,12 @@
 //! Constants and the module-level constant pool.
 
-use llvm_rust_support::{Arena, Idx};
+use llvm_rust_support::{Arena, Idx, Symbol};
 
 use crate::function::FuncId;
+use crate::inst::{BinOp, CastOp, GepIndex};
 use crate::module::GlobalId;
 use crate::ty::TypeId;
+use crate::value::Operand;
 
 /// Handle to a constant.
 pub type ConstId = Idx<Constant>;
@@ -23,6 +25,7 @@ pub enum ConstKind {
     Int(u128),
     /// Floating-point bit pattern. `f32` uses the low 32 bits.
     Float(u64),
+    Float128(u128),
     Null,
     Undef,
     Poison,
@@ -33,8 +36,67 @@ pub enum ConstKind {
     String(Vec<u8>),
     /// Metadata string, spelled `!"..."`.
     MetadataString(String),
+    /// Constant expression such as a GEP or a pointer cast.
+    Expr(ConstExpr),
     Global(GlobalId),
     Function(FuncId),
+    /// `blockaddress(@function, %block)`.
+    BlockAddress {
+        function: FuncId,
+        block: Symbol,
+    },
+    /// `asm [sideeffect] [alignstack] [inteldialect] [unwind] "...", "..."`.
+    InlineAsm {
+        fn_ty: TypeId,
+        asm: Vec<u8>,
+        constraints: Vec<u8>,
+        sideeffect: bool,
+        alignstack: bool,
+        inteldialect: bool,
+        unwind: bool,
+    },
+}
+
+/// A constant expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConstExpr {
+    /// `getelementptr` over constant operands.
+    Gep {
+        flags: u32,
+        inrange: Option<(i128, i128)>,
+        source_ty: TypeId,
+        ptr: Operand,
+        indices: Vec<GepIndex>,
+    },
+    /// A cast between constant operands.
+    Cast {
+        op: CastOp,
+        value: Operand,
+    },
+    /// `dso_local_equivalent` over a global function value.
+    DsoLocalEquivalent {
+        value: Operand,
+    },
+    /// A binary operation over constant operands.
+    Binary {
+        op: BinOp,
+        lhs: Operand,
+        rhs: Operand,
+        flags: u32,
+    },
+    InsertElement {
+        vector: Operand,
+        value: Operand,
+        index: Operand,
+    },
+    ShuffleVector {
+        lhs: Operand,
+        rhs: Operand,
+        mask: Operand,
+    },
+    Ptrauth {
+        operands: Vec<Operand>,
+    },
 }
 
 impl Constant {

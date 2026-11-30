@@ -1,4 +1,6 @@
-use llvm_rust_ir::{parse_module, print_module, verify_module};
+use llvm_rust_ir::{
+    ParseOptions, parse_module, parse_module_with_options, print_module, verify_module,
+};
 
 fn roundtrip(source: &str) -> String {
     let module = parse_module(source)
@@ -88,6 +90,176 @@ exit:
 }
 
 #[test]
+fn inline_asm_and_callbr() {
+    let source = r#"
+define void @jump() {
+entry:
+  callbr void asm sideeffect "jmp ${0:l}", "!i"() to label %fallthrough [label %indirect]
+
+fallthrough:
+  ret void
+
+indirect:
+  ret void
+}
+
+define i32 @with_result(i32 %x) {
+entry:
+  %r = callbr i32 asm "add $0, $1", "=r,r,!i"(i32 %x) to label %fallthrough [label %indirect]
+
+fallthrough:
+  ret i32 %r
+
+indirect:
+  ret i32 0
+}
+
+define void @asm_call() {
+entry:
+  call void asm sideeffect "nop", ""()
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(
+            "callbr void asm sideeffect \"jmp ${0:l}\", \"!i\"()\n          to label %fallthrough [label %indirect]"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "%r = callbr i32 asm \"add $0, $1\", \"=r,r,!i\"(i32 %x)\n          to label %fallthrough [label %indirect]"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("call void asm sideeffect \"nop\", \"\"()"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn exception_handling_roundtrip() {
+    let source = r#"
+declare i32 @may_throw()
+declare i32 @__gxx_personality_v0(...)
+
+define i32 @f() personality ptr @__gxx_personality_v0 {
+entry:
+  %r = invoke i32 @may_throw() to label %normal unwind label %lpad
+
+normal:
+  ret i32 %r
+
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup catch ptr null filter [0 x ptr] zeroinitializer
+  resume { ptr, i32 } %lp
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("personality ptr @__gxx_personality_v0"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "%r = invoke i32 @may_throw()\n          to label %normal unwind label %lpad"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "landingpad { ptr, i32 }\n          cleanup\n          catch ptr null\n          filter [0 x ptr] zeroinitializer"
+        ),
+        "{printed}"
+    );
+    assert!(printed.contains("resume { ptr, i32 } %lp"), "{printed}");
+}
+
+#[test]
+fn windows_exception_handling_roundtrip() {
+    let source = r#"
+declare void @may_throw()
+declare i32 @__CxxFrameHandler3(...)
+declare void @dtor(ptr)
+
+define void @f() personality ptr @__CxxFrameHandler3 {
+entry:
+  invoke void @may_throw() to label %cont unwind label %dispatch
+
+dispatch:
+  %cs = catchswitch within none [label %catch1, label %catch2] unwind label %cleanup
+
+catch1:
+  %cp1 = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp1 to label %cont
+
+catch2:
+  %cp2 = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp2 to label %cont
+
+cleanup:
+  %lp = cleanuppad within none [ptr @dtor]
+  cleanupret from %lp unwind to caller
+
+cont:
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(
+            "%cs = catchswitch within none [label %catch1, label %catch2] unwind label %cleanup"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%cp1 = catchpad within %cs [ptr null, i32 64, ptr null]"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("catchret from %cp1\n          to label %cont"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%lp = cleanuppad within none [ptr @dtor]"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("cleanupret from %lp unwind to caller"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn verifier_requires_personality_for_landingpad() {
+    let source = r#"
+declare i32 @may_throw()
+
+define i32 @f() {
+entry:
+  %r = invoke i32 @may_throw() to label %normal unwind label %lpad
+
+normal:
+  ret i32 %r
+
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+"#;
+    let module = parse_module(source).expect("parse");
+    let errors = verify_module(&module).expect_err("missing personality");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("requires a personality")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn gep_switch_select_and_casts() {
     let source = r#"
 %struct.pair = type { i32, i8 }
@@ -115,10 +287,9 @@ default:
     let printed = roundtrip(source);
     assert!(printed.contains("%slot = getelementptr inbounds %struct.pair, ptr %p, i64 0, i32 0"));
     assert!(printed.contains("%sel = select i1 true, i32 %v, i32 %x"));
-    assert!(
-        printed
-            .contains("switch i32 %sel, label %default [ i32 0, label %zero i32 1, label %one ]")
-    );
+    assert!(printed.contains(
+        "switch i32 %sel, label %default [\n    i32 0, label %zero\n    i32 1, label %one\n  ]"
+    ));
     assert!(printed.contains("%z = zext i32 %sel to i64"));
 }
 
@@ -136,8 +307,8 @@ entry:
 "#;
     let printed = roundtrip(source);
     assert!(printed.contains("fmul fast double %a, %b"));
-    assert!(printed.contains("fcmp oeq double %n, 0x0000000000000000"));
-    assert!(printed.contains("select i1 %c, double 0x3FF0000000000000, double %n"));
+    assert!(printed.contains("fcmp oeq double %n, 0.000000e+00"));
+    assert!(printed.contains("select i1 %c, double 1.000000e+00, double %n"));
 }
 
 #[test]
@@ -149,7 +320,7 @@ fn advanced_ir_features() {
 @tls = thread_local(localexec) global i32 0, section ".tdata", align 4
 @wide = global i128 170141183460469231731687303715884105727
 @neg = global i128 -1
-@one = global float 0x3FF0000000000000
+@one = global float 1.000000e+00
 @op = external global %opaque
 
 declare void @sink(ptr byval(%node) align 8, i32 signext)
@@ -173,15 +344,361 @@ define i32 @f(i32 %x) align 16 {
     assert!(printed.contains("%opaque = type opaque"));
     assert!(
         printed
-            .contains("@tls = thread_local(localexec) global i32 0, align 4, section \".tdata\"")
+            .contains("@tls = thread_local(localexec) global i32 0, section \".tdata\", align 4")
     );
     assert!(printed.contains("@wide = global i128 170141183460469231731687303715884105727"));
     assert!(printed.contains("@neg = global i128 -1"));
-    assert!(printed.contains("@one = global float 0x3FF0000000000000"));
+    assert!(printed.contains("@one = global float 1.000000e+00"));
     assert!(printed.contains("declare void @sink(ptr byval(%node) align 8, i32 signext)"));
     assert!(printed.contains("define i32 @f(i32 %x) align 16"));
     assert!(printed.contains("%3 = phi i32 [ %1, %0 ], [ %3, %2 ]"));
     assert!(printed.contains("call void @sink(ptr null, i32 signext %4)"));
+}
+
+#[test]
+fn aggregate_and_vector_element_ops() {
+    let source = r#"
+%pair = type { i32, [2 x i8] }
+
+define i32 @extract_pair(%pair %p) {
+entry:
+  %v = extractvalue %pair %p, 1, 0
+  %x = sext i8 %v to i32
+  ret i32 %x
+}
+
+define %pair @insert_pair(%pair %p, i8 %v) {
+entry:
+  %q = insertvalue %pair %p, i8 %v, 1, 1
+  ret %pair %q
+}
+
+define i32 @vector_ops(<4 x i32> %v, i32 %idx) {
+entry:
+  %e = extractelement <4 x i32> %v, i32 %idx
+  %n = insertelement <4 x i32> %v, i32 %e, i32 0
+  %r = extractelement <4 x i32> %n, i32 0
+  ret i32 %r
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%v = extractvalue %pair %p, 1, 0"));
+    assert!(printed.contains("%q = insertvalue %pair %p, i8 %v, 1, 1"));
+    assert!(printed.contains("%e = extractelement <4 x i32> %v, i32 %idx"));
+    assert!(printed.contains("%n = insertelement <4 x i32> %v, i32 %e, i32 0"));
+}
+
+#[test]
+fn vector_arithmetic_and_shufflevector() {
+    let source = r#"
+define <4 x i32> @vector_int(<4 x i32> %a, <4 x i32> %b) {
+entry:
+  %sum = add <4 x i32> %a, %b
+  %cmp = icmp slt <4 x i32> %sum, %a
+  %sel = select <4 x i1> %cmp, <4 x i32> %sum, <4 x i32> %a
+  ret <4 x i32> %sel
+}
+
+define <2 x double> @vector_float(<2 x double> %a, <2 x double> %b) {
+entry:
+  %sum = fadd <2 x double> %a, %b
+  %cmp = fcmp olt <2 x double> %sum, %a
+  %sel = select <2 x i1> %cmp, <2 x double> %sum, <2 x double> %a
+  ret <2 x double> %sel
+}
+
+define <4 x i32> @vector_shuffle(<4 x i32> %a, <4 x i32> %b) {
+entry:
+  %r = shufflevector <4 x i32> %a, <4 x i32> %b, <4 x i32> <i32 0, i32 5, i32 2, i32 7>
+  ret <4 x i32> %r
+}
+
+define <2 x i32> @vector_undef_mask(<4 x i32> %a, <4 x i32> %b) {
+entry:
+  %r = shufflevector <4 x i32> %a, <4 x i32> %b, <2 x i32> undef
+  ret <2 x i32> %r
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%cmp = icmp slt <4 x i32> %sum, %a"));
+    assert!(printed.contains("%sel = select <4 x i1> %cmp, <4 x i32> %sum, <4 x i32> %a"));
+    assert!(printed.contains("%sum = fadd <2 x double> %a, %b"));
+    assert!(printed.contains("%cmp = fcmp olt <2 x double> %sum, %a"));
+    assert!(printed.contains(
+        "%r = shufflevector <4 x i32> %a, <4 x i32> %b, <4 x i32> <i32 0, i32 5, i32 2, i32 7>"
+    ));
+    assert!(printed.contains("%r = shufflevector <4 x i32> %a, <4 x i32> %b, <2 x i32> poison"));
+}
+
+#[test]
+fn freeze_and_fences() {
+    let source = r#"
+define i32 @freeze_int(i32 %x) {
+entry:
+  %f = freeze i32 %x
+  ret i32 %f
+}
+
+define <4 x i32> @freeze_vector(<4 x i32> %v) {
+entry:
+  %f = freeze <4 x i32> %v
+  ret <4 x i32> %f
+}
+
+define void @fences() {
+entry:
+  fence acquire
+  fence release
+  fence acq_rel
+  fence seq_cst
+  fence syncscope("singlethread") seq_cst
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%f = freeze i32 %x"));
+    assert!(printed.contains("%f = freeze <4 x i32> %v"));
+    assert!(printed.contains("fence acquire"));
+    assert!(printed.contains("fence release"));
+    assert!(printed.contains("fence acq_rel"));
+    assert!(printed.contains("fence seq_cst"));
+    assert!(printed.contains("fence syncscope(\"singlethread\") seq_cst"));
+}
+
+#[test]
+fn atomic_load_store() {
+    let source = r#"
+define i32 @load_seq_cst(ptr %p) {
+entry:
+  %v = load atomic i32, ptr %p seq_cst, align 4
+  ret i32 %v
+}
+
+define void @store_release(ptr %p, i32 %v) {
+entry:
+  store atomic i32 %v, ptr %p release, align 4
+  ret void
+}
+
+define i32 @load_single(ptr %p) {
+entry:
+  %v = load atomic i32, ptr %p syncscope("singlethread") acquire, align 4
+  ret i32 %v
+}
+
+define void @store_volatile(ptr %p, i32 %v) {
+entry:
+  store atomic volatile i32 %v, ptr %p seq_cst, align 4
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%v = load atomic i32, ptr %p seq_cst, align 4"));
+    assert!(printed.contains("store atomic i32 %v, ptr %p release, align 4"));
+    assert!(
+        printed
+            .contains("%v = load atomic i32, ptr %p syncscope(\"singlethread\") acquire, align 4")
+    );
+    assert!(printed.contains("store atomic volatile i32 %v, ptr %p seq_cst, align 4"));
+}
+
+#[test]
+fn atomic_rmw_and_cmpxchg() {
+    let source = r#"
+define i32 @rmw(ptr %p, i32 %v) {
+entry:
+  %a = atomicrmw add ptr %p, i32 %v seq_cst, align 4
+  %b = atomicrmw volatile xchg ptr %p, i32 %v syncscope("singlethread") acquire, align 4
+  %c = atomicrmw fadd ptr %p, float 1.000000e+00 release, align 4
+  ret i32 %a
+}
+
+define {i32, i1} @cx(ptr %p, i32 %c, i32 %n) {
+entry:
+  %r = cmpxchg ptr %p, i32 %c, i32 %n seq_cst seq_cst, align 4
+  %r2 = cmpxchg weak volatile ptr %p, i32 %c, i32 %n acquire monotonic, align 4
+  ret {i32, i1} %r
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%a = atomicrmw add ptr %p, i32 %v seq_cst, align 4"));
+    assert!(printed.contains(
+        "%b = atomicrmw volatile xchg ptr %p, i32 %v syncscope(\"singlethread\") acquire, align 4"
+    ));
+    assert!(printed.contains("%c = atomicrmw fadd ptr %p, float 1.000000e+00 release, align 4"));
+    assert!(printed.contains("%r = cmpxchg ptr %p, i32 %c, i32 %n seq_cst seq_cst, align 4"));
+    assert!(
+        printed.contains(
+            "%r2 = cmpxchg weak volatile ptr %p, i32 %c, i32 %n acquire monotonic, align 4"
+        )
+    );
+}
+
+#[test]
+fn rejects_invalid_atomic_rmw_and_cmpxchg() {
+    let rmw_unordered = r#"
+define i32 @bad(ptr %p, i32 %v) {
+entry:
+  %a = atomicrmw add ptr %p, i32 %v unordered, align 4
+  ret i32 %a
+}
+"#;
+    assert!(parse_module(rmw_unordered).is_err());
+
+    let cmpxchg_bad_failure = r#"
+define {i32, i1} @bad(ptr %p, i32 %c, i32 %n) {
+entry:
+  %r = cmpxchg ptr %p, i32 %c, i32 %n seq_cst release, align 4
+  ret {i32, i1} %r
+}
+"#;
+    assert!(parse_module(cmpxchg_bad_failure).is_err());
+
+    let rmw_no_align = r#"
+define i32 @bad(ptr %p, i32 %v) {
+entry:
+  %a = atomicrmw add ptr %p, i32 %v seq_cst
+  ret i32 %a
+}
+"#;
+    let module = parse_module(rmw_no_align).expect("atomicrmw alignment is optional");
+    assert!(print_module(&module).contains("atomicrmw add ptr %p, i32 %v seq_cst, align 4"));
+}
+
+#[test]
+fn rejects_non_power_of_two_atomic_sizes_and_alignments() {
+    let rmw_i24 = r#"
+define void @bad(ptr %p, i24 %v) {
+entry:
+  %a = atomicrmw xchg ptr %p, i24 %v seq_cst
+  ret void
+}
+"#;
+    let module = parse_module(rmw_i24).expect("parse i24 atomicrmw");
+    let errors = verify_module(&module).expect_err("i24 atomicrmw must fail verification");
+    assert!(errors.iter().any(|error| {
+        error
+            .message
+            .contains("atomicrmw operand size must be a power-of-two byte-sized value")
+    }));
+
+    let cmpxchg_i24 = r#"
+define {i24, i1} @bad(ptr %p, i24 %c, i24 %n) {
+entry:
+  %r = cmpxchg ptr %p, i24 %c, i24 %n seq_cst seq_cst
+  ret {i24, i1} %r
+}
+"#;
+    let module = parse_module(cmpxchg_i24).expect("parse i24 cmpxchg");
+    let errors = verify_module(&module).expect_err("i24 cmpxchg must fail verification");
+    assert!(errors.iter().any(|error| {
+        error
+            .message
+            .contains("cmpxchg operand size must be a power-of-two byte-sized value")
+    }));
+
+    for ty in ["i1", "i15"] {
+        let source = format!(
+            "define {{ {ty}, i1 }} @bad(ptr %p, {ty} %c, {ty} %n) {{\nentry:\n  %r = cmpxchg ptr %p, {ty} %c, {ty} %n seq_cst seq_cst, align 8\n  ret {{ {ty}, i1 }} %r\n}}\n"
+        );
+        let module = parse_module(&source).expect("parse narrow cmpxchg");
+        let errors = verify_module(&module).expect_err("narrow cmpxchg must fail");
+        assert!(errors.iter().any(|error| {
+            error
+                .message
+                .contains("cmpxchg operand size must be a power-of-two byte-sized value")
+        }));
+    }
+
+    let bad_align = r#"
+define i32 @bad(ptr %p, i32 %v) {
+entry:
+  %a = atomicrmw add ptr %p, i32 %v seq_cst, align 3
+  ret i32 %a
+}
+"#;
+    let error = parse_module(bad_align).expect_err("align 3 must fail");
+    assert!(error.to_string().contains("power of two"), "{error}");
+}
+
+#[test]
+fn rejects_sub_byte_atomic_sizes_and_recursive_operands() {
+    for ty in ["i1", "i15"] {
+        let source = format!(
+            "define void @bad(ptr %p, {ty} %v) {{\nentry:\n  %a = atomicrmw xchg ptr %p, {ty} %v seq_cst, align 8\n  ret void\n}}\n"
+        );
+        let module = parse_module(&source).expect("parse narrow atomicrmw");
+        let errors = verify_module(&module).expect_err("narrow atomicrmw must fail");
+        assert!(errors.iter().any(|error| {
+            error
+                .message
+                .contains("atomicrmw operand size must be a power-of-two byte-sized value")
+        }));
+    }
+
+    let recursive = r#"
+define void @bad(ptr %p, %T %v) {
+entry:
+  %a = atomicrmw xchg ptr %p, %T %v seq_cst, align 8
+  ret void
+}
+
+%T = type { %T }
+"#;
+    let module = parse_module(recursive).expect("parse recursive atomicrmw");
+    let errors = verify_module(&module).expect_err("recursive atomicrmw must fail");
+    assert!(errors.iter().any(|error| {
+        error
+            .message
+            .contains("atomicrmw operand type is not supported")
+    }));
+
+    let recursive_cmpxchg = r#"
+define { %T, i1 } @bad(ptr %p, %T %c, %T %n) {
+entry:
+  %r = cmpxchg ptr %p, %T %c, %T %n seq_cst seq_cst, align 8
+  ret { %T, i1 } %r
+}
+
+%T = type { %T }
+"#;
+    let module = parse_module(recursive_cmpxchg).expect("parse recursive cmpxchg");
+    let errors = verify_module(&module).expect_err("recursive cmpxchg must fail");
+    assert!(errors.iter().any(|error| {
+        error
+            .message
+            .contains("cmpxchg operand must have integer or pointer type")
+    }));
+}
+
+#[test]
+fn rejects_invalid_atomic_load_store() {
+    let load_release = r#"
+define i32 @bad(ptr %p) {
+entry:
+  %v = load atomic i32, ptr %p release, align 4
+  ret i32 %v
+}
+"#;
+    assert!(parse_module(load_release).is_err());
+
+    let store_acquire = r#"
+define void @bad(ptr %p, i32 %v) {
+entry:
+  store atomic i32 %v, ptr %p acquire, align 4
+  ret void
+}
+"#;
+    assert!(parse_module(store_acquire).is_err());
+
+    let load_no_align = r#"
+define i32 @bad(ptr %p) {
+entry:
+  %v = load atomic i32, ptr %p seq_cst
+  ret i32 %v
+}
+"#;
+    assert!(parse_module(load_no_align).is_err());
 }
 
 #[test]
@@ -229,6 +746,1147 @@ entry:
   ret i32 %x
 }
 "#;
-    let error = parse_module(source).expect_err("parse should fail");
-    assert!(error.message.contains("undefined local"));
+    let module = parse_module(source).expect("parse should accept a forward reference");
+    let errors = verify_module(&module).expect_err("verifier should reject the undefined local");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("undefined local value"))
+    );
+}
+
+#[test]
+fn aggregate_indices_can_wrap_lines() {
+    let source = r#"
+%pair = type { i32, [2 x i8] }
+
+define i8 @extract(%pair %p) {
+entry:
+  %v = extractvalue %pair %p,
+    1,
+    0
+  ret i8 %v
+}
+
+define %pair @insert(%pair %p, i8 %v) {
+entry:
+  %q = insertvalue %pair %p, i8 %v,
+    1, 1
+  ret %pair %q
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%v = extractvalue %pair %p, 1, 0"));
+    assert!(printed.contains("%q = insertvalue %pair %p, i8 %v, 1, 1"));
+}
+
+#[test]
+fn parser_rejects_mistyped_element_operands() {
+    let cases = [
+        r#"
+define i32 @extractvalue_type(i32 %p) {
+entry:
+  %x = extractvalue { i32, i32 } %p, 0
+  ret i32 %x
+}
+"#,
+        r#"
+define i32 @insertvalue_type({ i32, i32 } %p) {
+entry:
+  %x = insertvalue { i32, i32 } %p, i64 1, 0
+  ret i32 0
+}
+"#,
+        r#"
+define i32 @extractelement_type(<2 x i64> %v) {
+entry:
+  %x = extractelement <2 x i32> %v, i32 0
+  ret i32 %x
+}
+"#,
+        r#"
+define i32 @insertelement_type(<2 x i32> %v) {
+entry:
+  %x = insertelement <2 x i32> %v, i64 1, i32 0
+  ret i32 0
+}
+"#,
+    ];
+    for source in cases {
+        let error = parse_module(source).expect_err("mistyped operand must fail");
+        assert!(
+            error.message.contains("type does not match"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
+fn forward_element_reference_roundtrips() {
+    let source = r#"
+define i32 @f(i32 %n) {
+entry:
+  br label %def
+use:
+  %x = extractelement <2 x i32> %v, i32 0
+  ret i32 %x
+def:
+  %v = insertelement <2 x i32> zeroinitializer, i32 %n, i32 0
+  ret i32 0
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%x = extractelement <2 x i32> %v, i32 0"));
+    assert!(printed.contains("%v = insertelement <2 x i32> zeroinitializer, i32 %n, i32 0"));
+}
+
+#[test]
+fn constant_expressions_roundtrip() {
+    let source = r#"
+@a = global i32 0, align 4
+@arr = global [4 x i32] zeroinitializer, align 4
+@b = global ptr getelementptr (i32, ptr @a, i64 1)
+@c = global ptr getelementptr inbounds ([4 x i32], ptr @arr, i64 0, i64 2)
+@d = global i64 ptrtoint (ptr @a to i64)
+@e = global ptr inttoptr (i64 8 to ptr)
+@nested = global i64 ptrtoint (ptr getelementptr (i32, ptr @a, i64 1) to i64)
+@nested_gep = global ptr getelementptr inbounds (i32, ptr getelementptr (i32, ptr @a, i64 1), i64 2)
+
+define ptr @f() {
+entry:
+  ret ptr getelementptr (i32, ptr @a, i64 2)
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@b = global ptr getelementptr (i32, ptr @a, i64 1)"));
+    assert!(
+        printed
+            .contains("@c = global ptr getelementptr inbounds ([4 x i32], ptr @arr, i64 0, i64 2)")
+    );
+    assert!(printed.contains("@d = global i64 ptrtoint (ptr @a to i64)"));
+    assert!(printed.contains("@e = global ptr inttoptr (i64 8 to ptr)"));
+    assert!(
+        printed.contains(
+            "@nested = global i64 ptrtoint (ptr getelementptr (i32, ptr @a, i64 1) to i64)"
+        )
+    );
+    assert!(printed.contains(
+        "@nested_gep = global ptr getelementptr inbounds (i32, ptr getelementptr (i32, ptr @a, i64 1), i64 2)"
+    ));
+    assert!(printed.contains("ret ptr getelementptr (i32, ptr @a, i64 2)"));
+}
+
+#[test]
+fn forward_constant_expression_reference_roundtrips() {
+    let source = r#"
+@b = global ptr getelementptr (i32, ptr @a, i64 1)
+@a = global i32 0, align 4
+
+define ptr @f() {
+entry:
+  ret ptr @b
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@b = global ptr getelementptr (i32, ptr @a, i64 1)"));
+}
+
+#[test]
+fn va_arg_roundtrip() {
+    let source = r#"
+%struct.S = type { i32, i64 }
+
+define void @f(ptr %ap) {
+entry:
+  %a = va_arg ptr %ap, i32
+  %b = va_arg ptr %ap, <4 x i32>
+  %c = va_arg ptr %ap, %struct.S
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%a = va_arg ptr %ap, i32"));
+    assert!(printed.contains("%b = va_arg ptr %ap, <4 x i32>"));
+    assert!(printed.contains("%c = va_arg ptr %ap, %struct.S"));
+}
+
+#[test]
+fn parser_rejects_invalid_va_arg_list() {
+    let source = r#"
+define void @f(i32 %not_a_pointer) {
+entry:
+  %v = va_arg i32 %not_a_pointer, i32
+  ret void
+}
+"#;
+    parse_module(source).expect_err("va_arg list must be a pointer");
+}
+
+#[test]
+fn parser_rejects_invalid_constant_gep() {
+    let source = r#"
+@a = global i32 0
+@b = global i32 getelementptr (i32, ptr @a, i64 1)
+"#;
+    parse_module(source).expect_err("invalid constant GEP must fail");
+
+    let folded = r#"
+@a = global i32 0
+@b = global ptr getelementptr (i32, ptr @a)
+"#;
+    let module = parse_module(folded).expect("zero-index GEP folds to its pointer");
+    assert_eq!(
+        print_module(&module).matches("@b = global ptr @a").count(),
+        1
+    );
+}
+
+#[test]
+fn blockaddress_and_indirectbr_roundtrip() {
+    let source = r#"
+@dispatch = global ptr blockaddress(@f, %case_a)
+
+define void @f(i1 %c) {
+entry:
+  br i1 %c, label %case_a, label %case_b
+
+case_a:
+  br label %exit
+
+case_b:
+  br label %exit
+
+exit:
+  %target = phi ptr [ blockaddress(@f, %case_a), %case_a ], [ blockaddress(@f, %case_b), %case_b ]
+  indirectbr ptr %target, [label %case_a, label %case_b]
+}
+
+define void @empty(ptr %target) {
+entry:
+  indirectbr ptr %target, []
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@dispatch = global ptr blockaddress(@f, %case_a)"));
+    assert!(
+        printed.contains(
+            "%target = phi ptr [ blockaddress(@f, %case_a), %case_a ], [ blockaddress(@f, %case_b), %case_b ]"
+        )
+    );
+    assert!(printed.contains("indirectbr ptr %target, [label %case_a, label %case_b]"));
+    assert!(printed.contains("indirectbr ptr %target, []"));
+}
+
+#[test]
+fn verifier_rejects_unknown_blockaddress_block() {
+    let source = r#"
+@dispatch = global ptr blockaddress(@f, %missing)
+
+define void @f() {
+entry:
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("parse blockaddress");
+    verify_module(&module).expect_err("unknown blockaddress block must fail verification");
+}
+
+#[test]
+fn parser_rejects_non_pointer_blockaddress() {
+    let source = r#"
+define void @f() {
+entry:
+  ret void
+}
+
+@bad = global i32 blockaddress(@f, %entry)
+"#;
+    parse_module(source).expect_err("blockaddress must produce a pointer");
+}
+
+#[test]
+fn parser_rejects_non_pointer_indirectbr_address() {
+    let source = r#"
+define void @f(i32 %target) {
+entry:
+  indirectbr i32 %target, []
+}
+"#;
+    parse_module(source).expect_err("indirectbr address must be a pointer");
+}
+
+#[test]
+fn aliases_and_ifuncs() {
+    let source = r#"
+@target = global i32 7, align 4
+@arr = global [4 x i8] zeroinitializer, align 1
+@alias_int = alias i32, ptr @target
+@weak_alias = weak alias i32, ptr @target
+@hidden_alias = hidden alias i32, ptr @target
+@gep_alias = alias i8, getelementptr ([4 x i8], ptr @arr, i64 0, i64 2)
+@tls_alias = thread_local(initialexec) alias i32, ptr @target
+
+define void @f() {
+  ret void
+}
+
+@alias_fn = alias void (), ptr @f
+@foo = thread_local ifunc i32 (), ptr @resolver
+
+define ptr @resolver() {
+  ret ptr @impl
+}
+
+define i32 @impl() {
+  ret i32 7
+}
+"#;
+    let printed = roundtrip(source);
+    let globals = printed.find("@target = global").expect("global");
+    let aliases = printed.find("@alias_int = alias").expect("alias");
+    let functions = printed.find("define void @f").expect("function");
+    assert!(globals < aliases && aliases < functions);
+    assert!(printed.contains("@weak_alias = weak alias i32, ptr @target"));
+    assert!(printed.contains("@hidden_alias = hidden alias i32, ptr @target"));
+    assert!(
+        printed.contains("@gep_alias = alias i8, getelementptr ([4 x i8], ptr @arr, i64 0, i64 2)")
+    );
+    assert!(printed.contains("@tls_alias = thread_local(initialexec) alias i32, ptr @target"));
+    assert!(printed.contains("@alias_fn = alias void (), ptr @f"));
+    assert!(printed.contains("@foo = ifunc i32 (), ptr @resolver"));
+}
+
+#[test]
+fn verifier_rejects_alias_to_declaration() {
+    let source = r#"
+@target = external global i32
+@alias_int = alias i32, ptr @target
+"#;
+    let module = parse_module(source).expect("parse alias");
+    verify_module(&module).expect_err("alias to a declaration must fail verification");
+}
+
+#[test]
+fn verifier_rejects_alias_without_target() {
+    let source = r#"
+@alias_int = alias i32, ptr @missing
+"#;
+    let module = parse_module(source).expect("parse alias");
+    verify_module(&module).expect_err("alias to a missing target must fail verification");
+}
+
+#[test]
+fn verifier_checks_ifunc_resolvers() {
+    let bad_return = r#"
+define i32 @resolver() {
+  ret i32 0
+}
+
+@foo = ifunc i32 (), ptr @resolver
+"#;
+    let module = parse_module(bad_return).expect("parse ifunc");
+    let errors = verify_module(&module).expect_err("resolver must return a pointer");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("return a pointer"))
+    );
+
+    let bad_resolver = r#"
+@g = global i32 1
+@foo = ifunc i32 (), ptr @g
+"#;
+    let module = parse_module(bad_resolver).expect("parse ifunc");
+    let errors = verify_module(&module).expect_err("resolver must be a function");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("function resolver"))
+    );
+
+    let declaration = r#"
+declare ptr @resolver()
+
+@foo = ifunc i32 (), ptr @resolver
+"#;
+    let module = parse_module(declaration).expect("parse ifunc");
+    let errors = verify_module(&module).expect_err("resolver must be defined");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("must be a definition"))
+    );
+
+    let through_alias = r#"
+define ptr @impl() {
+  ret ptr null
+}
+
+@resolver = alias ptr (), ptr @impl
+@foo = ifunc i32 (), ptr @resolver
+"#;
+    let module = parse_module(through_alias).expect("parse ifunc alias resolver");
+    verify_module(&module).expect("alias resolver should verify");
+}
+
+#[test]
+fn verifier_checks_alias_linkage_and_interposition() {
+    let interposable = r#"
+@g = global i32 1
+@first = alias i32, ptr @g
+@second = alias i32, ptr @first
+"#;
+    let module = parse_module(interposable).expect("parse aliases");
+    verify_module(&module).expect("alias to an interposable alias is allowed");
+
+    let hidden_target = r#"
+@g = global i32 1
+@first = hidden alias i32, ptr @g
+@second = alias i32, ptr @first
+"#;
+    let module = parse_module(hidden_target).expect("parse aliases");
+    verify_module(&module).expect("hidden alias target is not interposable");
+
+    let common = r#"
+@g = global i32 1
+@a = common alias i32, ptr @g
+"#;
+    let module = parse_module(common).expect("parse alias");
+    let errors = verify_module(&module).expect_err("common alias linkage must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("invalid linkage"))
+    );
+}
+
+#[test]
+fn comdat_selection_kinds_and_references() {
+    let source = r#"
+$any = comdat any
+$exact = comdat exactmatch
+$largest = comdat largest
+$nodedup = comdat nodeduplicate
+$samesize = comdat samesize
+$"quoted name" = comdat any
+
+@any = global i32 0, comdat
+@exact = global i32 1, comdat($exact)
+@largest = global i32 2, section ".data.largest", comdat($largest), align 8
+@nodedup = global i32 3, comdat($nodedup)
+@samesize = global i32 4, comdat($samesize)
+@"quoted global" = global i32 5, comdat($"quoted name")
+
+define void @any() comdat {
+  ret void
+}
+
+define void @largest() comdat($largest) align 16 {
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    for expected in [
+        "$any = comdat any",
+        "$exact = comdat exactmatch",
+        "$largest = comdat largest",
+        "$nodedup = comdat nodeduplicate",
+        "$samesize = comdat samesize",
+        "$\"quoted name\" = comdat any",
+        "@any = global i32 0, comdat",
+        "@exact = global i32 1, comdat",
+        "@largest = global i32 2, section \".data.largest\", comdat, align 8",
+        "@\"quoted global\" = global i32 5, comdat($\"quoted name\")",
+        "define void @any() comdat {",
+        "define void @largest() comdat align 16 {",
+    ] {
+        assert!(
+            printed.contains(expected),
+            "missing `{expected}` in:\n{printed}"
+        );
+    }
+}
+
+#[test]
+fn verifier_rejects_invalid_comdat_uses() {
+    let undefined = r#"
+@g = global i32 0, comdat($missing)
+"#;
+    let module = parse_module(undefined).expect("parse undefined comdat");
+    let errors = verify_module(&module).expect_err("undefined comdat must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("undefined comdat"))
+    );
+
+    let declaration = r#"
+@d = external global i32, comdat
+"#;
+    let module = parse_module(declaration).expect("parse comdat declaration");
+    let errors = verify_module(&module).expect_err("declaration in comdat must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("may not be in a comdat"))
+    );
+
+    let function_declaration = r#"
+$d = comdat any
+
+declare void @d() comdat
+"#;
+    let module = parse_module(function_declaration).expect("parse comdat function declaration");
+    let errors = verify_module(&module).expect_err("function declaration in comdat must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("may not be in a comdat"))
+    );
+
+    let common = r#"
+$c = comdat any
+
+@c = common global i32 0, comdat
+"#;
+    let module = parse_module(common).expect("parse common comdat global");
+    let errors = verify_module(&module).expect_err("common global in comdat must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("'common' global"))
+    );
+
+    let duplicate = "$d = comdat any\n$d = comdat exactmatch\n";
+    assert!(
+        parse_module(duplicate).is_err(),
+        "duplicate comdat must fail"
+    );
+
+    let alias = "$c = comdat any\n@g = global i32 0\n@a = alias i32, ptr @g, comdat\n";
+    assert!(
+        parse_module(alias).is_err(),
+        "alias comdat must fail to parse"
+    );
+}
+
+#[test]
+fn data_layout_drives_default_instruction_alignments() {
+    let source = r#"
+target datalayout = "e-m:e-i64:32-f64:64-n8:16:32-S128"
+
+define void @f() {
+entry:
+  %a = alloca i64
+  %b = alloca { i64 }
+  %l = load i64, ptr %a
+  store i64 %l, ptr %a
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("parse data layout module");
+    let text = print_module(&module);
+    assert!(text.contains("%a = alloca i64, align 4"), "{text}");
+    assert!(text.contains("%b = alloca { i64 }, align 8"), "{text}");
+    assert!(text.contains("%l = load i64, ptr %a, align 4"), "{text}");
+    assert!(text.contains("store i64 %l, ptr %a, align 4"), "{text}");
+}
+
+#[test]
+fn data_layout_canonicalization_matches_llvm_target_rules() {
+    let x86 = r#"
+target datalayout = "e-m:e-p:32:32-i64:64-n8:16:32-S128"
+target triple = "i386-unknown-linux-gnu"
+"#;
+    let module = parse_module(x86).expect("parse x86 module");
+    let text = print_module(&module);
+    assert!(
+        text.contains(
+            r#"target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n8:16:32-S128""#
+        ),
+        "{text}"
+    );
+
+    let riscv = r#"
+target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"
+target triple = "riscv32-unknown-linux-gnu"
+"#;
+    let module = parse_module(riscv).expect("parse riscv module");
+    let text = print_module(&module);
+    assert!(
+        text.contains(r#"target datalayout = "e-m:e-p:32:32-i64:64-n32-S128""#),
+        "{text}"
+    );
+}
+
+#[test]
+fn block_label_numbering_matches_llvm() {
+    let source = r#"
+define i32 @test1(i32 %X) {
+  %1 = alloca i32
+  br label %2
+  br label %3
+
+3:
+  br label %"2"
+
+"2":
+  br label %-3
+
+-3:
+  br label %-N-
+
+-N-:
+  br label %$N
+
+$N:
+  %4 = add i32 1, 1
+  ret i32 %4
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("br label %2\n\n2:"), "{printed}");
+    assert!(
+        printed.contains("2:                                                ; preds = %0"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("3:                                                ; preds = %2"),
+        "{printed}"
+    );
+    assert!(printed.contains(r#"br label %"2""#), "{printed}");
+    assert!(
+        printed.contains(r#""2":                                              ; preds = %3"#),
+        "{printed}"
+    );
+    assert!(printed.contains("%4 = add i32 1, 1"), "{printed}");
+}
+
+#[test]
+fn data_layout_aligns_pointers_vectors_and_allocas() {
+    let source = r#"
+target datalayout = "e-p:128:64-p1:32:16-i32:64-i64:32:64"
+define void @f(ptr %p, ptr addrspace(1) %q, ptr addrspace(2) %r) {
+entry:
+  %v = load <4 x i32>, ptr %p
+  %a = alloca i64
+  %l = load i64, ptr %a
+  %s = alloca { i64 }
+  %x = load ptr, ptr %p
+  %y = load ptr addrspace(1), ptr addrspace(1) %q
+  %z = load ptr addrspace(2), ptr addrspace(2) %r
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("%v = load <4 x i32>, ptr %p, align 16"),
+        "{printed}"
+    );
+    assert!(printed.contains("%a = alloca i64, align 8"), "{printed}");
+    assert!(
+        printed.contains("%l = load i64, ptr %a, align 4"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%s = alloca { i64 }, align 8"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%x = load ptr, ptr %p, align 8"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%y = load ptr addrspace(1), ptr addrspace(1) %q, align 2"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%z = load ptr addrspace(2), ptr addrspace(2) %r, align 8"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn vector_alignment_uses_explicit_vector_spec() {
+    let source = r#"
+target datalayout = "e-i32:64-v128:32"
+define void @f(ptr %p) {
+entry:
+  %v = load <4 x i32>, ptr %p
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("%v = load <4 x i32>, ptr %p, align 4"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn operand_bundles_accept_forward_values_and_later_functions() {
+    let source = r#"
+declare void @g()
+
+define void @caller(i1 %c) {
+entry:
+  br label %def
+
+use:
+  call void @g() [
+    "tag"(
+      ptr @later,
+      i32 %x
+    )
+  ]
+  ret void
+
+def:
+  %x = add i32 1, 2
+  br label %use
+}
+
+declare void @later()
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(r#""tag"(ptr @later, i32 %x)"#),
+        "{printed}"
+    );
+}
+
+#[test]
+fn operand_bundle_types_are_declared() {
+    let source = r#"
+%T = type { i32 }
+declare void @g()
+define void @f() {
+entry:
+  call void @g() [ "tag"(%T zeroinitializer) ]
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%T = type { i32 }"), "{printed}");
+    assert!(
+        printed.contains(r#""tag"(%T zeroinitializer)"#),
+        "{printed}"
+    );
+}
+
+#[test]
+fn blockaddress_uses_slot_aware_block_labels() {
+    let source = r#"
+define void @f() {
+entry:
+  br label %"2"
+
+"2":
+  ret void
+}
+
+define void @g() {
+entry:
+  %x = add i32 1, 2
+  br label %2
+
+2:
+  ret void
+}
+
+@quoted = global ptr blockaddress(@f, %"2")
+@slot = global ptr blockaddress(@g, %2)
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains(r#"blockaddress(@f, %"2")"#), "{printed}");
+    assert!(printed.contains("blockaddress(@g, %0)"), "{printed}");
+}
+
+#[test]
+fn cleanupret_unwind_uses_slot_numbers() {
+    let source = r#"
+declare void @may_throw()
+declare i32 @__CxxFrameHandler3(...)
+declare void @dtor(ptr)
+
+define void @f() personality ptr @__CxxFrameHandler3 {
+entry:
+  invoke void @may_throw() to label %cont unwind label %dispatch
+
+dispatch:
+  %cs = catchswitch within none [label %catch] unwind label %cleanup
+
+catch:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp to label %cont
+
+cleanup:
+  %1 = cleanuppad within none [ptr @dtor]
+  cleanupret from %1 unwind label %5
+
+5:
+  %6 = cleanuppad within none []
+  cleanupret from %6 unwind to caller
+
+cont:
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("cleanupret from %1 unwind label %1"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn byte_escapes_survive_bundle_and_syncscope_names() {
+    let source = r#"
+declare void @g()
+define void @f() {
+entry:
+  call void @g() [ "\FF"(i32 1) ]
+  fence syncscope("\FE") seq_cst
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains(r#""\FF"(i32 1)"#), "{printed}");
+    assert!(printed.contains(r#"syncscope("\FE")"#), "{printed}");
+}
+
+#[test]
+fn packed_struct_accesses_use_byte_abi_alignment() {
+    let source = r#"
+target datalayout = "e-a:64:64"
+define void @f(ptr %p) {
+  %v = load <{ i32, i8 }>, ptr %p
+  store <{ i32, i8 }> zeroinitializer, ptr %p
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("load <{ i32, i8 }>, ptr %p, align 1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("store <{ i32, i8 }> zeroinitializer, ptr %p, align 1"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn wide_integer_allocas_use_largest_integer_alignment() {
+    let source = r#"
+define void @f() {
+  %a = alloca i128
+  %b = alloca { i128 }
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("alloca i128, align 8"), "{printed}");
+    assert!(printed.contains("alloca { i128 }, align 8"), "{printed}");
+}
+
+#[test]
+fn alloca_of_recursive_struct_is_a_parse_error() {
+    let source = r#"
+%T = type { %T }
+define void @f() {
+  %p = alloca %T
+  ret void
+}
+"#;
+    let error = parse_module(source).expect_err("recursive alloca must fail");
+    assert!(error.message.contains("unsized"), "{error}");
+}
+
+#[test]
+fn bundle_forward_declaration_preserves_address_space() {
+    let source = r#"
+declare void @g()
+define void @f() {
+  call void @g() [ "tag"(ptr addrspace(1) @later) ]
+  ret void
+}
+declare void @later() addrspace(1)
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(r#"call void @g() [ "tag"(ptr addrspace(1) @later) ]"#),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("declare void @later() addrspace(1)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn bundle_forward_declaration_rejects_address_space_mismatch() {
+    let source = r#"
+declare void @g()
+define void @f() {
+  call void @g() [ "tag"(ptr @later) ]
+  ret void
+}
+declare void @later() addrspace(1)
+"#;
+    let error = parse_module(source).expect_err("address space mismatch must fail");
+    assert!(error.message.contains("address space"), "{error}");
+}
+
+#[test]
+fn quoted_named_type_in_attribute_keeps_its_definition() {
+    let source = r#"
+%"a b" = type { i64 }
+declare void @take(ptr byval(%"a b"))
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains(r#"%"a b" = type { i64 }"#), "{printed}");
+    assert!(printed.contains(r#"ptr byval(%"a b")"#), "{printed}");
+}
+
+#[test]
+fn shared_struct_alloca_is_checked_once() {
+    let mut source = String::from("%T0 = type {}\n");
+    for index in 1..=40 {
+        let prev = index - 1;
+        source.push_str(&format!("%T{index} = type {{ %T{prev}, %T{prev} }}\n"));
+    }
+    source.push_str("define void @f() {\nentry:\n  %p = alloca %T40\n  ret void\n}\n");
+    let module = parse_module(&source).expect("parse shared struct alloca");
+    assert!(print_module(&module).contains("alloca %T40"));
+}
+
+#[test]
+fn spirv_image_alloca_is_sized() {
+    let source = r#"
+define void @f() {
+entry:
+  %p = alloca target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), align 8
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("parse spirv.Image alloca");
+    assert!(
+        print_module(&module)
+            .contains("alloca target(\"spirv.Image\", void, 1, 0, 0, 0, 0, 0, 0), align 8")
+    );
+}
+
+#[test]
+fn spirv_image_loads_use_pointer_alignment() {
+    let source = r#"
+target datalayout = "e-p:32:32"
+
+define void @f(ptr %p) {
+entry:
+  %v = load target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p
+  store target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, ptr %p
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("parse spirv.Image load");
+    verify_module(&module).expect("image load should verify");
+    let printed = print_module(&module);
+    assert_eq!(printed.matches("align 4").count(), 2, "{printed}");
+}
+
+#[test]
+fn llvm19_target_extension_layout_policy() {
+    let source = r#"
+define void @f() {
+entry:
+  %p = alloca target("spirv.Literal"), align 8
+  ret void
+}
+"#;
+    assert!(parse_module(source).is_err(), "newer policy must reject");
+    let module = parse_module_with_options(
+        source,
+        ParseOptions {
+            llvm19_compat: true,
+        },
+    )
+    .expect("LLVM 19 policy should accept spirv.Literal");
+    verify_module(&module).expect("LLVM 19 alloca should verify");
+    assert!(print_module(&module).contains(r#"alloca target("spirv.Literal"), align 8"#));
+}
+
+#[test]
+fn atomic_target_extension_types_are_rejected() {
+    let source = r#"
+define void @f(ptr %p) {
+entry:
+  %v = load target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p, align 8
+  %a = load atomic target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p monotonic, align 8
+  store atomic target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, ptr %p monotonic, align 8
+  %r = atomicrmw xchg ptr %p, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v monotonic, align 8
+  %c = cmpxchg ptr %p, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v monotonic monotonic, align 8
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("parse atomic target extensions");
+    let errors = verify_module(&module).expect_err("atomic target extensions must fail");
+    assert_eq!(errors.len(), 4, "{errors:?}");
+}
+
+#[test]
+fn ve_target_vector_load_uses_element_alignment() {
+    let source = "target datalayout = \"e-i32:64-ve\"\n\
+define void @f(ptr %p) {\n\
+entry:\n\
+  %v = load target(\"amdgcn.named.barrier\", 1), ptr %p\n\
+  ret void\n\
+}\n";
+    let module = parse_module(source).expect("parse target barrier load");
+    let text = print_module(&module);
+    assert!(text.contains("named.barrier"), "{text}");
+    assert!(text.contains("align 8"), "{text}");
+}
+
+#[test]
+fn ve_vector_loads_use_element_alignment() {
+    let float_source = "target datalayout = \"e-i32:64-ve\"\n\
+define <1 x float> @f(ptr %p) {\n\
+entry:\n\
+  %v = load <1 x float>, ptr %p\n\
+  ret <1 x float> %v\n\
+}\n";
+    let module = parse_module(float_source).expect("parse float vector load");
+    let text = print_module(&module);
+    assert!(text.contains("load <1 x float>, ptr %p, align 4"), "{text}");
+
+    let pointer_source = "target datalayout = \"e-p:64:64-p1:32:32-ve\"\n\
+define <1 x ptr addrspace(1)> @f(ptr %p) {\n\
+entry:\n\
+  %v = load <1 x ptr addrspace(1)>, ptr %p\n\
+  ret <1 x ptr addrspace(1)> %v\n\
+}\n";
+    let module = parse_module(pointer_source).expect("parse pointer vector load");
+    let text = print_module(&module);
+    assert!(
+        text.contains("load <1 x ptr addrspace(1)>, ptr %p, align 4"),
+        "{text}"
+    );
+
+    let override_source = "target datalayout = \"e-f32:64-f32:32-ve\"\n\
+define <1 x float> @f(ptr %p) {\n\
+entry:\n\
+  %v = load <1 x float>, ptr %p\n\
+  ret <1 x float> %v\n\
+}\n";
+    let module = parse_module(override_source).expect("parse float override load");
+    let text = print_module(&module);
+    assert!(text.contains("load <1 x float>, ptr %p, align 4"), "{text}");
+}
+
+#[test]
+fn layout_spellings_use_last_matching_entry_for_implicit_alignment() {
+    let source = "target datalayout = \"e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32\"\n\
+%S = type { i32 }\n\
+define ptr @p_load(ptr %p) {\n\
+entry:\n\
+  %v = load ptr, ptr %p\n\
+  ret ptr %v\n\
+}\n\
+define float @f_load(ptr %p) {\n\
+entry:\n\
+  %v = load float, ptr %p\n\
+  ret float %v\n\
+}\n\
+define void @s_alloca() {\n\
+entry:\n\
+  %v = alloca %S\n\
+  ret void\n\
+}\n";
+    let module = parse_module(source).expect("parse spelling layout");
+    let text = print_module(&module);
+    assert!(text.contains("load ptr, ptr %p, align 4"), "{text}");
+    assert!(text.contains("load float, ptr %p, align 4"), "{text}");
+    assert!(text.contains("alloca %S, align 4"), "{text}");
+}
+
+#[test]
+fn pointer_width_and_flags_feed_implicit_alignment() {
+    let nonbyte_source = "target datalayout = \"e-p0:36:32-v64:256\"\n\
+define void @f(ptr %p) {\n\
+entry:\n\
+  %v = load <2 x ptr addrspace(2)>, ptr %p\n\
+  ret void\n\
+}\n";
+    let module = parse_module(nonbyte_source).expect("parse non-byte pointer vector");
+    let text = print_module(&module);
+    assert!(
+        text.contains("load <2 x ptr addrspace(2)>, ptr %p, align 16"),
+        "{text}"
+    );
+
+    let flagged_source = "target datalayout = \"e-p0:32:32-pe200:64:64:64:32\"\n\
+define ptr addrspace(200) @f(ptr %p) {\n\
+entry:\n\
+  %v = load ptr addrspace(200), ptr %p\n\
+  ret ptr addrspace(200) %v\n\
+}\n";
+    let module = parse_module(flagged_source).expect("parse flagged pointer");
+    let text = print_module(&module);
+    assert!(
+        text.contains("load ptr addrspace(200), ptr %p, align 8"),
+        "{text}"
+    );
+}
+
+#[test]
+fn atomic_defaults_use_store_size_not_abi_alignment() {
+    let source = "target datalayout = \"e-p:64:128\"\n\
+define void @f(ptr %slot, ptr %value) {\n\
+entry:\n\
+  %old = atomicrmw xchg ptr %slot, ptr %value seq_cst\n\
+  ret void\n\
+}\n\
+define void @g(ptr %slot, ptr %compare, ptr %new) {\n\
+entry:\n\
+  %r = cmpxchg ptr %slot, ptr %compare, ptr %new seq_cst seq_cst\n\
+  ret void\n\
+}\n";
+    let module = parse_module(source).expect("parse atomic pointers");
+    let text = print_module(&module);
+    assert!(
+        text.contains("atomicrmw xchg ptr %slot, ptr %value seq_cst, align 8"),
+        "{text}"
+    );
+    assert!(
+        text.contains("cmpxchg ptr %slot, ptr %compare, ptr %new seq_cst seq_cst, align 8"),
+        "{text}"
+    );
+
+    let flagged_source = "target datalayout = \"e-p0:64:64-pe200:64:128\"\n\
+define void @f(ptr addrspace(200) %slot, ptr addrspace(200) %value) {\n\
+entry:\n\
+  %old = atomicrmw xchg ptr addrspace(200) %slot, ptr addrspace(200) %value seq_cst\n\
+  ret void\n\
+}\n";
+    let module = parse_module(flagged_source).expect("parse flagged atomic pointer");
+    let text = print_module(&module);
+    assert!(
+        text.contains(
+            "atomicrmw xchg ptr addrspace(200) %slot, ptr addrspace(200) %value seq_cst, align 8"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn oversized_pointer_width_is_a_parse_error() {
+    let source = "target datalayout = \"e-p0:18446744073709551615:32\"\n\
+define void @f(ptr %p) {\n\
+entry:\n\
+  %v = load <1 x ptr>, ptr %p\n\
+  ret void\n\
+}\n";
+    let error = parse_module(source).expect_err("oversized pointer width must fail");
+    assert!(error.to_string().contains("pointer size"), "{error}");
 }

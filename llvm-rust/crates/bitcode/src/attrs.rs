@@ -3,11 +3,9 @@
 //! The IR keeps attributes as their textual spelling.  This module translates
 //! the spellings we support to and from the PARAMATTR records used by LLVM.
 
-use std::collections::HashMap;
-
 use llvm_rust_ir::names::{quote_bytes, unescape_bytes};
 use llvm_rust_ir::{Attribute, Module, TypeId, TypeTable};
-use llvm_rust_support::{Error, Result};
+use llvm_rust_support::{Error, FastHashMap, Result};
 
 use crate::bitstream::Record;
 
@@ -53,11 +51,9 @@ fn expand_attribute(
     let number = number
         .parse::<u32>()
         .map_err(|_| Error::bitcode(format!("invalid attribute group `{text}`")))?;
-    let group = module
-        .attr_groups
-        .iter()
-        .find(|(id, _)| *id == number)
-        .ok_or_else(|| Error::bitcode(format!("unknown attribute group `{text}`")))?;
+    let Some(group) = module.attr_groups.iter().find(|(id, _)| *id == number) else {
+        return Ok(());
+    };
     for part in split_attributes(&group.1)? {
         expand_attribute(module, &Attribute(part), depth + 1, out)?;
     }
@@ -172,6 +168,10 @@ fn int_attribute_code(text: &str) -> Option<u64> {
         Some(41)
     } else if text.starts_with("dereferenceable_or_null(") {
         Some(42)
+    } else if text == "uwtable" || text.starts_with("uwtable(") {
+        Some(33)
+    } else if text.starts_with("nofpclass(") {
+        Some(87)
     } else {
         None
     }
@@ -196,7 +196,7 @@ fn type_attribute_code(text: &str) -> Option<u64> {
 /// Merges `incoming` into `existing` with LLVM's last-writer-wins rule for
 /// attributes of the same kind or string key.
 pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attribute]) {
-    let mut positions: HashMap<AttributeKey, usize> = existing
+    let mut positions: FastHashMap<AttributeKey, usize> = existing
         .iter()
         .enumerate()
         .map(|(index, attr)| (attribute_key(attr), index))
@@ -215,7 +215,7 @@ pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attrib
 /// Collapses duplicate attributes in one decoded group, keeping the last value
 /// for each kind or string key.
 pub(crate) fn deduplicate_attributes(attrs: &mut Vec<Attribute>) {
-    let mut positions: HashMap<AttributeKey, usize> = HashMap::new();
+    let mut positions: FastHashMap<AttributeKey, usize> = FastHashMap::default();
     let mut write = 0;
     for read in 0..attrs.len() {
         let key = attribute_key(&attrs[read]);
@@ -274,6 +274,21 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     {
         return Ok(vec![1, 42, parse_u64(value, "dereferenceable_or_null")?]);
     }
+    if text == "uwtable" {
+        return Ok(vec![1, 33, 2]);
+    }
+    if text == "uwtable(sync)" {
+        return Ok(vec![1, 33, 1]);
+    }
+    if text == "uwtable(async)" {
+        return Ok(vec![1, 33, 2]);
+    }
+    if let Some(value) = text
+        .strip_prefix("nofpclass(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        return Ok(vec![1, 87, parse_fpclass(value)?]);
+    }
     if text.starts_with("memory(") {
         let effects = parse_memory_attribute(text)
             .ok_or_else(|| Error::bitcode(format!("unsupported memory attribute `{text}`")))?;
@@ -286,6 +301,39 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     Err(Error::bitcode(format!(
         "unsupported attribute in bitcode writer: `{text}`"
     )))
+}
+
+fn parse_fpclass(text: &str) -> Result<u64> {
+    if let Ok(value) = text.trim().parse::<u64>() {
+        return Ok(value);
+    }
+    let mut mask = 0u64;
+    for name in text.split_whitespace() {
+        let bits = match name {
+            "all" => 1023,
+            "none" => 0,
+            "nan" => 3,
+            "snan" => 1,
+            "qnan" => 2,
+            "inf" => 516,
+            "ninf" => 4,
+            "pinf" => 512,
+            "zero" => 96,
+            "nzero" => 32,
+            "pzero" => 64,
+            "sub" => 144,
+            "nsub" => 16,
+            "psub" => 128,
+            "norm" => 264,
+            "nnorm" => 8,
+            "pnorm" => 256,
+            "pos" => 263,
+            "neg" => 776,
+            other => return Err(Error::bitcode(format!("unknown fpclass name `{other}`"))),
+        };
+        mask |= bits;
+    }
+    Ok(mask)
 }
 
 fn parse_string_attribute(text: &str) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>> {
@@ -951,10 +999,56 @@ fn type_attribute_name(code: u64) -> Result<&'static str> {
     }
 }
 
+fn fpclass_names(mask: u64) -> String {
+    const NAMES: [(u64, &str); 18] = [
+        (1023, "all"),
+        (3, "nan"),
+        (1, "snan"),
+        (2, "qnan"),
+        (516, "inf"),
+        (4, "ninf"),
+        (512, "pinf"),
+        (96, "zero"),
+        (32, "nzero"),
+        (64, "pzero"),
+        (144, "sub"),
+        (16, "nsub"),
+        (128, "psub"),
+        (264, "norm"),
+        (8, "nnorm"),
+        (256, "pnorm"),
+        (263, "pos"),
+        (776, "neg"),
+    ];
+    if mask == 0 {
+        return "none".to_string();
+    }
+    let mut remaining = mask;
+    let mut parts = Vec::new();
+    for (bits, name) in NAMES {
+        if remaining & bits == bits {
+            parts.push(name);
+            remaining &= !bits;
+        }
+    }
+    if remaining != 0 {
+        return mask.to_string();
+    }
+    parts.join(" ")
+}
+
 fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
     Ok(Attribute(match code {
         1 => format!("align {value}"),
         25 => format!("alignstack({value})"),
+        33 => {
+            if value == 1 {
+                "uwtable(sync)".to_string()
+            } else {
+                "uwtable".to_string()
+            }
+        }
+        87 => format!("nofpclass({})", fpclass_names(value)),
         41 => format!("dereferenceable({value})"),
         42 => format!("dereferenceable_or_null({value})"),
         _ => {
@@ -1055,7 +1149,7 @@ mod tests {
     fn decodes_legacy_function_memory_intersection() {
         let record = Record {
             code: PARAMATTR_GRP_CODE_ENTRY,
-            operands: vec![1, u64::from(u32::MAX), 0, 20, 0, 21, 0, 20],
+            operands: vec![1, u64::from(u32::MAX), 0, 20, 0, 21, 0, 20].into(),
             blob: None,
         };
         let (_, index, attrs) =
@@ -1116,7 +1210,7 @@ mod tests {
     fn decodes_version_two_memory_but_rejects_target_effects() {
         let record = |value| Record {
             code: PARAMATTR_GRP_CODE_ENTRY,
-            operands: vec![1, u64::from(u32::MAX), 1, 86, value],
+            operands: vec![1, u64::from(u32::MAX), 1, 86, value].into(),
             blob: None,
         };
         let (_, _, attrs) = decode_attribute_group(
@@ -1174,7 +1268,7 @@ mod tests {
     fn llvm19_decode_keeps_target_validation() {
         let record = |value: u64| Record {
             code: PARAMATTR_GRP_CODE_ENTRY,
-            operands: vec![1, u64::from(u32::MAX), 1, 86, value],
+            operands: vec![1, u64::from(u32::MAX), 1, 86, value].into(),
             blob: None,
         };
         // arg=read, inaccessible=write, other=read, target0/1=write. Legacy
@@ -1231,7 +1325,7 @@ mod tests {
         assert!(MemoryEffects::from_int(encoded, false).is_err());
         let record = Record {
             code: PARAMATTR_GRP_CODE_ENTRY,
-            operands: vec![1, u64::from(u32::MAX), 1, 86, encoded],
+            operands: vec![1, u64::from(u32::MAX), 1, 86, encoded].into(),
             blob: None,
         };
         let (_, _, attrs) = decode_attribute_group(
