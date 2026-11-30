@@ -298,11 +298,14 @@ fn find_last_impl(hay: &[u8], chars: &[u8], from: usize, invert: bool) -> usize 
         }
         return NONE;
     }
-    let mut i = end;
+    let mut i = end - 1;
+    if bit_set(&bits, hay[i]) != invert {
+        return i;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if hay.len() >= 64 && avx2::available() {
-            let (found, boundary) = unsafe { avx2::find_last_of(hay.as_ptr(), end, chars, invert) };
+            let (found, boundary) = unsafe { avx2::find_last_of(hay.as_ptr(), i, chars, invert) };
             if found != NONE {
                 return found;
             }

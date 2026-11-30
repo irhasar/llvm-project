@@ -251,6 +251,12 @@ void benchmark(BenchBackend Backend) {
     TrimCorpus.emplace_back(Len, ' ');
   std::vector<std::string> ShortFirstCorpus;
   std::vector<std::string> ShortLastCorpus;
+  std::vector<std::string> ShortLast64Corpus;
+  {
+    std::string Last(64, ' ');
+    Last[63] = 'x';
+    ShortLast64Corpus.push_back(std::move(Last));
+  }
   for (size_t Len : {1, 2, 4, 8, 16, 32, 64}) {
     std::string First(Len, ' ');
     First[Len > 1 ? 1 : 0] = 'x';
@@ -313,6 +319,14 @@ void benchmark(BenchBackend Backend) {
         [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
     std::printf("benchmark find_last_not_of early: c++ fallback %.2f ns\n",
                 LastNotEarly);
+    double LastOf64 = TimeFind(ShortLast64Corpus,
+        [](StringRef S, StringRef C) { return S.find_last_of(C); }, "x");
+    std::printf("benchmark find_last_of 64B early: c++ fallback %.2f ns\n",
+                LastOf64);
+    double LastNot64 = TimeFind(ShortLast64Corpus,
+        [](StringRef S, StringRef C) { return S.find_last_not_of(C); }, " ");
+    std::printf("benchmark find_last_not_of 64B early: c++ fallback %.2f ns\n",
+                LastNot64);
     double FirstNotChar = TimeFind(ShortFirstCorpus,
         [](StringRef S, StringRef) { return S.find_first_not_of(' '); }, " ");
     std::printf("benchmark find_first_not_of char: c++ fallback %.2f ns\n",
@@ -404,6 +418,18 @@ void benchmark(BenchBackend Backend) {
              },
              [](StringRef S, StringRef C) { return S.find_last_not_of(C); },
              ShortLastCorpus, " ");
+  ReportFind("find_last_of 64B early",
+             [](StringRef S, StringRef C) {
+               return ref_find_last_of(S, C, StringRef::npos);
+             },
+             [](StringRef S, StringRef C) { return S.find_last_of(C); },
+             ShortLast64Corpus, "x");
+  ReportFind("find_last_not_of 64B early",
+             [](StringRef S, StringRef C) {
+               return ref_find_last_not_of(S, C, StringRef::npos);
+             },
+             [](StringRef S, StringRef C) { return S.find_last_not_of(C); },
+             ShortLast64Corpus, " ");
   ReportFind("find_first_not_of char",
              [](StringRef S, StringRef) {
                return ref_find_first_not_of(S, ' ', 0);

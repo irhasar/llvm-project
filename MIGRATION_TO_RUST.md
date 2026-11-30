@@ -1604,12 +1604,14 @@ non-AVX2 hosts use the scalar tails.
 
 The phase 9 extension adds the complement and reverse searches. For small sets,
 `find_first_not_of` reuses the same compare masks and inverts the movemask;
-`find_last_of` and `find_last_not_of` walk 32-byte AVX2 blocks backwards and
-take the highest set bit. Sets larger than eight bytes stay on the bitmap
-scalar loop, matching the original complexity. `find_last_of` and
-`find_last_not_of` preserve the C++ `From` contract: `From` is an exclusive
-upper bound, so `From == 0` returns `npos` and `From == npos` starts at the last
-byte. The char overloads pass a one-byte set to the same Rust entry points.
+`find_last_of` and `find_last_not_of` check the final byte scalar before
+entering AVX2, then walk 32-byte AVX2 blocks backwards and take the highest set
+bit. Sets larger than eight bytes stay on the bitmap scalar loop, matching the
+original complexity. `find_last_of` and `find_last_not_of` preserve the C++
+`From` contract: `From` is an exclusive upper bound, so `From == 0` returns
+`npos` and `From == npos` starts at the last byte. The final-byte check keeps a
+64-byte early hit from paying AVX2 setup. The char overloads pass a one-byte set
+to the same Rust entry points.
 The `extern "C"` entry points are thin pointer adapters; the search cores take
 `&[u8]`, check their own boundaries, and contain the SIMD unsafe blocks.
 
@@ -1628,34 +1630,38 @@ methods:
 
 | Operation | C++ ns | Rust ns | Speedup |
 |-----------|--------|---------|---------|
-| `lower` | 60.77 (57.83-61.30) | 53.18 (51.54-58.26) | 1.14x |
-| `upper` | 61.04 (59.20-62.81) | 51.26 (49.74-52.06) | 1.19x |
-| `find_first_of` | 19,147.02 (18,872.02-19,715.49) | 1,584.59 (1,575.26-1,663.63) | 12.08x |
-| `find_first_not_of` | 18,902.55 (18,822.45-18,967.35) | 787.26 (779.19-875.29) | 24.01x |
-| `find_last_of` | 20,603.86 (20,590.01-20,982.96) | 974.41 (969.38-988.97) | 21.14x |
-| `find_last_not_of` | 20,650.19 (20,584.47-20,924.99) | 995.47 (970.89-1,077.62) | 20.74x |
-| `find_first_of` early | 2.60 (2.59-3.36) | 4.62 (4.62-4.63) | 0.56x |
-| `find_first_not_of` early | 2.67 (2.64-2.81) | 4.84 (4.75-6.11) | 0.55x |
-| `find_last_of` early | 2.64 (2.56-2.81) | 5.69 (5.54-5.70) | 0.46x |
-| `find_last_not_of` early | 2.37 (2.37-2.93) | 4.89 (4.89-5.76) | 0.48x |
-| `find_first_not_of` char | 1.80 (1.80-1.81) | 5.71 (5.38-6.56) | 0.32x |
-| `find_last_not_of` char | 1.75 (1.75-1.75) | 5.22 (5.22-5.23) | 0.34x |
+| `lower` | 57.59 (57.53-61.84) | 54.87 (51.10-57.20) | 1.05x |
+| `upper` | 59.49 (57.05-62.87) | 51.78 (49.90-52.90) | 1.15x |
+| `find_first_of` | 19,127.61 (18,781.74-19,528.07) | 1,663.21 (1,649.35-1,675.79) | 11.50x |
+| `find_first_not_of` | 18,847.12 (18,782.65-19,072.73) | 785.99 (772.80-789.51) | 23.98x |
+| `find_last_of` | 20,778.30 (20,638.79-21,028.02) | 992.27 (990.96-1,046.29) | 20.94x |
+| `find_last_not_of` | 20,727.40 (20,494.79-21,163.44) | 996.48 (992.07-1,140.57) | 20.80x |
+| `find_first_of` early | 2.60 (2.59-2.61) | 4.62 (4.62-5.52) | 0.56x |
+| `find_first_not_of` early | 2.69 (2.64-3.09) | 5.08 (4.76-5.41) | 0.53x |
+| `find_last_of` early | 2.37 (2.37-2.38) | 4.87 (4.86-4.99) | 0.49x |
+| `find_last_not_of` early | 2.62 (2.62-2.62) | 3.98 (3.98-3.98) | 0.66x |
+| `find_last_of` 64B early | 2.84 (2.73-3.48) | 5.38 (4.71-5.38) | 0.53x |
+| `find_last_not_of` 64B early | 2.62 (2.62-2.63) | 4.46 (4.46-4.46) | 0.59x |
+| `find_first_not_of` char | 1.76 (1.75-1.78) | 5.56 (5.40-5.70) | 0.32x |
+| `find_last_not_of` char | 2.04 (2.04-2.05) | 4.39 (4.39-5.19) | 0.46x |
 
 The full search rows scan 4 KiB and 64 KiB strings. `find_first_of` has no
 delimiter until the final byte; the not-of and reverse rows scan all-space
 strings, so they exercise the full AVX2 block paths rather than an early match.
-The not-of and reverse rows are 20-24x faster; the 12.08x `find_first_of` row is
+The not-of and reverse rows are 20-24x faster; the 11.50x `find_first_of` row is
 the earlier phase's delimiter scan re-measured with the expanded benchmark.
 The `early` and `char` rows use 1-64 byte strings with the hit at the first or
-last byte, so the C ABI call dominates: Rust is 0.3-0.6x there, an absolute
-difference of about 3-4 ns per call. They are included so the short-input setup
-cost is not hidden by the bulk numbers. Compile time, peak RSS, object/archive
-bytes, and linked bytes are in the resource table below. Runtime process rows compare three separate
+last byte, so the C ABI call dominates: Rust is 0.3-0.7x there, an absolute
+difference of about 2-3 ns per call. The explicit 64B rows confirm that the
+reverse final-byte check returns before AVX2 setup, so they measure the C ABI
+plus one scalar compare rather than SIMD setup. They are included so the
+short-input cost is not hidden by the bulk numbers. Compile time, peak
+RSS, object/archive bytes, and linked bytes are in the resource table below. Runtime process rows compare three separate
 executables: the option-off C++ fallback, the option-on binary running its C++
 path, and the option-on binary running its Rust path. That isolates both the
 linked-code RSS impact of enabling the port and the backend loop; the
 `--bench-backend` flag alone on one binary cannot do that. The crate uses `opt-level = "s"` to keep the linked size within the gate.
-The staged archive is 7,592 bytes with `PRUNE_ARCHIVE` and `STRIP_DEBUG`. With
+The staged archive is 7,624 bytes with `PRUNE_ARCHIVE` and `STRIP_DEBUG`. With
 all other Rust ports held equal, the stripped stable binary is 1,575,264 bytes
 with the option off and 1,571,392 bytes with it on (3,872 bytes smaller); the
 unstripped binary is 1,580,776 versus 1,576,904 (3,872 bytes smaller). The
@@ -1707,10 +1713,9 @@ wrapper object. Linked bytes are the `*-stable` test binaries.
 | Unicode | C++ | incremental | 414.38 (410.34-429.75) | 348.12 (339.89-353.49) | 68.20 (61.96-79.04) | 96.00 (95.98-96.00) | 8,296 | 20,288 |
 | Unicode | Rust | clean | 141.77 (139.95-153.85) | 66.06 (62.53-68.27) | 79.98 (73.76-83.35) | 94.31 (94.13-94.31) | 6,304 + 1,592 | 16,408 |
 | Unicode | Rust | incremental | 336.84 (334.73-339.64) | 171.83 (168.70-179.48) | 165.42 (160.88-170.97) | 94.32 (94.19-94.32) | 6,304 + 1,592 | 16,408 |
-| StringRef | C++ | clean | 999.0 (981-1,022) | 894.0 (864-902) | 115.0 (105-120) | 152.18 (152.05-152.21) | 30,656 | 1,575,264 |
-| StringRef | C++ | incremental | 999.0 (981-1,022) | 894.0 (864-902) | 115.0 (105-120) | 152.18 (152.05-152.21) | 30,656 | 1,575,264 |
-| StringRef | Rust | clean | 1,142.0 (1,134-1,183) | 961.0 (942-989) | 190.0 (177-198) | 148.32 (148.30-148.36) | 7,592 + 29,120 | 1,571,392 |
-| StringRef | Rust | incremental | 1,122.0 (1,108-1,150) | 947.0 (934-981) | 167.0 (164-176) | 148.32 (148.30-148.36) | 7,592 + 29,120 | 1,571,392 |
+| StringRef | C++ | clean (parallel) | 1,071.0 (1,054-1,097) | 922.0 (908-952) | 145.0 (131-156) | 152.07 (152.05-152.10) | 30,656 | 1,575,264 |
+| StringRef | Rust | clean (parallel) | 1,057.0 (1,052-1,071) | 1,088.0 (1,055-1,126) | 294.0 (283-319) | 148.22 (148.12-148.36) | 7,624 + 29,120 | 1,571,392 |
+| StringRef | Rust | incremental (source edit) | 364.0 (361-376) | 199.0 (191-205) | 161.0 (159-171) | 119.66 (119.66-119.66) | 7,624 + 29,120 | 1,571,392 |
 
 The Rust archive is about 5 MiB for EBCDIC, D, and DJB because `staticlib`
 carries `compiler_builtins` bitcode; the linked D stable binary is nevertheless
@@ -1736,13 +1741,17 @@ Those three ports stay behind their default-`OFF` options as opt-in
 experiments; reducing their `compiler_builtins` payload and crate build
 footprint is a prerequisite for changing that status.
 
-StringRef uses `opt-level = "s"` and fat LTO. Its serial clean sum is 1.14x
-the C++ object because it includes the cargo/rustc invocation and the C++
-wrapper; as with StringExtras, that serial sum is not the compile gate's build
-cost. Touching `src/lib.rs` and rebuilding the `llvm_stringref-rust` target
-takes 364 ms (361-376), 199 ms user, 161 ms sys, and 119.66 MiB peak RSS,
-0.36x the C++ full compile. The incremental row above includes the wrapper
-object and is 1.12x; the actual source-edit path is the target measurement.
+StringRef uses `opt-level = "s"` and fat LTO. The old serial clean sum was
+1.14x because cargo/rustc and the C++ wrapper were timed one after another.
+The clean gate now measures the changed artifacts with `ninja -j2` on four
+CPUs, so the two jobs overlap. The run removes the wrapper object, staged
+archive, Rust `release` directory, and stamps, then builds
+`StringRef.cpp.o` and `llvm_stringref-rust` together. Result: C++ 1,071 ms
+(1,054-1,097), Rust 1,057 ms (1,052-1,071), 0.99x wall. User time is 922 vs 1,088 ms and sys time 145 vs
+294 ms; peak RSS is 152.07 vs 148.22 MiB. The 10% wall and 2% RSS gates pass.
+Touching `src/lib.rs` and rebuilding the Rust-only target takes 364 ms
+(361-376), 199 ms user, 161 ms sys, and 119.66 MiB peak RSS, 0.34x the C++
+clean build; that is the incremental source-edit path, not the clean gate.
 The linked binary is 3,872 bytes smaller than the C++ fallback, so the size
 gate is met. The option stays opt-in.
 
@@ -1763,9 +1772,9 @@ Throughput is the separate in-process measurement.
 | EBCDIC | Rust | 617.03 | 614.86 | 2.00 | 3.75 | 1.30x |
 | D | C++ | 68.78 | 67.16 | 1.01 | 3.88 | 1.00x |
 | D | Rust | 58.83 | 57.73 | 2.00 | 4.00 | 1.18x |
-| StringRef (option OFF) | C++ fallback | 275.0 (274-279) | 273.0 (272-278) | 2.0 (0-2) | 10.75 (10.75-10.875) | 1.00x |
-| StringRef (option ON) | C++ path | 321.0 (320-343) | 320.0 (319-343) | 0.0 (0-1) | 10.875 (10.625-10.875) | 1.00x |
-| StringRef (option ON) | Rust path | 21.0 (20-21) | 20.0 (19-21) | 1.0 (0-2) | 10.75 (10.75-10.875) | 1.14x/1.19x/12.08x/24.01x/21.14x/20.74x |
+| StringRef (option OFF) | C++ fallback | 276.0 (273-292) | 276.0 (270-292) | 1.0 (0-2) | 10.75 (10.75-10.875) | 1.00x |
+| StringRef (option ON) | C++ path | 321.0 (320-324) | 321.0 (318-322) | 1.0 (0-2) | 10.75 (10.625-10.75) | 1.00x |
+| StringRef (option ON) | Rust path | 21.0 (21-24) | 20.0 (20-23) | 1.0 (0-2) | 10.75 (10.625-10.875) | 1.05x/1.15x/11.50x/23.98x/20.94x/20.80x |
 
 ## Risks and mitigations
 
