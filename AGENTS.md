@@ -362,7 +362,7 @@ caller-sized buffer. The wrapper is the minimal `StringExtrasRust.cpp`, not
 `StringExtras.cpp`, so it does not pull `raw_ostream` into small consumers.
 The crate uses `opt-level=s` rather than the default `3`: `s` keeps the
 stripped linked test at parity with the C++ fallback while preserving Rust
-`.eh_frame` entries, and still leaves every measured operation at least 1.48x
+`.eh_frame` entries, and still leaves every measured operation at least 1.24x
 faster. The C++ fallback keeps the original `<cctype>` body so option `OFF` is
 byte-identical to the pre-port build. The Rust path and differential oracle
 use LLVM's C-locale ASCII helpers; the differential runs in the C locale. The
@@ -391,9 +391,11 @@ boundary, and the same lengths made of bytes that expand in the print helpers;
 `CARGO_ENCODED_RUSTFLAGS`, so Cargo cannot ignore the checks. Its staging uses
 the normal build/content/staged stamp scripts, so Make does not repeat staging
 after a byte-identical Cargo rebuild. Five pinned runs
-on this Zen 4 host: camel-to-snake is 2.15x faster (196.40 ns -> 91.25 ns),
-snake-to-camel is 1.62x faster (33.62 ns -> 20.79 ns). The unstripped Rust
-stable binary is 1,581,520 bytes versus 1,580,664 bytes for the C++ fallback;
+on this Zen 4 host: camel-to-snake is 2.17x faster (196.66 ns -> 90.43 ns),
+snake-to-camel is 1.62x faster (33.56 ns -> 20.77 ns); the delimiter-rich
+`getToken` and `SplitString` benchmarks are 1.24x and 1.31x faster. The
+unstripped Rust stable binary is 1,581,520 bytes versus 1,580,664 bytes for the
+C++ fallback;
 after `strip` it is 1,231,312 bytes versus 1,231,320 bytes (-8 bytes), so the
 linked-binary gate is met with `.eh_frame` intact. The staged archive is
 5,444 bytes. The option-off object and stable binary are byte-identical to

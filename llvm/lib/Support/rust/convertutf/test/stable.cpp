@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 using namespace llvm;
 
@@ -274,6 +275,37 @@ void testHelpers() {
   CHECK(getNumBytesForUTF8(0xFF) == 6);
 }
 
+void testDispatchBoundary() {
+  for (size_t N : {size_t(255), size_t(256), size_t(257), size_t(512)}) {
+    std::vector<UTF16> W(N, 'a');
+    std::vector<UTF32> U(N, 'a');
+    std::vector<UTF32> To32(N, 0xCD);
+    const UTF16 *P = W.data();
+    UTF32 *T = To32.data();
+    CHECK(ConvertUTF16toUTF32(&P, W.data() + N, &T, To32.data() + N,
+                              strictConversion) == conversionOK);
+    CHECK(P == W.data() + N);
+    CHECK(T == To32.data() + N);
+    CHECK(To32 == U);
+
+    std::vector<UTF16> To16(N, 0xCD);
+    const UTF32 *Q = U.data();
+    UTF16 *S = To16.data();
+    CHECK(ConvertUTF32toUTF16(&Q, U.data() + N, &S, To16.data() + N,
+                              strictConversion) == conversionOK);
+    CHECK(Q == U.data() + N);
+    CHECK(S == To16.data() + N);
+    CHECK(To16 == W);
+
+    P = W.data();
+    T = To32.data();
+    CHECK(ConvertUTF16toUTF32(&P, W.data() + N, &T, To32.data() + N - 1,
+                              strictConversion) == targetExhausted);
+    CHECK(P == W.data() + N - 1);
+    CHECK(T == To32.data() + N - 1);
+  }
+}
+
 void testLargeASCII() {
   constexpr size_t N = 1024;
   UTF16 W[N];
@@ -335,6 +367,7 @@ int main() {
   testUTF16AndUTF32ToUTF8();
   testErrors();
   testHelpers();
+  testDispatchBoundary();
   testLargeASCII();
   if (Failures) {
     std::printf("%d failures\n", Failures);

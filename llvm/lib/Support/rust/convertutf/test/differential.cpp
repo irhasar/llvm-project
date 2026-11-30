@@ -48,18 +48,22 @@ unsigned llvm_convertutf_find_maximal_subpart(const UTF8 *, const UTF8 *);
 unsigned llvm_convertutf_get_num_bytes_for_utf8(unsigned char);
 }
 
-unsigned rustConvertUTF16toUTF32(const UTF16 **S, const UTF16 *SE, UTF32 **T,
-                                UTF32 *TE, unsigned Flags = 0) {
+// Benchmark-only helpers mirror the public dispatch so the UTF-16/UTF-32
+// throughput rows measure the same path as LLVMSupport. Boundary correctness
+// uses the explicit scalar/large entries below and stable.cpp covers the real
+// public cutoff.
+unsigned benchmarkConvertUTF16toUTF32(const UTF16 **S, const UTF16 *SE,
+                                      UTF32 **T, UTF32 *TE) {
   if (SE - *S >= 256)
-    return llvm_convertutf_utf16_to_utf32_large(S, SE, T, TE, Flags);
-  return llvm_convertutf_utf16_to_utf32(S, SE, T, TE, Flags);
+    return llvm_convertutf_utf16_to_utf32_large(S, SE, T, TE, 0);
+  return llvm_convertutf_utf16_to_utf32(S, SE, T, TE, 0);
 }
 
-unsigned rustConvertUTF32toUTF16(const UTF32 **S, const UTF32 *SE, UTF16 **T,
-                                UTF16 *TE, unsigned Flags = 0) {
+unsigned benchmarkConvertUTF32toUTF16(const UTF32 **S, const UTF32 *SE,
+                                      UTF16 **T, UTF16 *TE) {
   if (SE - *S >= 256)
-    return llvm_convertutf_utf32_to_utf16_large(S, SE, T, TE, Flags);
-  return llvm_convertutf_utf32_to_utf16(S, SE, T, TE, Flags);
+    return llvm_convertutf_utf32_to_utf16_large(S, SE, T, TE, 0);
+  return llvm_convertutf_utf32_to_utf16(S, SE, T, TE, 0);
 }
 
 namespace {
@@ -228,7 +232,7 @@ void compareUTF16(const std::vector<UTF16> &Src, size_t Case) {
       ConversionResult RA = ConvertUTF16toUTF32(
           &SA, Src.data() + Src.size(), &TA, A.data() + Cap,
           (ConversionFlags)Flags);
-      unsigned RB = rustConvertUTF16toUTF32(
+      unsigned RB = llvm_convertutf_utf16_to_utf32(
           &SB, Src.data() + Src.size(), &TB, B.data() + Cap, Flags);
       size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
       if (unsigned(RA) != RB || size_t(SA - Src.data()) != size_t(SB - Src.data()) ||
@@ -261,7 +265,7 @@ void compareUTF32(const std::vector<UTF32> &Src, size_t Case) {
       ConversionResult RA = ConvertUTF32toUTF16(
           &SA, Src.data() + Src.size(), &TA, A.data() + Cap,
           (ConversionFlags)Flags);
-      unsigned RB = rustConvertUTF32toUTF16(
+      unsigned RB = llvm_convertutf_utf32_to_utf16(
           &SB, Src.data() + Src.size(), &TB, B.data() + Cap, Flags);
       size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
       if (unsigned(RA) != RB || size_t(SA - Src.data()) != size_t(SB - Src.data()) ||
@@ -272,10 +276,9 @@ void compareUTF32(const std::vector<UTF32> &Src, size_t Case) {
 }
 
 
-// Every UTF-16/UTF-32 comparison below calls the same dispatch wrappers as the
-// public API and the benchmarks; the scalar and *_large entry points are
-// reached only through those wrappers.
-void compareLargeDispatch(size_t N, size_t Case) {
+// The scalar and large entry points are selected explicitly here. The public
+// dispatch cutoff itself is covered by stable.cpp through the real API.
+void compareLargeEntry(size_t N, bool Large, size_t Case) {
   std::vector<UTF16> Src16(N);
   std::vector<UTF32> Src32(N);
   for (size_t I = 0; I != N; ++I) {
@@ -290,8 +293,13 @@ void compareLargeDispatch(size_t N, size_t Case) {
       ConversionResult RA = ConvertUTF16toUTF32(
           &SA, Src16.data() + Src16.size(), &TA, A.data() + Cap,
           (ConversionFlags)Flags);
-      unsigned RB = rustConvertUTF16toUTF32(
-          &SB, Src16.data() + Src16.size(), &TB, B.data() + Cap, Flags);
+      unsigned RB =
+          Large ? llvm_convertutf_utf16_to_utf32_large(
+                      &SB, Src16.data() + Src16.size(), &TB, B.data() + Cap,
+                      Flags)
+                : llvm_convertutf_utf16_to_utf32(
+                      &SB, Src16.data() + Src16.size(), &TB, B.data() + Cap,
+                      Flags);
       size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
       if (unsigned(RA) != RB || size_t(SA - Src16.data()) != size_t(SB - Src16.data()) ||
           PA != PB || !same(A, B, std::min(Cap, PA)))
@@ -304,8 +312,13 @@ void compareLargeDispatch(size_t N, size_t Case) {
       ConversionResult RA = ConvertUTF32toUTF16(
           &SA, Src32.data() + Src32.size(), &TA, A.data() + Cap,
           (ConversionFlags)Flags);
-      unsigned RB = rustConvertUTF32toUTF16(
-          &SB, Src32.data() + Src32.size(), &TB, B.data() + Cap, Flags);
+      unsigned RB =
+          Large ? llvm_convertutf_utf32_to_utf16_large(
+                      &SB, Src32.data() + Src32.size(), &TB, B.data() + Cap,
+                      Flags)
+                : llvm_convertutf_utf32_to_utf16(
+                      &SB, Src32.data() + Src32.size(), &TB, B.data() + Cap,
+                      Flags);
       size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
       if (unsigned(RA) != RB || size_t(SA - Src32.data()) != size_t(SB - Src32.data()) ||
           PA != PB || !same(A, B, std::min(Cap, PA)))
@@ -596,14 +609,14 @@ void benchmark() {
         ConvertUTF16toUTF32(S, SE, T, TE, strictConversion);
       },
       [](const UTF16 **S, const UTF16 *SE, UTF32 **T, UTF32 *TE) {
-        rustConvertUTF16toUTF32(S, SE, T, TE);
+        benchmarkConvertUTF16toUTF32(S, SE, T, TE);
       });
     benchOne<UTF16, UTF32>("u16->u32 mixed", M16, M16.size() + 4,
       [](const UTF16 **S, const UTF16 *SE, UTF32 **T, UTF32 *TE) {
         ConvertUTF16toUTF32(S, SE, T, TE, strictConversion);
       },
       [](const UTF16 **S, const UTF16 *SE, UTF32 **T, UTF32 *TE) {
-        rustConvertUTF16toUTF32(S, SE, T, TE);
+        benchmarkConvertUTF16toUTF32(S, SE, T, TE);
       });
 
     benchOne<UTF32, UTF16>("u32->u16 ascii", A32, A32.size() * 2 + 4,
@@ -611,14 +624,14 @@ void benchmark() {
         ConvertUTF32toUTF16(S, SE, T, TE, strictConversion);
       },
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
-        rustConvertUTF32toUTF16(S, SE, T, TE);
+        benchmarkConvertUTF32toUTF16(S, SE, T, TE);
       });
     benchOne<UTF32, UTF16>("u32->u16 mixed", M32, M32.size() * 2 + 4,
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
         ConvertUTF32toUTF16(S, SE, T, TE, strictConversion);
       },
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
-        rustConvertUTF32toUTF16(S, SE, T, TE);
+        benchmarkConvertUTF32toUTF16(S, SE, T, TE);
       });
     // Mixed input has 5 UTF-16 units per 4 code points; give the converter
     // exactly that much room so it cannot take the guaranteed-capacity path.
@@ -628,7 +641,7 @@ void benchmark() {
         ConvertUTF32toUTF16(S, SE, T, TE, strictConversion);
       },
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
-        rustConvertUTF32toUTF16(S, SE, T, TE);
+        benchmarkConvertUTF32toUTF16(S, SE, T, TE);
       });
 
     const UTF8 *SA = A8.data();
@@ -738,10 +751,10 @@ int main() {
     compareUTF32(V, Case++);
   }
 
-  compareLargeDispatch(255, Case++);
-  compareLargeDispatch(256, Case++);
-  compareLargeDispatch(257, Case++);
-  compareLargeDispatch(512, Case++);
+  compareLargeEntry(255, false, Case++);
+  compareLargeEntry(256, true, Case++);
+  compareLargeEntry(257, true, Case++);
+  compareLargeEntry(512, true, Case++);
   std::printf("differential: %zu cases OK\n", Case);
   benchmark();
   return 0;

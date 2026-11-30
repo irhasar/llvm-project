@@ -132,7 +132,7 @@ LTO on the staticlib reduced the measured archive from about 8.1 MiB to
 larger. StringExtras is the one staticlib at `opt-level=s`: at `opt-level=3`
 the stripped stable test grew by 4,088 bytes even though its Rust FDEs were
 retained, while `s` returns it to parity (-8 bytes) and keeps every measured
-operation at least 1.48x faster than C++.
+operation at least 1.24x faster than C++.
 
 For standalone binaries the opposite holds: LTO rebuilds the standard library
 at link time and raised the VersionTuple build from about 0.23 s to 2.55 s
@@ -413,7 +413,7 @@ generic x86-64 target unless noted:
 | xxHash 64-bit   | 0.99x at 12 B, 1.1x at 48 B, 2.5x at 768 B, 3.5x at 1 MiB |
 | xxHash 128-bit  | 1.04x at 12 B, 1.2x at 48 B, 2.3x at 768 B, 3.5x at 1 MiB |
 | NativeFormatting| 1.58x decimal, 2.48x grouped, 1.17x hex (public path) |
-| StringExtras    | 2.15x camel-to-snake, 1.62x snake-to-camel, 1.48x getToken, 1.61x split, 2.90x escaped, 2.27x HTML, 3.87x lowercase, 3.12x percent |
+| StringExtras    | 2.17x camel-to-snake, 1.62x snake-to-camel, 1.24x getToken, 1.31x split, 2.89x escaped, 2.25x HTML, 3.84x lowercase, 3.07x percent |
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
@@ -955,14 +955,16 @@ which matters for JSON and command-line parsing.
 option define) next to the Rust archive and compares result codes, source and
 target offsets, and every output element for all target capacities, both
 conversion flags, valid and malformed UTF-8, UTF-16 with unpaired surrogates,
-and UTF-32 values above U+10FFFF. Its UTF-16/UTF-32 checks go through the
-same dispatch wrappers as the public API, including the 255/256/257/512-unit
-boundary, so the scalar and `*_large` entry points are exercised only via that
-dispatch. It also exhaustively compares the helper
-functions over every one- and two-byte sequence, every three-byte sequence
-starting with `E0`-`EF`, and a sampled set of four-byte sequences.
-`test/stable.cpp` is the golden test that runs against `LLVMSupport` with the
-option both on and off.
+and UTF-32 values above U+10FFFF. Its boundary cases call the scalar entry
+point at 255 units and the `*_large` entry point at 256, 257, and 512 units.
+The public API's real dispatch at those sizes is covered separately by
+`stable.cpp` through `LLVMSupport`. The differential also exhaustively
+compares the helper functions over every one- and two-byte sequence, every
+three-byte sequence starting with `E0`-`EF`, and a sampled set of four-byte
+sequences. `test/stable.cpp` is the golden test that runs against `LLVMSupport`
+with the option both on and off; it exercises the public
+`ConvertUTF16toUTF32` and `ConvertUTF32toUTF16` API at 255, 256, 257, and 512
+units, including target exhaustion.
 
 Measured on this Zen 4 host, `g++ -O3` against `-C opt-level=3`:
 
@@ -1388,17 +1390,21 @@ median ns/call:
 
 | Operation | C++ median (min–max) | Rust median (min–max) | Rust speedup |
 |-----------|----------------------|-----------------------|--------------|
-| Camel to snake | 196.40 (189.54–198.39) | 91.25 (90.49–91.31) | **2.15x** |
-| Snake to camel | 33.62 (33.57–34.65) | 20.79 (20.70–20.87) | **1.62x** |
-| Escaped string | 169.77 (168.90–172.09) | 58.55 (58.36–60.65) | **2.90x** |
-| HTML escaped | 117.58 (116.73–118.55) | 51.87 (51.55–51.96) | **2.27x** |
-| Lowercase | 121.98 (121.58–123.64) | 31.56 (31.49–32.81) | **3.87x** |
-| Percent encoded | 188.91 (187.02–189.94) | 60.54 (60.21–60.71) | **3.12x** |
-| `getToken` | 20.25 (20.08–20.50) | 13.67 (13.63–14.67) | **1.48x** |
-| `SplitString` | 28.23 (28.11–29.08) | 17.57 (16.94–18.10) | **1.61x** |
+| Camel to snake | 196.66 (192.90–198.05) | 90.43 (90.23–91.18) | **2.17x** |
+| Snake to camel | 33.56 (33.35–33.76) | 20.77 (20.66–20.84) | **1.62x** |
+| Escaped string | 170.80 (168.98–171.35) | 59.14 (59.03–60.01) | **2.89x** |
+| HTML escaped | 117.26 (116.66–119.91) | 52.18 (51.78–52.38) | **2.25x** |
+| Lowercase | 122.96 (121.79–124.70) | 32.03 (31.78–32.32) | **3.84x** |
+| Percent encoded | 187.24 (186.85–189.94) | 60.91 (60.56–61.42) | **3.07x** |
+| `getToken` | 19.61 (18.86–20.45) | 15.80 (15.57–16.15) | **1.24x** |
+| `SplitString` | 36.03 (35.92–36.72) | 27.46 (27.25–27.91) | **1.31x** |
 
 The C++ numbers come from the separately compiled reference target; the Rust
-numbers time the public wrapper, including its allocation and resize.
+numbers time the public wrapper, including its allocation and resize. The
+`getToken` and `SplitString` rows use a delimiter-rich tokenizer corpus: each
+input has `" ,;"` inserted every seven bytes, plus 64-, 255-, 256-, 257-,
+4,095-, 4,096-, 4,097-, and 8,193-byte multi-token strings. This covers inputs
+that split into several tokens instead of only delimiter-free names.
 
 The Rust snake path computes the lower-case byte and ASCII class with checked
 slice access, a rolling three-byte window, and an `iter_mut()` output cursor.

@@ -214,8 +214,26 @@ void benchmark(const std::vector<std::string> &Corpus) {
   RunPrintBoth(stringextras_test::referencePercent, printPercentEncoded,
                "percent");
 
-  std::vector<std::string> TokenCorpus(
-      Corpus.begin(), Corpus.begin() + std::min<size_t>(8192, Corpus.size()));
+  std::vector<std::string> TokenCorpus = Corpus;
+  for (const std::string &Input : Corpus) {
+    std::string Delimited;
+    Delimited.reserve(Input.size() + Input.size() / 3 + 4);
+    for (size_t I = 0; I != Input.size(); ++I) {
+      if (I % 7 == 0)
+        Delimited += " ,;";
+      Delimited.push_back(Input[I]);
+    }
+    if (Delimited.empty())
+      Delimited = " ,;";
+    TokenCorpus.push_back(std::move(Delimited));
+  }
+  for (size_t Len : {64, 255, 256, 257, 4095, 4096, 4097, 8193}) {
+    std::string Delimited;
+    while (Delimited.size() < Len)
+      Delimited += "alpha, beta;gamma ";
+    Delimited.resize(Len);
+    TokenCorpus.push_back(std::move(Delimited));
+  }
   auto RunToken = [&](auto Fn) {
     auto Start = std::chrono::steady_clock::now();
     for (int R = 0; R < Rounds; ++R)
