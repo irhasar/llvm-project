@@ -762,6 +762,90 @@ pub unsafe extern "C" fn llvm_stringref_rfind(
     rfind_core(hay, needle)
 }
 
+#[inline]
+fn count_two(hay: &[u8], needle: &[u8]) -> usize {
+    let pattern = u16::from_ne_bytes([needle[0], needle[1]]);
+    let mut count = 0;
+    let mut i = 0;
+    while i + 2 <= hay.len() {
+        let pair = unsafe { core::ptr::read_unaligned(hay.as_ptr().add(i).cast::<u16>()) };
+        if pair == pattern {
+            count += 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+#[inline]
+fn count_core(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return 0;
+    }
+    let n = needle.len();
+    let mut count = 0;
+    let mut pos = 0;
+    if n == 1 {
+        while pos < hay.len() {
+            let found = find_core(hay, needle, pos);
+            if found == NONE {
+                break;
+            }
+            count += 1;
+            pos = found + 1;
+        }
+        return count;
+    }
+    let first = find_core(hay, needle, 0);
+    if first == NONE {
+        return 0;
+    }
+    let second = find_core(hay, needle, first + 1);
+    if second != NONE && second - first <= 32 {
+        if n == 2 {
+            return count_two(hay, needle);
+        }
+        let mut i = 0;
+        while i + n <= hay.len() {
+            if hay[i] == needle[0] && &hay[i..i + n] == needle {
+                count += 1;
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+        return count;
+    }
+    loop {
+        let found = find_core(hay, needle, pos);
+        if found == NONE {
+            break;
+        }
+        count += 1;
+        pos = found + n;
+    }
+    count
+}
+
+/// Counts non-overlapping occurrences of `needle`.
+///
+/// # Safety
+///
+/// The pointer/length pairs must describe readable byte ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_count(
+    hay: *const u8,
+    hay_len: usize,
+    needle: *const u8,
+    needle_len: usize,
+) -> usize {
+    let hay = unsafe { bytes(hay, hay_len) };
+    let needle = unsafe { bytes(needle, needle_len) };
+    count_core(hay, needle)
+}
+
 /// Finds the first occurrence of `needle` in `hay` at or after `from`.
 ///
 /// # Safety
@@ -1445,6 +1529,36 @@ mod tests {
                 }
             };
             assert_eq!(got, want, "a={a:?} b={b:?}");
+        }
+    }
+
+    #[test]
+    fn count_matches_naive() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", b""),
+            (b"abc", b""),
+            (b"aaaa", b"aa"),
+            (b"ababab", b"ab"),
+            (b"abcabc", b"bc"),
+            (b"abc", b"z"),
+            (b"abc", b"abcd"),
+        ];
+        for &(hay, needle) in cases {
+            let mut want = 0;
+            let mut pos = 0;
+            while !needle.is_empty() && pos + needle.len() <= hay.len() {
+                if &hay[pos..pos + needle.len()] == needle {
+                    want += 1;
+                    pos += needle.len();
+                } else {
+                    pos += 1;
+                }
+            }
+            assert_eq!(
+                count_core(hay, needle),
+                want,
+                "hay={hay:?} needle={needle:?}"
+            );
         }
     }
 

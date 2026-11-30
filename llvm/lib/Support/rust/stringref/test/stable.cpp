@@ -96,6 +96,11 @@ int main() {
   OK &= StringRef("a999").compare_numeric("a1000") < 0;
   OK &= StringRef("a1").compare_numeric("a1b") < 0;
   OK &= StringRef("a01").compare_numeric("a1") > 0;
+  OK &= StringRef("ababab").count("ab") == 3;
+  OK &= StringRef("aaaa").count("aa") == 2;
+  OK &= StringRef("abc").count("") == 0;
+  OK &= StringRef("abc").count("z") == 0;
+  OK &= StringRef("abc").count("abcd") == 0;
   if (!OK)
     return 1;
   std::printf("stable OK\n");

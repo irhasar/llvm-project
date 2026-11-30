@@ -49,6 +49,7 @@ int llvm_stringref_compare_insensitive(const char *, size_t, const char *,
                                        size_t);
 size_t llvm_stringref_rfind(const char *, size_t, const char *, size_t);
 int llvm_stringref_compare_numeric(const char *, size_t, const char *, size_t);
+size_t llvm_stringref_count(const char *, size_t, const char *, size_t);
 }
 #endif
 
@@ -505,6 +506,9 @@ void StringRef::split(SmallVectorImpl<StringRef> &A, char Separator,
 /// count - Return the number of non-overlapped occurrences of \arg Str in
 /// the string.
 size_t StringRef::count(StringRef Str) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_count(data(), size(), Str.data(), Str.size());
+#else
   size_t Count = 0;
   size_t Pos = 0;
   size_t N = Str.size();
@@ -518,6 +522,7 @@ size_t StringRef::count(StringRef Str) const {
     Pos += N;
   }
   return Count;
+#endif
 }
 
 unsigned llvm::getAutoSenseRadix(StringRef &Str) {

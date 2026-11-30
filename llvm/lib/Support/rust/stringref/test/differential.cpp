@@ -230,6 +230,19 @@ namespace {
   return A.size() < B.size() ? -1 : 1;
 }
 
+[[gnu::noinline]] size_t ref_count(StringRef Hay, StringRef Needle) {
+  size_t Count = 0;
+  size_t Pos = 0;
+  size_t N = Needle.size();
+  if (!N)
+    return 0;
+  while ((Pos = ref_find(Hay, Needle, Pos)) != StringRef::npos) {
+    ++Count;
+    Pos += N;
+  }
+  return Count;
+}
+
 [[gnu::noinline]] std::string cpp_lower(StringRef S) {
   return std::string(map_iterator(S.begin(), toLower),
                      map_iterator(S.end(), toLower));
@@ -616,6 +629,35 @@ void testCompareNumeric(Counts &C) {
   }
 }
 
+void testCount(Counts &C) {
+  std::mt19937_64 Rng(0x13579bdf);
+  for (unsigned Case = 0; Case != 3000; ++Case) {
+    size_t HayLen = Case < 64 ? Case : Rng() % 8192;
+    std::string Hay(HayLen, 'a');
+    for (char &Byte : Hay)
+      Byte = static_cast<char>(Rng() & 0xff);
+    for (size_t NeedleLen : {size_t(0), size_t(1), size_t(2), size_t(3),
+                             size_t(16), size_t(64), size_t(255)}) {
+      std::string Needle;
+      if (NeedleLen <= HayLen) {
+        size_t Start = Rng() % (HayLen - NeedleLen + 1);
+        Needle = Hay.substr(Start, NeedleLen);
+      } else {
+        Needle.assign(NeedleLen, 'z');
+      }
+      ++C.Checks;
+      size_t Got = StringRef(Hay).count(Needle);
+      size_t Want = ref_count(Hay, Needle);
+      if (Got != Want) {
+        ++C.Failures;
+        if (C.Failures <= 10)
+          std::printf("FAIL count hay=%zu needle=%zu got=%zu want=%zu\n",
+                      HayLen, NeedleLen, Got, Want);
+      }
+    }
+  }
+}
+
 void testEditDistance(Counts &C) {
   std::mt19937_64 Rng(0x5eed1234);
   for (unsigned Case = 0; Case != 5000; ++Case) {
@@ -678,7 +720,7 @@ constexpr bool HasRustBackend = true;
 constexpr bool HasRustBackend = false;
 #endif
 
-void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly, bool CompareOnly, bool RfindOnly, bool NumericOnly) {
+void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool InsensitiveOnly, bool CompareOnly, bool RfindOnly, bool NumericOnly, bool CountOnly) {
   constexpr unsigned Rounds = 2000;
   std::vector<std::string> Corpus;
   for (size_t Len : {32, 64, 256, 1024, 4096}) {
@@ -812,6 +854,24 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
   std::string NumShort64K(65535, '1');
   NumCorpus.push_back(NumEqual64K);
 
+  std::vector<std::string> Count2Miss64K;
+  std::vector<std::string> Count2Hit64K;
+  std::vector<std::string> Count16Miss64K;
+  std::vector<std::string> Count16Hit64K;
+  {
+    Count2Miss64K.emplace_back(65536, 'a');
+    Count16Miss64K.emplace_back(65536, 'a');
+    std::string Hit2;
+    Hit2.reserve(65536);
+    for (size_t I = 0; I != 32768; ++I)
+      Hit2 += "zq";
+    Count2Hit64K.push_back(std::move(Hit2));
+    std::string Hit16;
+    Hit16.reserve(65536);
+    for (size_t I = 0; I != 4096; ++I)
+      Hit16 += "Zaaaaaaaaaaaaaa";
+    Count16Hit64K.push_back(std::move(Hit16));
+  }
   std::vector<std::string> CmpCorpus;
   std::string CmpAll(65536, 'a');
   std::string CmpLast(65536, 'a');
@@ -1097,6 +1157,14 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
         Set, Other);
   };
 
+  auto ReportCount = [&](const char *Name,
+                          const std::vector<std::string> &Set,
+                          StringRef Needle) {
+    ReportFind(
+        Name, [](StringRef S, StringRef C) { return ref_count(S, C); },
+        [](StringRef S, StringRef C) { return S.count(C); }, Set, Needle);
+  };
+
   auto ReportInsString = [&](const char *Name,
                              const std::vector<std::string> &Set,
                              StringRef Needle, bool Reverse) {
@@ -1115,6 +1183,14 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
           [](StringRef S, StringRef C) { return S.find_insensitive(C, 0); },
           Set, Needle);
   };
+
+  if (CountOnly) {
+    ReportCount("count 2B miss 64K", Count2Miss64K, "zq");
+    ReportCount("count 2B hit 64K", Count2Hit64K, "zq");
+    ReportCount("count 16B miss 64K", Count16Miss64K, "Zaaaaaaaaaaaaaa");
+    ReportCount("count 16B hit 64K", Count16Hit64K, "Zaaaaaaaaaaaaaa");
+    return;
+  }
 
   if (NumericOnly) {
     ReportNumeric("compare_numeric equal digits 64K", NumCorpus, NumEqual64K);
@@ -1352,6 +1428,10 @@ void benchmark(BenchBackend Backend, bool EditOnly, bool FindOnly, bool Insensit
   ReportNumeric("compare_numeric equal digits 64K", NumCorpus, NumEqual64K);
   ReportNumeric("compare_numeric diff last digit 64K", NumCorpus, NumLast64K);
   ReportNumeric("compare_numeric longer digits 64K", NumCorpus, NumShort64K);
+  ReportCount("count 2B miss 64K", Count2Miss64K, "zq");
+  ReportCount("count 2B hit 64K", Count2Hit64K, "zq");
+  ReportCount("count 16B miss 64K", Count16Miss64K, "Zaaaaaaaaaaaaaa");
+  ReportCount("count 16B hit 64K", Count16Hit64K, "Zaaaaaaaaaaaaaa");
 }
 
 } // namespace
@@ -1364,6 +1444,7 @@ int main(int Argc, char **Argv) {
   bool CompareOnly = false;
   bool RfindOnly = false;
   bool NumericOnly = false;
+  bool CountOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   for (int I = 1; I != Argc; ++I) {
     StringRef Arg(Argv[I]);
@@ -1385,6 +1466,8 @@ int main(int Argc, char **Argv) {
       RfindOnly = true;
     } else if (Arg == "--bench=numeric") {
       NumericOnly = true;
+    } else if (Arg == "--bench=count") {
+      CountOnly = true;
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", Argv[I]);
       return 2;
@@ -1405,13 +1488,14 @@ int main(int Argc, char **Argv) {
     testInsensitiveCompare(C);
     testRfindString(C);
     testCompareNumeric(C);
+    testCount(C);
     testEditDistance(C);
     std::printf("corpus: %llu checks, %llu mismatches\n", C.Checks,
                 C.Failures);
     if (C.Failures)
       return 1;
   }
-  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly, CompareOnly, RfindOnly, NumericOnly);
+  benchmark(Backend, EditOnly, FindOnly, InsensitiveOnly, CompareOnly, RfindOnly, NumericOnly, CountOnly);
   if (!NoChecks)
     std::printf("OK: Rust StringRef case conversion matches C++\n");
   return 0;
