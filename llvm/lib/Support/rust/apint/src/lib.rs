@@ -153,18 +153,20 @@ unsafe fn format_hex(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    let mut reversed = [0u8; 8192];
+    let mut storage = core::mem::MaybeUninit::<[u8; 16384]>::uninit();
+    let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
     for word in limbs.iter().take(words_len) {
         let mut shift = 0usize;
         while shift < 64 {
             let digits = HEX_TABLE[((word >> shift) & 0xffff) as usize].to_le_bytes();
-            core::ptr::copy_nonoverlapping(digits.as_ptr(), reversed.as_mut_ptr().add(len), 4);
+            core::ptr::copy_nonoverlapping(digits.as_ptr(), reversed_ptr.add(len), 4);
             len += 4;
             shift += 16;
         }
     }
-    reversed[..len].reverse();
+    let reversed = core::slice::from_raw_parts_mut(reversed_ptr, len);
+    reversed.reverse();
     let mut first = 0usize;
     while first + 1 < len && reversed[first] == b'0' {
         first += 1;
@@ -221,19 +223,21 @@ unsafe fn format_binary(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    let mut reversed = [0u8; 8192];
+    let mut storage = core::mem::MaybeUninit::<[u8; 16384]>::uninit();
+    let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
     for word in limbs.iter().take(words_len) {
         let mut byte = 0usize;
         while byte < 8 {
             let value = ((word >> (byte * 8)) & 0xff) as usize;
             let digits = BINARY_TABLE[value].to_le_bytes();
-            core::ptr::copy_nonoverlapping(digits.as_ptr(), reversed.as_mut_ptr().add(len), 8);
+            core::ptr::copy_nonoverlapping(digits.as_ptr(), reversed_ptr.add(len), 8);
             len += 8;
             byte += 1;
         }
     }
-    reversed[..len].reverse();
+    let reversed = core::slice::from_raw_parts_mut(reversed_ptr, len);
+    reversed.reverse();
     let mut first = 0usize;
     while first + 1 < len && reversed[first] == b'0' {
         first += 1;
@@ -271,7 +275,8 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
     const LOWER: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     const UPPER: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let digits = if upper != 0 { UPPER } else { LOWER };
-    let mut reversed = [0u8; 8192];
+    let mut storage = core::mem::MaybeUninit::<[u8; 8192]>::uninit();
+    let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
     loop {
         let mut rem = 0u64;
@@ -287,7 +292,7 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
         }
         let mut v = rem;
         for _ in 0..CHUNK {
-            reversed[len] = digits[(v % RADIX as u64) as usize];
+            *reversed_ptr.add(len) = digits[(v % RADIX as u64) as usize];
             v /= RADIX as u64;
             len += 1;
         }
@@ -298,7 +303,8 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
             return 0;
         }
     }
-    reversed[..len].reverse();
+    let reversed = core::slice::from_raw_parts_mut(reversed_ptr, len);
+    reversed.reverse();
     let mut first = 0usize;
     while first + 1 < len && reversed[first] == b'0' {
         first += 1;

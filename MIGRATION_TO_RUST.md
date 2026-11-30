@@ -2527,6 +2527,32 @@ debug symbols stripped only (1,858,672 versus 1,583,640, 17.4%); `.text` grows
 by 275,208 bytes. The stripped Rust archive is 276,102 bytes. Option-off
 preprocessed `APInt.cpp` remains identical to the phase-40 baseline.
 
+## Forty-second port: wide binary and hexadecimal formatting
+
+Binary and hexadecimal formatting now use the Rust lookup tables up to 16384
+bits, matching the base-10 and base-36 limit. The binary and hex digit buffers
+are 16384 bytes and are allocated as `MaybeUninit` storage, so small values do
+not pay for zeroing the whole buffer. Widths above 16384 keep the C++ shift
+path. The 256 KiB hex table remains the only large static.
+
+The differential corpus is 36,616 checks over widths 65-16384, with zero
+mismatches on and off. Five pinned runs on this Zen 4 host:
+
+| Radix | Width | C++ ns | Rust ns | Speedup |
+|-------|-------|--------|---------|---------|
+| 2 | 8192 | 968,159.92 (958,929.64-993,509.78) | 1,357.41 (1,348.99-1,422.84) | 713.24x (673.96-723.13) |
+| 16 | 8192 | 248,793.33 (246,594.30-259,276.39) | 783.70 (782.25-812.05) | 318.05x (307.15-319.94) |
+| 2 | 16384 | 3,795,186.51 (3,744,423.77-3,818,703.80) | 2,737.54 (2,647.61-3,128.01) | 1382.37x (1214.73-1433.44) |
+| 16 | 16384 | 960,896.43 (953,431.91-978,260.38) | 1,569.67 (1,534.67-1,636.88) | 607.41x (597.64-631.14) |
+
+The differential process takes 78,560.33 ms with 4.62 MiB peak RSS over five
+runs, dominated by the C++ reference. Binary size is unchanged from phase 41:
+the test binary is 274,336 bytes larger than the option-off build fully
+stripped (1,513,840 versus 1,239,504, 22.1%) and 275,032 bytes larger with
+debug symbols stripped only (1,858,896 versus 1,583,864, 17.4%); `.text` grows
+by 275,376 bytes. The stripped Rust archive is 276,318 bytes. Option-off
+preprocessed `APInt.cpp` remains identical to the phase-41 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

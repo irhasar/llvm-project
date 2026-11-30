@@ -527,5 +527,19 @@ int main() {
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
   }
+  for (unsigned W : {8192u, 16384u}) {
+    unsigned N = APInt::getNumWords(W);
+    std::vector<uint64_t> Words(N);
+    for (auto &Word : Words)
+      Word = Rng();
+    APInt V(W, ArrayRef<uint64_t>(Words));
+    for (unsigned Radix : {2u, 16u}) {
+      double Cpp = RunPowFormat(false, V, Radix, false);
+      double Rust = RunPowFormat(true, V, Radix, false);
+      std::printf("benchmark powfmt r=%u W=%u: c++ %.2f ns rust %.2f ns "
+                  "speedup %.2fx\n",
+                  Radix, W, Cpp, Rust, Cpp / Rust);
+    }
+  }
   return Failures ? 1 : 0;
 }
