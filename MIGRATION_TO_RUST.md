@@ -209,7 +209,8 @@ of `NativeFormatting.cpp` (`LLVM_ENABLE_RUST_NATIVEFORMATTING`), Unicode
 simple case folding (`LLVM_ENABLE_RUST_UNICODE`), and the StringExtras
 camel/snake case conversions, tokenization, and its escaped/HTML/lowercase/percent printers
 (`LLVM_ENABLE_RUST_STRINGEXTRAS`), plus `line_iterator::advance`
-(`LLVM_ENABLE_RUST_LINEITERATOR`).
+(`LLVM_ENABLE_RUST_LINEITERATOR`) and the LEB128 size helpers
+(`LLVM_ENABLE_RUST_LEB128`).
 Selection criteria: small, deterministic,
 byte-buffer in / byte-buffer out, no LLVM types in the interface, existing unit
 tests.
@@ -407,6 +408,7 @@ generic x86-64 target unless noted:
 | NativeFormatting| 1.58x decimal, 2.48x grouped, 1.17x hex (public path) |
 | StringExtras    | 3.0x camel-to-snake, 1.65x snake-to-camel, 1.8x getToken, 1.9x split, 2.9x escaped, 2.4x HTML, 3.8x lowercase, 3.3x percent |
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
+| LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1452,6 +1454,33 @@ Correctness and performance:
 * The staged archive is 3,042 bytes; the full crate archive is 5,047,856
   bytes. `LineIterator.cpp` is 3,496 bytes with the option on. The stable test
   is 1,594,792 bytes. No full LLVM build was run.
+
+## Fifteenth port: LEB128 size helpers
+
+Implementation: `llvm/lib/Support/rust/leb128`, behind
+`LLVM_ENABLE_RUST_LEB128` (default `OFF`). `LEB128.cpp` only defines
+`getULEB128Size` and `getSLEB128Size`; the inline decode/encode helpers in
+`LEB128.h` are unchanged. The C++ entry points keep their signatures and call
+the Rust functions when the option is on.
+
+The Rust implementation replaces the byte-at-a-time loops with bit-length
+arithmetic. ULEB128 size is `ceil(bit_length(Value | 1) / 7)`. SLEB128 size is
+`ceil((bit_length(Value ^ (Value >> 63)) + 1) / 7)`, which accounts for the
+sign bit and returns 1 for zero. The option-off loops remain verbatim.
+
+Correctness and performance:
+
+* One crate test compares 200,000 random values and boundary values against
+  the original loops.
+* `llvm-rust-leb128-differential` checks 2,000,024 values, including all
+  boundaries around 7-bit, 14-bit, 32-bit, and 64-bit transitions: 0
+  mismatches.
+* `llvm-leb128-stable` checks the public API through `LLVMSupport`.
+* On this host ULEB128 size is 2.69x faster (7.108 ns to 2.644 ns) and SLEB128
+  size is 2.63x faster (7.878 ns to 2.996 ns), including the C ABI call.
+* The staged archive is 1,492 bytes; the full crate archive is 5,046,218
+  bytes. `LEB128.cpp` is 1,696 bytes with the option on. The stable test is
+  16,184 bytes. No full LLVM build was run.
 
 ## Resource measurements for EBCDIC, D, DJB, and Unicode
 

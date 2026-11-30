@@ -698,6 +698,8 @@ option(LLVM_ENABLE_RUST_STRINGEXTRAS
   "Use the Rust implementation of StringExtras case conversion in LLVM Support (experimental)" OFF)
 option(LLVM_ENABLE_RUST_LINEITERATOR
   "Use the Rust implementation of line_iterator in LLVM Support (experimental)" OFF)
+option(LLVM_ENABLE_RUST_LEB128
+  "Use the Rust implementation of LEB128 size helpers in LLVM Support (experimental)" OFF)
 option(LLVM_ENABLE_RUST_RUSTDEMANGLE
   "Use the Rust implementation of the Rust v0 demangler in LLVMDemangle (experimental)" OFF)
 option(LLVM_ENABLE_RUST_DLANG

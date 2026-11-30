@@ -802,6 +802,32 @@ if(LLVM_ENABLE_RUST_LINEITERATOR)
     USES_TERMINAL)
 endif()
 
+if(LLVM_ENABLE_RUST_LEB128)
+  include(AddRustLibrary)
+  add_llvm_rust_staticlib(llvm_leb128
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/leb128/Cargo.toml"
+    STRIP_DEBUG PRUNE_ARCHIVE)
+  target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_LEB128)
+  target_link_libraries(LLVMSupport PRIVATE llvm_leb128)
+
+  add_executable(llvm-rust-leb128-differential EXCLUDE_FROM_ALL
+    rust/leb128/test/differential.cpp)
+  target_include_directories(llvm-rust-leb128-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-leb128-differential PRIVATE LLVMSupport)
+
+  add_executable(llvm-leb128-stable EXCLUDE_FROM_ALL
+    rust/leb128/test/stable.cpp)
+  target_link_libraries(llvm-leb128-stable PRIVATE LLVMSupport)
+
+  add_custom_target(check-llvm-rust-leb128
+    COMMAND llvm-rust-leb128-differential
+    COMMAND llvm-leb128-stable
+    DEPENDS llvm-rust-leb128-differential llvm-leb128-stable
+    USES_TERMINAL)
+endif()
+
 if(LLVM_ENABLE_RUST_STRINGEXTRAS)
   include(AddRustLibrary)
   add_llvm_rust_staticlib(llvm_stringextras
