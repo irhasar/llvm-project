@@ -366,7 +366,7 @@ use LLVM's C-locale ASCII helpers; the differential runs in the C locale. The
 wrapper also supplies a weak `rust_eh_personality` for debug-assertion
 archives.
 The crate uses `PRUNE_ARCHIVE` and `STRIP_DEBUG`, so the staged archive is
-6,564 bytes. The archive is installed with `LLVMSupport`, and
+7,372 bytes. The archive is installed with `LLVMSupport`, and
 `llvm-config --system-libs support` emits `-lllvm_stringextras`.
 
 ```sh
@@ -378,24 +378,31 @@ ninja -C build check-llvm-rust-stringextras check-llvm-rust-stringextras-debug
 ```
 
 `test/differential.cpp` compares the public Rust path with an exact C++
-reference over 300,810 inputs, including all 256 single bytes and 100,000
-random strings; `test/stable.cpp` is built with the option on and off.
+reference over 621,716 inputs, including all 256 single bytes, 100,000 random
+strings, and 4,095/4,096/4,097/8,193-byte inputs that cross the printer chunk
+boundary; `test/stable.cpp` is built with the option on and off.
 `check-llvm-rust-stringextras-debug` builds the crate with
 `-Cdebug-assertions=yes -Coverflow-checks=yes` and links it without
 `LLVMSupport`. It encodes those flags, plus `LLVM_RUST_FLAGS` and any ambient
 `CARGO_ENCODED_RUSTFLAGS`, so Cargo cannot ignore the checks. Its staging uses
 the normal build/content/staged stamp scripts, so Make does not repeat staging
 after a byte-identical Cargo rebuild. Five pinned runs
-on this Zen 4 host: camel-to-snake is 1.98x faster (187.76 ns -> 94.98 ns),
-snake-to-camel is 1.77x faster (35.41 ns -> 20.05 ns). The unstripped Rust
-stable binary is 1,582,576 bytes versus 1,581,720 bytes for the C++ fallback;
-after `strip` it is 1,231,312 bytes versus 1,231,320 bytes (-8 bytes), so the
-final linked binary does not grow. The staged archive is 6,564 bytes. The
-option-off object and stable binary are byte-identical to the baseline. The
-compile rows include the `StringExtras.cpp` object that is still built with
-Rust on; the actual incremental Ninja build is 860 ms for Rust versus 880 ms
-for C++ (0.98x), and peak RSS is 113.8 MiB versus 116.23 MiB (-2.1%). The
-option stays opt-in.
+on this Zen 4 host: camel-to-snake is 2.01x faster (192.80 ns -> 95.79 ns),
+snake-to-camel is 1.76x faster (35.66 ns -> 20.23 ns). The unstripped Rust
+stable binary is 1,585,616 bytes versus 1,580,664 bytes for the C++ fallback;
+after `strip` it is 1,235,408 bytes versus 1,231,320 bytes (+4,088 bytes,
++0.33%). The extra bytes are `.eh_frame` entries for Rust frames, kept so
+`PrintStackTrace` and DWARF profilers can walk through them. The staged
+archive is 7,372 bytes. The option-off object and stable binary are
+byte-identical to the baseline. The compile rows include the
+`StringExtras.cpp` object that is still built with Rust on; the actual
+incremental Ninja build is 860 ms for Rust versus 880 ms for C++ (0.98x), and
+peak RSS is 113.8 MiB versus 116.23 MiB (-2.1%). The option stays opt-in.
+
+`AddRustLibrary.cmake` is a dependency of each Rust build stamp, so changing
+the prune/strip recipe invalidates existing Make archives. Do not strip
+`.eh_frame` from Rust archives: `panic=abort` stops panic unwinding, not stack
+walking, and LLVM stack traces and DWARF profilers need the Rust FDEs.
 
 The Rust snake loop computes the lower-case byte and ASCII class with checked
 slice access, a rolling three-byte window, and an `iter_mut()` output cursor.

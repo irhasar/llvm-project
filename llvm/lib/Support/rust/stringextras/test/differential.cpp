@@ -288,7 +288,7 @@ int main() {
                                      "OPName",
                                      "ABCDefGhijKLMnop"};
 
-  for (size_t Len : {64, 65, 127, 128, 129, 257, 1024}) {
+  for (size_t Len : {64, 65, 127, 128, 129, 257, 1024, 4095, 4096, 4097, 8193}) {
     std::string Camel;
     Camel.reserve(Len);
     for (size_t I = 0; I != Len; ++I)

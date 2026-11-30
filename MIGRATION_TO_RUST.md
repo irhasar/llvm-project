@@ -407,7 +407,7 @@ generic x86-64 target unless noted:
 | xxHash 64-bit   | 0.99x at 12 B, 1.1x at 48 B, 2.5x at 768 B, 3.5x at 1 MiB |
 | xxHash 128-bit  | 1.04x at 12 B, 1.2x at 48 B, 2.3x at 768 B, 3.5x at 1 MiB |
 | NativeFormatting| 1.58x decimal, 2.48x grouped, 1.17x hex (public path) |
-| StringExtras    | 3.0x camel-to-snake, 1.65x snake-to-camel, 1.8x getToken, 1.9x split, 2.9x escaped, 2.4x HTML, 3.8x lowercase, 3.3x percent |
+| StringExtras    | 2.01x camel-to-snake, 1.76x snake-to-camel, 1.58x getToken, 1.64x split, 2.85x escaped, 2.44x HTML, 3.76x lowercase, 3.12x percent |
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
@@ -949,7 +949,10 @@ which matters for JSON and command-line parsing.
 option define) next to the Rust archive and compares result codes, source and
 target offsets, and every output element for all target capacities, both
 conversion flags, valid and malformed UTF-8, UTF-16 with unpaired surrogates,
-and UTF-32 values above U+10FFFF. It also exhaustively compares the helper
+and UTF-32 values above U+10FFFF. It covers the 255/256/257-unit dispatch
+boundary and compares the dedicated `*_large` UTF-16/UTF-32 entry points
+directly, as well as through the public dispatch wrappers. It also
+exhaustively compares the helper
 functions over every one- and two-byte sequence, every three-byte sequence
 starting with `E0`-`EF`, and a sampled set of four-byte sequences.
 `test/stable.cpp` is the golden test that runs against `LLVMSupport` with the
@@ -1331,7 +1334,7 @@ checks every single byte with a portable oracle.
 
 The crate uses `no_std`, the aborting panic handler, fat LTO, and one codegen
 unit, matching the staticlib policy. `PRUNE_ARCHIVE` and `STRIP_DEBUG` reduce
-the staged archive to 6,564 bytes; the full crate archive is 5,051,920 bytes.
+the staged archive to 7,372 bytes; the full crate archive is 5,051,920 bytes.
 The staged archive is installed with `LLVMSupport`, and
 `llvm-config --link-static --system-libs support` emits
 `-lllvm_stringextras`; a `g++` consumer linked through `llvm-config` prints
@@ -1359,10 +1362,11 @@ Correctness coverage:
   trailing underscores, empty input, high bytes, a short output buffer, the
   escaped/HTML/lowercase/percent rules, and tokenization with embedded NULs.
 * `llvm-rust-stringextras-differential` compares the public Rust path against
-  an exact C++ reference over 621,676 inputs, including every single byte,
-  100,000 random mixed-case strings, 20,000 random binary strings, all four
-  print helpers, and `getToken`/`SplitString` with five delimiter sets:
-  0 mismatches.
+  an exact C++ reference over 621,716 inputs, including every single byte,
+  100,000 random mixed-case strings, 20,000 random binary strings, 4,095,
+  4,096, 4,097, and 8,193-byte inputs that cross the printer chunk boundary,
+  all four print helpers, and `getToken`/`SplitString` with five delimiter
+  sets: 0 mismatches.
 * `llvm-stringextras-stable` checks the public API with the option on and off;
   `check-llvm-rust-stringextras` runs both the differential and golden tests,
   and `check-llvm-rust-stringextras-debug` runs the debug-assertion link check.
@@ -1375,16 +1379,16 @@ Measured on this Zen 4 host with `g++ -O3` against `-C opt-level=3`, five pinned
 runs (`taskset -c 0`) over the 501,336-string corpus through the public C++ API,
 median ns/call:
 
-| Operation | C++ | Rust | Rust speedup |
-|-----------|-----|------|--------------|
-| Camel to snake | 187.76 | 94.98 | **1.98x** |
-| Snake to camel | 35.41 | 20.05 | **1.77x** |
-| Escaped string | 163.34 | 57.56 | **2.84x** |
-| HTML escaped | 110.10 | 45.97 | **2.40x** |
-| Lowercase | 118.38 | 32.53 | **3.64x** |
-| Percent encoded | 182.27 | 58.31 | **3.13x** |
-| `getToken` | 17.27 | 10.44 | **1.65x** |
-| `SplitString` | 25.73 | 13.97 | **1.84x** |
+| Operation | C++ median (min–max) | Rust median (min–max) | Rust speedup |
+|-----------|----------------------|-----------------------|--------------|
+| Camel to snake | 192.80 (187.68–197.78) | 95.79 (95.05–96.65) | **2.01x** |
+| Snake to camel | 35.66 (35.10–36.24) | 20.23 (20.06–20.81) | **1.76x** |
+| Escaped string | 165.46 (164.57–165.75) | 57.98 (57.65–58.59) | **2.85x** |
+| HTML escaped | 112.01 (111.96–113.64) | 45.92 (45.79–46.20) | **2.44x** |
+| Lowercase | 120.97 (120.76–121.45) | 32.16 (31.95–32.69) | **3.76x** |
+| Percent encoded | 182.81 (182.34–183.93) | 58.50 (58.31–58.96) | **3.12x** |
+| `getToken` | 20.01 (19.88–20.77) | 12.67 (12.62–13.43) | **1.58x** |
+| `SplitString` | 27.95 (27.83–28.25) | 17.01 (16.71–17.17) | **1.64x** |
 
 The C++ numbers come from the separately compiled reference target; the Rust
 numbers time the public wrapper, including its allocation and resize.
@@ -1396,13 +1400,14 @@ There is no unchecked load or store, no one-past-the-end write, and no
 handles the common no-underscore case without a Rust call and uses branchless
 ASCII upper-casing for the first byte.
 
-The staged Rust archive is 6,564 bytes. The unstripped public stable test is
-1,582,576 bytes with Rust versus 1,581,720 bytes with C++; the difference is
-Rust symbol names in `.symtab`/`.strtab`. After `strip`, the final linked
-binary is 1,231,312 bytes with Rust versus 1,231,320 bytes with C++ (-8 bytes),
-so the linked-binary size gate is cleared. The C++ stable test pulls the rest
-of `StringExtras.cpp` and its `raw_ostream` users into the link; the minimal
-Rust wrapper does not. Compile rows are
+The staged Rust archive is 7,372 bytes. The unstripped public stable test is
+1,585,616 bytes with Rust versus 1,580,664 bytes with C++. After `strip`, the
+final linked binary is 1,235,408 bytes with Rust versus 1,231,320 bytes with
+C++ (+4,088 bytes, +0.33%). The difference is the `.eh_frame` unwind metadata
+for Rust frames; it is deliberately retained so `PrintStackTrace` and DWARF
+profilers can walk through Rust frames. The C++ stable test pulls the rest of
+`StringExtras.cpp` and its `raw_ostream` users into the link; the minimal Rust
+wrapper does not. Compile rows are
 medians of five pinned runs, using the CMake Release compile command and
 `cargo build --release --locked`. The Rust rows include the
 `StringExtras.cpp` object that `LLVMSupport` still compiles with the option
@@ -1415,7 +1420,7 @@ sum:
 | `StringExtras.cpp` (option ON) | 540 | 450 | 80 | 114.09 | 9,072 |
 | Rust crate | 170 | 90 | 70 | 111.50 | 5,051,920 |
 | Rust wrapper (option ON) | 370 | 290 | 60 | 83.88 | 4,760 |
-| Rust serial sum | 1,080 | 830 | 210 | 114.09 | 6,564 staged |
+| Rust serial sum | 1,080 | 830 | 210 | 114.09 | 7,372 staged |
 
 The serial sum is 1,080 ms because the three Rust-side processes do not share
 a cache entry. That is not the build cost the compile gate measures: the
@@ -1534,11 +1539,20 @@ both print `lines=2 uleb=3 token=2835`.
 
 The release archives for `line_iterator`, LEB128, and AllocToken reference only
 `abort` (plus `memcpy` where needed), so no Rust panic runtime is pulled in.
-`AllocToken.cpp`, `LineIterator.cpp`, and the StringExtras wrappers keep a weak
-`rust_eh_personality` for debug-assertion archives. A printer-only
-StringExtras link that omits `StringExtrasRust.cpp` was checked against the
-debug-assertion archive: the weak provider in `StringExtras.cpp` resolves the
-core panic reference.
+Their `.eh_frame` sections stay in the archive: `panic=abort` disables panic
+unwinding, not stack walking, and LLVM's `PrintStackTrace`/DWARF profilers need
+the Rust FDEs. `AllocToken.cpp`, `LineIterator.cpp`, and the StringExtras
+wrappers keep a weak `rust_eh_personality` for debug-assertion archives. A
+printer-only StringExtras link that omits `StringExtrasRust.cpp` was checked
+against the debug-assertion archive: the weak provider in `StringExtras.cpp`
+resolves the core panic reference.
+
+`AddRustLibrary.cmake` is now a dependency of every Rust build stamp, so a
+configured prune/strip recipe change invalidates an existing Make build's
+archive instead of leaving the old archive staged. This was checked with a
+Unix Makefiles tree: changing `strip_args` to remove `.eh_frame` restaged the
+LEB128 archive without `.eh_frame`, and restoring the recipe restaged it with
+the section present again.
 
 ## Resource measurements for EBCDIC, D, DJB, and Unicode
 

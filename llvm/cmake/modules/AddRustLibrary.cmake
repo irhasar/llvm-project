@@ -36,6 +36,15 @@ function(add_llvm_rust_staticlib name manifest)
   file(GLOB_RECURSE crate_sources CONFIGURE_DEPENDS
     "${crate_dir}/src/*.rs" "${crate_dir}/Cargo.lock")
   list(APPEND crate_sources "${manifest}")
+  # The build stamp also records the configured prune/strip recipe. Make does
+  # not rerun a rule when only its recipe changes, so a module edit that alters
+  # strip_args must invalidate the stamp explicitly.
+  if(CMAKE_CURRENT_FUNCTION_LIST_DIR)
+    set(rust_module_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
+  else()
+    set(rust_module_dir "${CMAKE_CURRENT_LIST_DIR}")
+  endif()
+  list(APPEND crate_sources "${rust_module_dir}/AddRustLibrary.cmake")
 
   # Cargo picks its own target, independently of the C++ compiler, so ask it
   # which host triple it will build for and derive the archive name from that.
@@ -128,11 +137,7 @@ function(add_llvm_rust_staticlib name manifest)
     if(APPLE)
       set(strip_args -S)
     elseif(ARG_PRUNE_ARCHIVE)
-      # Rust staticlibs are built with panic=abort and do not unwind through
-      # C++. Dropping their unwind tables keeps the optional archives from
-      # growing consumers that never use Rust unwinding.
-      set(strip_args --strip-unneeded --remove-section=.comment
-        --remove-section=.eh_frame --remove-section=.rela.eh_frame)
+      set(strip_args --strip-unneeded --remove-section=.comment)
     else()
       set(strip_args --strip-debug)
     endif()
