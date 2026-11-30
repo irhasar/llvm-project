@@ -2271,6 +2271,36 @@ stripped Rust archive is 4,414 bytes. A clean `LLVMSupport` sample is C++
 54,207.91 ms / 321.84 MiB versus Rust 54,115.43 ms / 322.09 MiB; option-off
 preprocessed `APInt.cpp` remains identical to the phase-31 baseline.
 
+## Thirty-third port: APInt base-10 parsing
+
+`StringRef::consumeInteger` now parses base-10 input into wide `APInt` values
+through the Rust APInt crate. Rust consumes up to nine digits per step,
+multiplies the destination limbs by the matching power of ten, and adds the
+chunk with `u128` carry propagation. Leading-zero trimming, width estimation,
+sign handling, prefixes, and every non-decimal radix remain in C++; overflow or
+invalid input falls back to the existing `APInt` loop. The change covers
+`consumeInteger` and therefore `getAsInteger`.
+
+The differential corpus is 10,608 checks: 1,000 random decimal strings up to
+300 digits, invalid suffixes, leading zeros, empty input, and the APInt
+formatting cases, with zero mismatches on and off. Five pinned runs on this Zen
+4 host:
+
+| Digits | C++ ns | Rust ns | Speedup |
+|--------|--------|---------|---------|
+| 100 | 6,897.76 (6,887.87-7,099.65) | 175.01 (170.57-188.44) | 39.51x (36.60-41.39) |
+| 300 | 79,384.05 (77,921.40-80,711.67) | 751.66 (737.21-758.45) | 105.67x (103.67-109.48) |
+| 512 | 335,797.59 (322,039.61-343,023.13) | 1,774.77 (1,746.07-1,782.02) | 188.44x (181.13-196.16) |
+
+The differential process takes 913.32 ms with 4.12 MiB peak RSS over five
+runs, dominated by the C++ reference parse. The same test binary grows by 8,096
+bytes fully stripped (1,231,216 versus 1,223,120, 0.662%) and by 8,792 bytes
+with debug symbols stripped only (1,574,280 versus 1,565,488, 0.562%); `.text`
+grows by 6,100 bytes. The stripped Rust archive is 5,472 bytes. A clean
+`LLVMSupport` sample is C++ 53,932.18 ms / 322.03 MiB versus Rust 54,229.78 ms
+/ 322.08 MiB, within run-to-run noise; option-off preprocessed `StringRef.cpp`
+remains identical to the phase-32 baseline.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

@@ -13,6 +13,70 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 const BASE: u64 = 1_000_000_000;
 const MAX_WORDS: usize = 16;
 
+/// Parses leading base-10 digits into little-endian APInt limbs.
+///
+/// Returns the number of digits consumed, or zero when the value overflows the
+/// destination. The caller supplies the destination width in words.
+///
+/// # Safety
+///
+/// `src` must describe `src_len` readable bytes and `out` must have room for
+/// `words_len` writable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_stringref_consume_integer_base10(
+    src: *const u8,
+    src_len: usize,
+    out: *mut u64,
+    words_len: usize,
+) -> usize {
+    const POW10: [u64; 10] = [
+        1,
+        10,
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+        1_000_000_000,
+    ];
+    if words_len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(src, src_len) };
+    let mut pos = 0usize;
+    let mut consumed = 0usize;
+    while pos < bytes.len() {
+        let mut chunk = 0u64;
+        let mut n = 0usize;
+        while n < 9 && pos < bytes.len() {
+            let b = bytes[pos];
+            if !b.is_ascii_digit() {
+                break;
+            }
+            chunk = chunk * 10 + (b - b'0') as u64;
+            pos += 1;
+            n += 1;
+        }
+        if n == 0 {
+            break;
+        }
+        let mul = POW10[n] as u128;
+        let mut carry = chunk as u128;
+        for w in 0..words_len {
+            let cur = unsafe { *out.add(w) } as u128 * mul + carry;
+            unsafe { *out.add(w) = cur as u64 };
+            carry = cur >> 64;
+        }
+        if carry != 0 {
+            return 0;
+        }
+        consumed += n;
+    }
+    consumed
+}
+
 /// Formats a non-negative little-endian APInt as base-10 digits.
 ///
 /// Returns the number of bytes written, or zero when the input is too wide or

@@ -9,6 +9,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 
 #include <algorithm>
 #include <chrono>
@@ -38,6 +39,60 @@ void refToString(const APInt &V, SmallVectorImpl<char> &Str, bool Signed,
     ++Pos;
   }
   std::reverse(Str.begin() + Start, Str.end());
+}
+
+bool refConsume(StringRef &Str, APInt &Result) {
+  StringRef Original = Str;
+  if (Original.empty())
+    return true;
+  Str = Str.ltrim('0');
+  if (Str.empty()) {
+    Result = APInt(64, 0);
+    return false;
+  }
+  unsigned BitWidth = 4 * Str.size();
+  if (BitWidth < Result.getBitWidth())
+    BitWidth = Result.getBitWidth();
+  else if (BitWidth > Result.getBitWidth())
+    Result = Result.zext(BitWidth);
+  APInt RadixAP(BitWidth, 10);
+  APInt CharAP(BitWidth, 0);
+  Result = 0;
+  while (!Str.empty()) {
+    unsigned CharVal;
+    if (Str[0] >= '0' && Str[0] <= '9')
+      CharVal = Str[0] - '0';
+    else
+      break;
+    if (CharVal >= 10)
+      break;
+    Result *= RadixAP;
+    CharAP = CharVal;
+    Result += CharAP;
+    Str = Str.substr(1);
+  }
+  return Str.size() == Original.size();
+}
+
+bool checkParse(StringRef Input, size_t &Checks, size_t &Failures) {
+  StringRef RefRem = Input;
+  StringRef GotRem = Input;
+  APInt Ref(64, 0);
+  APInt Got(64, 0);
+  bool RefFailed = refConsume(RefRem, Ref);
+  bool GotFailed = GotRem.consumeInteger(10, Got);
+  ++Checks;
+  if (RefFailed != GotFailed || RefRem != GotRem || Ref != Got) {
+    ++Failures;
+    if (Failures <= 5)
+      std::printf("FAIL parse '%.*s' refFail=%d gotFail=%d refRem='%.*s' "
+                  "gotRem='%.*s'\n",
+                  (int)Input.size(), Input.data(), RefFailed, GotFailed,
+                  (int)RefRem.size(), RefRem.data(), (int)GotRem.size(),
+                  GotRem.data());
+    return false;
+  }
+  return true;
 }
 
 bool check(const APInt &V, bool Signed, bool Separators, size_t &Checks,
@@ -79,6 +134,21 @@ int main() {
       check(V, true, true, Checks, Failures);
     }
   }
+  for (unsigned I = 0; I != 1000; ++I) {
+    unsigned Len = 1 + I % 300;
+    std::string S;
+    S.reserve(Len + 1);
+    if (I % 7 == 0)
+      S.push_back('0');
+    for (unsigned J = 0; J != Len; ++J)
+      S.push_back('0' + Rng() % 10);
+    if (I % 5 == 0)
+      S.push_back('x');
+    checkParse(StringRef(S), Checks, Failures);
+  }
+  for (StringRef S : {"", "0", "0000", "123", "123abc", "abc", "-1", "+1"})
+    checkParse(S, Checks, Failures);
+
   std::printf("apint corpus: %zu checks, %zu mismatches\n", Checks, Failures);
 
   auto Run = [](bool Rust, const APInt &V, bool Separators) {
@@ -107,6 +177,34 @@ int main() {
     std::printf("benchmark apint W=%u: c++ %.2f ns rust %.2f ns speedup "
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
+  }
+  auto RunParse = [](bool Rust, StringRef Input) {
+    volatile size_t Sink = 0;
+    auto Start = std::chrono::steady_clock::now();
+    for (int R = 0; R != 2000; ++R) {
+      StringRef Rem = Input;
+      APInt Result(64, 0);
+      if (Rust)
+        Rem.consumeInteger(10, Result);
+      else
+        refConsume(Rem, Result);
+      Sink += Rem.size() + Result.getActiveBits();
+    }
+    auto End = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::nano>(End - Start).count() /
+           2000.0;
+  };
+  for (unsigned Len : {100u, 300u, 512u}) {
+    std::string S;
+    S.reserve(Len);
+    for (unsigned I = 0; I != Len; ++I)
+      S.push_back('0' + Rng() % 10);
+    StringRef Input(S);
+    double Cpp = RunParse(false, Input);
+    double Rust = RunParse(true, Input);
+    std::printf("benchmark parse len=%u: c++ %.2f ns rust %.2f ns speedup "
+                "%.2fx\n",
+                Len, Cpp, Rust, Cpp / Rust);
   }
   return Failures ? 1 : 0;
 }

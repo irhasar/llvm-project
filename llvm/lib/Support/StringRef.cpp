@@ -57,6 +57,11 @@ bool llvm_stringref_consume_unsigned(const char **, size_t *, unsigned,
 bool llvm_stringref_consume_signed(const char **, size_t *, unsigned,
                                    long long *);
 }
+
+#if defined(LLVM_RUST_APINT)
+extern "C" size_t llvm_stringref_consume_integer_base10(const char *, size_t,
+                                                       uint64_t *, size_t);
+#endif
 #endif
 
 #ifndef LLVM_RUST_STRINGREF
@@ -707,6 +712,20 @@ bool StringRef::consumeInteger(unsigned Radix, APInt &Result) {
     BitWidth = Result.getBitWidth(); // don't shrink the result
   else if (BitWidth > Result.getBitWidth())
     Result = Result.zext(BitWidth);
+
+#if defined(LLVM_RUST_APINT)
+  if (Radix == 10) {
+    SmallVector<uint64_t, 8> Words(Result.getNumWords());
+    size_t Consumed = llvm_stringref_consume_integer_base10(
+        Str.data(), Str.size(), Words.data(), Words.size());
+    if (Consumed != 0) {
+      Result = APInt(BitWidth, ArrayRef<uint64_t>(Words));
+      Str = Str.substr(Consumed);
+      *this = Str;
+      return false;
+    }
+  }
+#endif
 
   APInt RadixAP, CharAP; // unused unless !IsPowerOf2Radix
   if (!IsPowerOf2Radix) {
