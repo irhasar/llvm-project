@@ -421,7 +421,7 @@ generic x86-64 target unless noted:
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
 | StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind`; 32.6-34.3x case-insensitive compare/prefix/suffix; 89-99x `rfind` on long misses/starts; 14-21x `compare_numeric` on long digit runs; 3.8-329x `count`; 16-18x integer parsing on 64 KiB zero runs |
-| DivisionByConstantInfo | 5.8-6.9x signed magic for widths 3-64; +3.2 KiB fully stripped because the `APInt` fallback remains |
+| DivisionByConstantInfo | 6.3-7.1x signed and 10.5-11.8x unsigned magic for widths 3-64 / 2-64 (leading-zero unsigned); +4.6 KiB fully stripped because the `APInt` fallbacks remain |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -2074,6 +2074,39 @@ stripped Rust archive is 1,566 bytes. A clean `LLVMSupport` sample is C++
 preprocessed `DivisionByConstantInfo.cpp` remains identical to the phase-25
 baseline. This phase trades 3.2 KiB for a 5.8-6.9x speedup on the common
 32/64-bit path.
+
+## Twenty-seventh port: unsigned division-by-constant magic
+
+`UnsignedDivisionByConstantInfo::get` now has a Rust fast path for widths 2
+through 64 with `LeadingZeros == 0`, `AllowWidenOptimization == false`, and
+either even-divisor mode. Nonzero leading-zero requests, widening, and widths
+above 64 fall back to the existing `APInt` body, so the public layout and
+results are unchanged. The Rust implementation keeps the add indicator, pre-
+and post-shifts, and the even-divisor pre-shift rule.
+
+The differential corpus grows to 37,500 checks: 18,600 signed and 18,900
+unsigned divisors over every width, with zero mismatches on and off. The
+stable test adds unsigned `3` and `7`; the crate has three unit tests. Five
+pinned runs on this Zen 4 host, C++ `APInt` reference versus the Rust fast
+path:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| signed 32 | 410.36 (404.93-461.04) | 65.22 (64.82-68.82) | 6.30x (6.25-6.70) |
+| signed 64 | 945.84 (893.22-960.76) | 133.95 (132.41-135.62) | 7.06x (6.59-7.26) |
+| unsigned 32 | 928.88 (891.46-992.85) | 86.86 (85.01-93.57) | 10.49x (10.39-11.19) |
+| unsigned 64 | 1,912.45 (1,896.04-1,930.74) | 161.95 (161.44-179.76) | 11.78x (10.74-11.81) |
+
+The combined differential process takes 158.27 ms with 4.00 MiB peak RSS over
+five runs; it includes the C++ reference checks and benchmark.
+
+Fully stripped, the stable binary grows by 4,644 bytes (1,223,104 off,
+1,223,040 on, 0.380%) because both `APInt` fallbacks remain; with debug symbols
+stripped only it grows by 488 bytes (1,564,952 versus 1,564,464, 0.031%). The
+stripped Rust archive is 2,928 bytes. A clean `LLVMSupport` sample is C++
+54,852.93 ms / 322.04 MiB versus Rust 54,954.62 ms / 321.98 MiB; option-off
+preprocessed `DivisionByConstantInfo.cpp` remains identical to the phase-26
+baseline.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 

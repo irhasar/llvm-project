@@ -28,6 +28,16 @@ int main() {
     OK &= Info.Magic == APInt(64, 0x5555555555555556ULL) &&
           Info.ShiftAmount == 0;
   }
+  {
+    auto Info = UnsignedDivisionByConstantInfo::get(APInt(32, 3));
+    OK &= Info.Magic == APInt(32, 0xAAAAAAAB) && Info.PostShift == 1 &&
+          !Info.IsAdd && !Info.Widen;
+  }
+  {
+    auto Info = UnsignedDivisionByConstantInfo::get(APInt(32, 7));
+    OK &= Info.Magic == APInt(32, 0x24924925) && Info.PostShift == 2 &&
+          Info.IsAdd && !Info.Widen;
+  }
   std::puts(OK ? "stable OK" : "stable FAILED");
   return OK ? 0 : 1;
 }
