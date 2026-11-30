@@ -5,7 +5,8 @@ use llvm_rust_support::Error;
 use crate::constant::{ConstExpr, ConstKind};
 use crate::function::{Function, LocalId};
 use crate::inst::{
-    AtomicRmwOp, CallData, CmpXchgData, InsertValueData, InstKind, Instruction, LandingPadClause,
+    AtomicRmwOp, Attribute, CallData, CmpXchgData, InsertValueData, InstKind, Instruction,
+    LandingPadClause,
 };
 use crate::linkage::Linkage;
 use crate::module::{Global, GlobalKind, Module};
@@ -211,6 +212,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                 )));
             }
         }
+        verify_function_attributes(module, function, &mut errors);
         if function.is_declaration {
             if function.comdat.is_some() {
                 errors.push(Error::verify(format!(
@@ -234,6 +236,224 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
     } else {
         Err(errors)
     }
+}
+
+fn verify_function_attributes(module: &Module, function: &Function, errors: &mut Vec<VerifyError>) {
+    verify_attribute_set(
+        module,
+        &function.attrs,
+        function.params.len(),
+        function,
+        None,
+        errors,
+    );
+}
+
+fn verify_attribute_set(
+    module: &Module,
+    attrs: &[Attribute],
+    param_count: usize,
+    function: &Function,
+    kind: Option<&str>,
+    errors: &mut Vec<VerifyError>,
+) {
+    let allocsize = effective_attribute(module, attrs, "allocsize");
+    let vscale = effective_attribute(module, attrs, "vscale_range");
+    if allocsize.is_none() && vscale.is_none() {
+        return;
+    }
+    let context = match kind {
+        Some(kind) => format!("{kind} in @{}", module.name(function.name)),
+        None => format!("@{}", module.name(function.name)),
+    };
+    if let Some(text) = allocsize
+        && let Some((element, count)) = parse_attr_pair(&text, "allocsize")
+    {
+        if element as usize >= param_count {
+            errors.push(Error::verify(format!(
+                "'allocsize' element size argument is out of bounds in {context}"
+            )));
+        }
+        if let Some(count) = count.filter(|value| *value != u32::MAX) {
+            if count as usize >= param_count {
+                errors.push(Error::verify(format!(
+                    "'allocsize' number of elements argument is out of bounds in {context}"
+                )));
+            }
+            if count == element {
+                errors.push(Error::verify(format!(
+                    "'allocsize' indices can't refer to the same parameter in {context}"
+                )));
+            }
+        }
+    }
+    if let Some(text) = vscale
+        && let Some((min, max)) = parse_attr_pair(&text, "vscale_range")
+    {
+        let max = max.unwrap_or(min);
+        if min == 0 && max != 0 {
+            errors.push(Error::verify(format!(
+                "'vscale_range' minimum must be greater than 0 in {context}"
+            )));
+        } else if min != 0 && !min.is_power_of_two() {
+            errors.push(Error::verify(format!(
+                "'vscale_range' minimum must be power-of-two value in {context}"
+            )));
+        }
+        if max != 0 {
+            if !max.is_power_of_two() {
+                errors.push(Error::verify(format!(
+                    "'vscale_range' maximum must be power-of-two value in {context}"
+                )));
+            }
+            if min > max {
+                errors.push(Error::verify(format!(
+                    "'vscale_range' minimum cannot be greater than maximum in {context}"
+                )));
+            }
+        }
+    }
+}
+
+fn effective_attribute(module: &Module, attrs: &[Attribute], name: &str) -> Option<String> {
+    let mut current = None;
+    collect_effective_attribute(module, attrs, name, 0, &mut current);
+    current
+}
+
+fn collect_effective_attribute(
+    module: &Module,
+    attrs: &[Attribute],
+    name: &str,
+    depth: usize,
+    current: &mut Option<String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    for attr in attrs {
+        if !is_group_ref(attr) {
+            apply_effective_attribute(attr, name, current);
+        }
+    }
+    for attr in attrs {
+        if is_group_ref(attr) {
+            expand_effective_group(module, attr, name, depth + 1, current);
+        }
+    }
+}
+
+fn expand_effective_group(
+    module: &Module,
+    attr: &Attribute,
+    name: &str,
+    depth: usize,
+    current: &mut Option<String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Some(number) = attr
+        .0
+        .trim()
+        .strip_prefix('#')
+        .and_then(|value| value.parse().ok())
+    else {
+        return;
+    };
+    let Some((_, group)) = module.attr_groups.iter().find(|(id, _)| *id == number) else {
+        return;
+    };
+    for part in split_attribute_text(group) {
+        let part = Attribute(part);
+        if is_group_ref(&part) {
+            expand_effective_group(module, &part, name, depth + 1, current);
+        } else {
+            apply_effective_attribute(&part, name, current);
+        }
+    }
+}
+
+fn is_group_ref(attr: &Attribute) -> bool {
+    attr.0.trim_start().starts_with('#')
+}
+
+fn apply_effective_attribute(attr: &Attribute, name: &str, current: &mut Option<String>) {
+    let text = attr.0.trim();
+    let Some(rest) = text.strip_prefix(name) else {
+        return;
+    };
+    if !rest.starts_with('(') {
+        return;
+    }
+    if name == "vscale_range"
+        && let Some((0, max)) = parse_attr_pair(text, name)
+        && max.unwrap_or(0) == 0
+    {
+        return;
+    }
+    *current = Some(text.to_string());
+}
+
+fn split_attribute_text(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quoted => {
+                current.push(ch);
+                escaped = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                current.push(ch);
+            }
+            '(' if !quoted => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' if !quoted => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ch if ch.is_whitespace() && !quoted && depth == 0 => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+fn parse_attr_pair(text: &str, name: &str) -> Option<(u32, Option<u32>)> {
+    let inner = text
+        .strip_prefix(name)?
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let mut parts = inner.split(',');
+    let first = parts.next()?.trim().parse().ok()?;
+    let second = parts
+        .next()
+        .map(|value| value.trim().parse())
+        .transpose()
+        .ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((first, second))
 }
 
 fn verify_function(
@@ -520,6 +740,14 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "call argument");
             }
+            verify_attribute_set(
+                module,
+                &data.attrs,
+                args.len(),
+                function,
+                Some("a call"),
+                errors,
+            );
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(
@@ -564,6 +792,14 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "callbr argument");
             }
+            verify_attribute_set(
+                module,
+                &data.attrs,
+                args.len(),
+                function,
+                Some("a callbr"),
+                errors,
+            );
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(

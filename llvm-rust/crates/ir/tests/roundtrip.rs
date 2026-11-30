@@ -702,6 +702,182 @@ entry:
 }
 
 #[test]
+fn integer_pair_attributes_canonicalize() {
+    let source = r#"
+declare ptr @alloc(i64, i64) allocsize(1, 2) vscale_range(2, 32)
+"#;
+    let module = parse_module(source).expect("parse allocsize and vscale_range");
+    let printed = print_module(&module);
+    assert!(printed.contains("allocsize(1,2)"), "{printed}");
+    assert!(printed.contains("vscale_range(2,32)"), "{printed}");
+
+    let too_wide = r#"
+declare ptr @alloc(i64, i64) allocsize(4294967296, 0)
+"#;
+    let error = parse_module(too_wide).expect_err("allocsize must fit in 32 bits");
+    assert!(error.to_string().contains("32 bits"), "{error}");
+}
+
+#[test]
+fn optional_integer_attribute_forms() {
+    let source = r#"
+declare ptr @malloc(i64) allocsize(0)
+declare void @single() vscale_range(2)
+declare void @unbounded() vscale_range(2, 0)
+declare ptr @hex(i64, i64) allocsize(u0x0, u0x1) vscale_range(u0x2, u0x10)
+declare ptr @sentinel(i64) allocsize(0, 4294967295)
+
+attributes #0 = {
+  allocsize(
+    1,
+    2)
+  vscale_range(
+    2,
+    16
+  )
+}
+declare ptr @wrapped(i64, i64, i64) #0
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("allocsize(0)"), "{printed}");
+    assert!(printed.contains("vscale_range(2,2)"), "{printed}");
+    assert!(printed.contains("vscale_range(2,0)"), "{printed}");
+    assert!(printed.contains("allocsize(0,1)"), "{printed}");
+    assert!(printed.contains("vscale_range(2,16)"), "{printed}");
+    assert!(!printed.contains("4294967295"), "{printed}");
+}
+
+#[test]
+fn function_only_attributes_are_rejected_in_value_slots() {
+    for source in [
+        "declare void @f(allocsize(0) i64)",
+        "declare allocsize(0) ptr @f()",
+        "declare void @f(vscale_range(2) i64)",
+        "declare vscale_range(2) void @f()",
+    ] {
+        assert!(parse_module(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn allocsize_and_vscale_are_verified() {
+    assert!(
+        parse_module("declare ptr @c(i64, i64) allocsize(0,0)").is_err(),
+        "allocsize indices must differ"
+    );
+    for (source, needle) in [
+        ("declare ptr @a(i64) allocsize(1)", "out of bounds"),
+        ("declare ptr @b(i64) allocsize(0,1)", "out of bounds"),
+        (
+            "declare void @d() vscale_range(8,2)",
+            "greater than maximum",
+        ),
+        (
+            "declare void @e() vscale_range(2,3)",
+            "maximum must be power-of-two",
+        ),
+        (
+            "declare void @f() vscale_range(3,16)",
+            "minimum must be power-of-two",
+        ),
+    ] {
+        let module = parse_module(source).expect(source);
+        let errors = verify_module(&module).expect_err(source);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.to_string().contains(needle)),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn call_site_allocsize_is_verified() {
+    let source = r#"
+declare ptr @alloc(i64, i64)
+
+define ptr @f(i64 %n) {
+entry:
+  %p = call ptr @alloc(i64 %n, i64 8) allocsize(0,2)
+  ret ptr %p
+}
+"#;
+    let module = parse_module(source).expect("parse call-site allocsize");
+    let errors = verify_module(&module).expect_err("call-site allocsize must be bounded");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("out of bounds")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn hex_like_block_labels_remain_identifiers() {
+    let source = r#"
+define i32 @f() {
+entry:
+  br label %u0xA
+u0xA:
+  ret i32 0
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("br label %u0xA"), "{printed}");
+    assert!(printed.contains("u0xA:"), "{printed}");
+}
+
+#[test]
+fn later_attribute_group_wins_before_verification() {
+    let valid = r#"
+declare ptr @f(i64) #0 #1
+attributes #0 = { allocsize(1) }
+attributes #1 = { allocsize(0) }
+"#;
+    roundtrip(valid);
+
+    let invalid = r#"
+declare ptr @f(i64) #0 #1
+attributes #0 = { allocsize(0) }
+attributes #1 = { allocsize(1) }
+"#;
+    let module = parse_module(invalid).expect("parse overriding groups");
+    let errors = verify_module(&module).expect_err("winning allocsize must be verified");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("out of bounds")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn zero_vscale_group_does_not_replace_a_range() {
+    let source = r#"
+declare void @f() #0 #1
+attributes #0 = { vscale_range(2) }
+attributes #1 = { vscale_range(0) nounwind }
+"#;
+    let module = parse_module(source).expect("parse zero vscale group");
+    verify_module(&module).expect("zero vscale is absent");
+
+    let invalid = r#"
+declare void @f() #0 #1
+attributes #0 = { vscale_range(3) }
+attributes #1 = { vscale_range(0) nounwind }
+"#;
+    let module = parse_module(invalid).expect("parse invalid range with zero group");
+    let errors = verify_module(&module).expect_err("zero must not hide an earlier range");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("minimum must be power-of-two")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn varargs_and_attribute_groups() {
     let source = r#"
 declare i32 @printf(ptr, ...)

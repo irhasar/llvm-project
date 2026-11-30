@@ -164,6 +164,10 @@ fn int_attribute_code(text: &str) -> Option<u64> {
         || text.starts_with("alignstack=")
     {
         Some(25)
+    } else if text.starts_with("allocsize(") {
+        Some(51)
+    } else if text.starts_with("vscale_range(") {
+        Some(74)
     } else if text.starts_with("dereferenceable(") {
         Some(41)
     } else if text.starts_with("dereferenceable_or_null(") {
@@ -196,12 +200,16 @@ fn type_attribute_code(text: &str) -> Option<u64> {
 /// Merges `incoming` into `existing` with LLVM's last-writer-wins rule for
 /// attributes of the same kind or string key.
 pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attribute]) {
+    existing.retain(|attr| !is_absent_attribute(attr));
     let mut positions: FastHashMap<AttributeKey, usize> = existing
         .iter()
         .enumerate()
         .map(|(index, attr)| (attribute_key(attr), index))
         .collect();
     for attr in incoming {
+        if is_absent_attribute(attr) {
+            continue;
+        }
         let key = attribute_key(attr);
         if let Some(&position) = positions.get(&key) {
             existing[position] = attr.clone();
@@ -212,12 +220,23 @@ pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attrib
     }
 }
 
+fn is_absent_attribute(attr: &Attribute) -> bool {
+    let text = attr.0.trim();
+    if let Some((0, max)) = parse_u32_pair(text, "vscale_range") {
+        return max.unwrap_or(0) == 0;
+    }
+    false
+}
+
 /// Collapses duplicate attributes in one decoded group, keeping the last value
 /// for each kind or string key.
 pub(crate) fn deduplicate_attributes(attrs: &mut Vec<Attribute>) {
     let mut positions: FastHashMap<AttributeKey, usize> = FastHashMap::default();
     let mut write = 0;
     for read in 0..attrs.len() {
+        if is_absent_attribute(&attrs[read]) {
+            continue;
+        }
         let key = attribute_key(&attrs[read]);
         if let Some(&position) = positions.get(&key) {
             attrs[position] = attrs[read].clone();
@@ -262,6 +281,26 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     {
         return Ok(vec![1, 25, parse_u64(value.trim(), "alignstack")?]);
     }
+    if let Some((first, second)) = parse_u32_pair(text, "allocsize") {
+        let second = second.filter(|value| *value != u32::MAX);
+        if second == Some(first) {
+            return Err(Error::bitcode(
+                "'allocsize' indices can't refer to the same parameter",
+            ));
+        }
+        return Ok(vec![
+            1,
+            51,
+            (u64::from(first) << 32) | u64::from(second.unwrap_or(u32::MAX)),
+        ]);
+    }
+    if let Some((first, second)) = parse_u32_pair(text, "vscale_range") {
+        return Ok(vec![
+            1,
+            74,
+            (u64::from(first) << 32) | u64::from(second.unwrap_or(first)),
+        ]);
+    }
     if let Some(value) = text
         .strip_prefix("dereferenceable(")
         .and_then(|value| value.strip_suffix(')'))
@@ -301,6 +340,24 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     Err(Error::bitcode(format!(
         "unsupported attribute in bitcode writer: `{text}`"
     )))
+}
+
+fn parse_u32_pair(text: &str, name: &str) -> Option<(u32, Option<u32>)> {
+    let inner = text
+        .strip_prefix(name)?
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let mut parts = inner.split(',');
+    let first = parts.next()?.trim().parse().ok()?;
+    let second = parts
+        .next()
+        .map(|value| value.trim().parse())
+        .transpose()
+        .ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((first, second))
 }
 
 fn parse_fpclass(text: &str) -> Result<u64> {
@@ -1041,6 +1098,15 @@ fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
     Ok(Attribute(match code {
         1 => format!("align {value}"),
         25 => format!("alignstack({value})"),
+        51 => {
+            let count = value & 0xffff_ffff;
+            if count == u64::from(u32::MAX) {
+                format!("allocsize({})", value >> 32)
+            } else {
+                format!("allocsize({},{})", value >> 32, count)
+            }
+        }
+        74 => format!("vscale_range({},{})", value >> 32, value & 0xffff_ffff),
         33 => {
             if value == 1 {
                 "uwtable(sync)".to_string()
@@ -1111,6 +1177,28 @@ mod tests {
         let mut existing = attrs(&["align 8"]);
         merge_attributes(&mut existing, &attrs(&["align 16", "align 32"]));
         assert_eq!(existing, attrs(&["align 32"]));
+    }
+
+    #[test]
+    fn merge_drops_zero_vscale_range() {
+        let mut existing = attrs(&["vscale_range(2,2)", "nounwind"]);
+        merge_attributes(&mut existing, &attrs(&["vscale_range(0,0)"]));
+        assert_eq!(existing, attrs(&["vscale_range(2,2)", "nounwind"]));
+
+        let mut empty = attrs(&[]);
+        merge_attributes(&mut empty, &attrs(&["vscale_range(0)"]));
+        assert!(empty.is_empty());
+
+        let mut stale = attrs(&["vscale_range(0,0)", "nounwind"]);
+        merge_attributes(&mut stale, &[]);
+        assert_eq!(stale, attrs(&["nounwind"]));
+    }
+
+    #[test]
+    fn deduplicate_drops_zero_vscale_range() {
+        let mut values = attrs(&["vscale_range(0,0)", "vscale_range(2,2)", "vscale_range(0)"]);
+        deduplicate_attributes(&mut values);
+        assert_eq!(values, attrs(&["vscale_range(2,2)"]));
     }
 
     #[test]
@@ -1355,6 +1443,30 @@ mod tests {
         ] {
             let effects = parse_memory_attribute(text).expect(text);
             assert_eq!(effects.text(), text);
+        }
+    }
+
+    #[test]
+    fn integer_pair_attributes_round_trip() {
+        for (text, code, packed) in [
+            ("allocsize(0)", 51, u64::from(u32::MAX)),
+            ("allocsize(0,4294967295)", 51, u64::from(u32::MAX)),
+            ("allocsize(0,1)", 51, 1),
+            ("allocsize(1,2)", 51, (1u64 << 32) | 2),
+            ("vscale_range(2)", 74, (2u64 << 32) | 2),
+            ("vscale_range(1,16)", 74, (1u64 << 32) | 16),
+            ("vscale_range(2,0)", 74, 2u64 << 32),
+            ("vscale_range(2,32)", 74, (2u64 << 32) | 32),
+        ] {
+            let attr = Attribute(text.to_string());
+            assert_eq!(encode_attribute(&attr).unwrap(), vec![1, code, packed]);
+            let decoded = decode_int_attribute(code, packed).unwrap();
+            let expected = match text {
+                "allocsize(0,4294967295)" => "allocsize(0)",
+                "vscale_range(2)" => "vscale_range(2,2)",
+                _ => text,
+            };
+            assert_eq!(decoded, Attribute(expected.to_string()));
         }
     }
 
