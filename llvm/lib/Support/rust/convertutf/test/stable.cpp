@@ -14,8 +14,54 @@
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 using namespace llvm;
+
+#if defined(LLVM_RUST_CONVERTUTF_WRAP)
+static size_t ScalarCalls = 0;
+static size_t LargeCalls = 0;
+
+extern "C" {
+unsigned __real_llvm_convertutf_utf16_to_utf32(const UTF16 **, const UTF16 *,
+                                               UTF32 **, UTF32 *, unsigned);
+unsigned __real_llvm_convertutf_utf32_to_utf16(const UTF32 **, const UTF32 *,
+                                               UTF16 **, UTF16 *, unsigned);
+unsigned __real_llvm_convertutf_utf16_to_utf32_large(const UTF16 **,
+                                                     const UTF16 *, UTF32 **,
+                                                     UTF32 *, unsigned);
+unsigned __real_llvm_convertutf_utf32_to_utf16_large(const UTF32 **,
+                                                     const UTF32 *, UTF16 **,
+                                                     UTF16 *, unsigned);
+
+unsigned __wrap_llvm_convertutf_utf16_to_utf32(const UTF16 **S, const UTF16 *SE,
+                                               UTF32 **T, UTF32 *TE,
+                                               unsigned Flags) {
+  ++ScalarCalls;
+  return __real_llvm_convertutf_utf16_to_utf32(S, SE, T, TE, Flags);
+}
+unsigned __wrap_llvm_convertutf_utf32_to_utf16(const UTF32 **S, const UTF32 *SE,
+                                               UTF16 **T, UTF16 *TE,
+                                               unsigned Flags) {
+  ++ScalarCalls;
+  return __real_llvm_convertutf_utf32_to_utf16(S, SE, T, TE, Flags);
+}
+unsigned __wrap_llvm_convertutf_utf16_to_utf32_large(const UTF16 **S,
+                                                     const UTF16 *SE, UTF32 **T,
+                                                     UTF32 *TE,
+                                                     unsigned Flags) {
+  ++LargeCalls;
+  return __real_llvm_convertutf_utf16_to_utf32_large(S, SE, T, TE, Flags);
+}
+unsigned __wrap_llvm_convertutf_utf32_to_utf16_large(const UTF32 **S,
+                                                     const UTF32 *SE, UTF16 **T,
+                                                     UTF16 *TE,
+                                                     unsigned Flags) {
+  ++LargeCalls;
+  return __real_llvm_convertutf_utf32_to_utf16_large(S, SE, T, TE, Flags);
+}
+}
+#endif
 
 namespace {
 
@@ -274,6 +320,111 @@ void testHelpers() {
   CHECK(getNumBytesForUTF8(0xFF) == 6);
 }
 
+void testDispatchBoundary() {
+  for (size_t N : {size_t(255), size_t(256), size_t(257), size_t(512)}) {
+#if defined(LLVM_RUST_CONVERTUTF_WRAP)
+    ScalarCalls = 0;
+    LargeCalls = 0;
+#endif
+    std::vector<UTF16> W(N, 'a');
+    std::vector<UTF32> U(N, 'a');
+    std::vector<UTF32> To32(N, 0xCD);
+    const UTF16 *P = W.data();
+    UTF32 *T = To32.data();
+    CHECK(ConvertUTF16toUTF32(&P, W.data() + N, &T, To32.data() + N,
+                              strictConversion) == conversionOK);
+    CHECK(P == W.data() + N);
+    CHECK(T == To32.data() + N);
+    CHECK(To32 == U);
+
+    std::vector<UTF16> To16(N, 0xCD);
+    const UTF32 *Q = U.data();
+    UTF16 *S = To16.data();
+    CHECK(ConvertUTF32toUTF16(&Q, U.data() + N, &S, To16.data() + N,
+                              strictConversion) == conversionOK);
+    CHECK(Q == U.data() + N);
+    CHECK(S == To16.data() + N);
+    CHECK(To16 == W);
+
+    P = W.data();
+    T = To32.data();
+    CHECK(ConvertUTF16toUTF32(&P, W.data() + N, &T, To32.data() + N - 1,
+                              strictConversion) == targetExhausted);
+    CHECK(P == W.data() + N - 1);
+    CHECK(T == To32.data() + N - 1);
+
+    Q = U.data();
+    S = To16.data();
+    CHECK(ConvertUTF32toUTF16(&Q, U.data() + N, &S, To16.data() + N - 1,
+                              strictConversion) == targetExhausted);
+    CHECK(Q == U.data() + N - 1);
+    CHECK(S == To16.data() + N - 1);
+
+#if defined(LLVM_RUST_CONVERTUTF_WRAP)
+    if (N < 256) {
+      CHECK(ScalarCalls == 4);
+      CHECK(LargeCalls == 0);
+    } else {
+      CHECK(ScalarCalls == 0);
+      CHECK(LargeCalls == 4);
+    }
+#endif
+  }
+}
+
+void testLargeASCII() {
+  constexpr size_t N = 1024;
+  UTF16 W[N];
+  UTF32 U[N];
+  for (size_t I = 0; I != N; ++I) {
+    W[I] = 'a';
+    U[I] = 'a';
+  }
+
+  UTF32 To32[N] = {};
+  const UTF16 *P = W;
+  UTF32 *T = To32;
+  CHECK(ConvertUTF16toUTF32(&P, W + N, &T, To32 + N, strictConversion) ==
+        conversionOK);
+  CHECK(P == W + N);
+  CHECK(T == To32 + N);
+  for (size_t I = 0; I != N; ++I)
+    CHECK(To32[I] == 'a');
+
+  UTF16 To16[N] = {};
+  const UTF32 *Q = U;
+  UTF16 *S = To16;
+  CHECK(ConvertUTF32toUTF16(&Q, U + N, &S, To16 + N, strictConversion) ==
+        conversionOK);
+  CHECK(Q == U + N);
+  CHECK(S == To16 + N);
+  for (size_t I = 0; I != N; ++I)
+    CHECK(To16[I] == 'a');
+
+  P = W;
+  T = To32;
+  CHECK(ConvertUTF16toUTF32(&P, W + N, &T, To32 + N - 1, strictConversion) ==
+        targetExhausted);
+  CHECK(P == W + N - 1);
+  CHECK(T == To32 + N - 1);
+
+  W[700] = 0x20AC;
+  P = W;
+  T = To32;
+  CHECK(ConvertUTF16toUTF32(&P, W + N, &T, To32 + N, strictConversion) ==
+        conversionOK);
+  CHECK(To32[700] == 0x20AC);
+  CHECK(To32[701] == 'a');
+
+  U[700] = 0x20AC;
+  Q = U;
+  S = To16;
+  CHECK(ConvertUTF32toUTF16(&Q, U + N, &S, To16 + N, strictConversion) ==
+        conversionOK);
+  CHECK(To16[700] == 0x20AC);
+  CHECK(To16[701] == 'a');
+}
+
 } // namespace
 
 int main() {
@@ -282,6 +433,8 @@ int main() {
   testUTF16AndUTF32ToUTF8();
   testErrors();
   testHelpers();
+  testDispatchBoundary();
+  testLargeASCII();
   if (Failures) {
     std::printf("%d failures\n", Failures);
     return 1;

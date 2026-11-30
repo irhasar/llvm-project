@@ -44,7 +44,7 @@ Non-goals (for now):
    the C++ side already allocated. This keeps the port compatible with LLVM's
    existing threading and allocator assumptions. The exceptions are write-once,
    relaxed atomic caches of the CPU feature checks used to pick
-   runtime-dispatched paths (SSSE3, SHA-NI, BMI1/BMI2, AVX2); they are idempotent and
+   runtime-dispatched paths (SSSE3, SHA-NI, BMI1/BMI2, AVX2, AVX-512); they are idempotent and
    thread-safe.
 5. Symbol names are prefixed with the component: `llvm_<component>_<function>`.
 6. Every crate carries the LLVM license header and
@@ -124,18 +124,25 @@ Build modes by artifact:
 | LLVM staticlib | `opt-level=3`, `panic=abort` | fat | 1 | off |
 | Small Rust standalone | `opt-level=3` | off | 1 | off |
 | Large Rust standalone | `opt-level=3` | thin first, fat if measured | 1 | off |
+| StringExtras staticlib | `opt-level=s` | fat | 1 | off |
 | Development/test | dev profile | off | default | on |
 
 LTO on the staticlib reduced the measured archive from about 8.1 MiB to
 5.05 MiB without changing measured runtime; disabling it makes the archive
-larger. For standalone binaries the opposite holds: LTO rebuilds the standard
-library at link time and raised the VersionTuple build from about 0.23 s to
-2.55 s with no runtime gain. Do not use one profile for both artifact types.
+larger. StringExtras is the one staticlib at `opt-level=s`: at `opt-level=3`
+the stripped stable test grew by 4,088 bytes even though its Rust FDEs were
+retained, while `s` returns it to parity (-8 bytes) and keeps every measured
+operation at least 1.16x faster than C++.
 
-Full LLVM LTO is not supported yet: linking the C++ objects and the Rust archive
-with fat LTO fails on the undefined `rust_eh_personality` symbol. Thin LTO links
-and was measured on the NativeFormatting archive. Keep full LTO off for builds
-that enable a Rust port until the personality symbol is handled.
+For standalone binaries the opposite holds: LTO rebuilds the standard library
+at link time and raised the VersionTuple build from about 0.23 s to 2.55 s
+with no runtime gain. Do not use one profile for both artifact types.
+
+Full LLVM LTO is not enabled yet. Individual Rust ports now provide a weak
+`rust_eh_personality` for debug-assertion archives, but a whole-LLVM fat-LTO
+link has not been measured. Thin LTO links and was measured on the
+NativeFormatting archive. Keep full LLVM LTO off for builds that enable a Rust
+port until the whole-program link is tested.
 
 Archive size is not binary size. A Rust staticlib carries `core`,
 `compiler_builtins`, and debug sections; the linker removes unused members from
@@ -195,7 +202,7 @@ live on the `rust-migration-track-b` branch.
 
 ### Phase 1 - pure leaf functions in lib/Support (in progress)
 
-Done: `CRC.cpp` (`LLVM_ENABLE_RUST_CRC`, 6x faster than the C++ fallback),
+Done: `CRC.cpp` (`LLVM_ENABLE_RUST_CRC`, up to 104x faster than the C++ fallback),
 `MD5.cpp` (`LLVM_ENABLE_RUST_MD5`), `SHA1.cpp` (`LLVM_ENABLE_RUST_SHA1`),
 `SHA256.cpp` (`LLVM_ENABLE_RUST_SHA256`), `Base64.cpp`
 (`LLVM_ENABLE_RUST_BASE64`), `ConvertUTF.cpp`
@@ -204,8 +211,13 @@ Done: `CRC.cpp` (`LLVM_ENABLE_RUST_CRC`, 6x faster than the C++ fallback),
 (`LLVM_ENABLE_RUST_XXHASH`), `DJB.cpp` (`LLVM_ENABLE_RUST_DJB`),
 `VersionTuple.cpp` (`LLVM_ENABLE_RUST_VERSIONTUPLE`),
 `OptionStrCmp.cpp` (`LLVM_ENABLE_RUST_OPTIONSTRCMP`), the integer/hex core
-of `NativeFormatting.cpp` (`LLVM_ENABLE_RUST_NATIVEFORMATTING`), and Unicode
-simple case folding (`LLVM_ENABLE_RUST_UNICODE`).
+of `NativeFormatting.cpp` (`LLVM_ENABLE_RUST_NATIVEFORMATTING`), Unicode
+simple case folding (`LLVM_ENABLE_RUST_UNICODE`), and the StringExtras
+camel/snake case conversions, tokenization, and its escaped/HTML/lowercase/percent printers
+(`LLVM_ENABLE_RUST_STRINGEXTRAS`), plus `line_iterator::advance`
+(`LLVM_ENABLE_RUST_LINEITERATOR`), the LEB128 size helpers
+(`LLVM_ENABLE_RUST_LEB128`), and allocation tokens
+(`LLVM_ENABLE_RUST_ALLOCTOKEN`).
 Selection criteria: small, deterministic,
 byte-buffer in / byte-buffer out, no LLVM types in the interface, existing unit
 tests.
@@ -221,17 +233,26 @@ exported from Windows DLL builds. The public API and the output are unchanged.
 The cost when the option is off is one out-of-line call per `encodeBase64`
 invocation instead of an inlined loop.
 
-The Rust encoder uses an SSSE3 path (runtime-detected through CPUID, with the
-scalar path as the fallback) that turns 12 bytes into 16 characters per
-iteration. The decoder validates four characters at a time. The public wrapper
+The Rust encoder uses an AVX-512 VBMI path when available: a 24-byte chunk is
+loaded under a mask, spread into eight 64-bit lanes, and `vpmultishiftqb`
+extracts the four 6-bit fields per lane. The AVX-512 decoder handles 64
+characters into 48 bytes per iteration: `vpermi2b` maps ASCII to six-bit
+values, `vpmaddubsw`/`vpmaddwd` pack four values into 24 bits, and `vpermb`
+compacts the result. The translation, weight, and compaction constants are
+hoisted out of the block loop. Any invalid byte falls back to the scalar
+decoder, which reports the exact bad index and partial output. CPUs without AVX-512 use the
+SSSE3 path (12 bytes into 16 characters per iteration), and the scalar loop is
+the final fallback. The public wrapper
 validates before sizing the output, so invalid input never allocates the
 maximum decoded length and keeps the same partial output as the C++ loop. It
 reproduces the C++ `=` placement rules and the same partial output on error.
 On this Zen 4 host at `-O3` versus `-C opt-level=3`, encoding is at parity to
-1.1x faster at 12 bytes and 1.5x to 6.0x faster from 48 bytes to 1 MiB. The
-differential target links `LLVMSupport` and calls the real `llvm::decodeBase64`,
-so its correctness sweep covers the public wrapper. The throughput table times
-the public path, which is 3.0x to 4.0x faster across the same range.
+1.1x faster at 12 bytes, 2.0x at 48 bytes, 5.1x at 192 bytes, 8.5x at 768
+bytes, 11.0x at 64 KiB, and 10.3x at 1 MiB. The differential target links
+`LLVMSupport` and calls the real
+`llvm::decodeBase64`, so its correctness sweep covers the public wrapper. The
+throughput table times the public path, which is 3.0x to 72x faster for decode
+across the same range.
 `llvm/lib/Support/rust/base64/test/differential.cpp` carries the reference
 implementations and both the single-pass and public-path throughput rows.
 
@@ -381,17 +402,21 @@ generic x86-64 target unless noted:
 
 | Component       | Rust vs C++                                   |
 |-----------------|-----------------------------------------------|
-| CRC-32          | 6.2x vs the byte loop, 1.3x vs slicing-by-8    |
-| SHA-1           | 1.9x (SHA-NI path)                            |
+| CRC-32          | 103.7x vs the byte loop, 21.3x vs slicing-by-8 |
+| SHA-1           | 1.9x (SHA-NI), 1.04-1.09x (scalar BMI2)       |
 | SHA-256         | 4.1x (SHA-NI path)                            |
-| Base64 encode   | 1.0x-1.1x at 12 B, 1.5x at 48 B, 6.0x at 1 MiB |
-| Base64 decode   | 3.0x at 12 B, 3.8x at 1 MiB                   |
+| Base64 encode   | 1.0-1.1x at 12 B, 2.0x at 48 B, 5.1x at 192 B, 8.5x at 768 B, 11.0x at 64 KiB, 10.3x at 1 MiB |
+| Base64 decode   | 3.0x at 12 B, 4.2x at 48 B, 12x at 192 B, 32x at 768 B, 60x at 4 KiB, 72x at 64 KiB, 70x at 1 MiB |
 | MD5             | 1.03x to 1.13x (LEA asm + BMI1/BMI2 path)     |
-| ConvertUTF      | 4.5x UTF-8 ASCII, 1.2-1.5x mixed; 1.6x UTF-32->UTF-16 ASCII; 12x `isLegalUTF8String` |
-| ConvertEBCDIC   | 1.04-1.10x UTF-8 output, 1.28-1.30x EBCDIC output, 1.40-1.43x on GOFF 129-256 B names |
+| ConvertUTF      | 3.2-74x UTF-8->UTF-16 ASCII, 2.1-37x UTF-8->UTF-32 ASCII, 1.8-25x UTF-16->UTF-8 ASCII; 10.5-13.4x large UTF-16->UTF-32 ASCII, 9.9-12.3x large UTF-32->UTF-16 ASCII; 1.2-1.5x mixed; 12x `isLegalUTF8String` |
+| ConvertEBCDIC   | 1.70x UTF-8 output, 2.0x EBCDIC output, 6.3x on GOFF ASCII names |
 | xxHash 64-bit   | 0.99x at 12 B, 1.1x at 48 B, 2.5x at 768 B, 3.5x at 1 MiB |
 | xxHash 128-bit  | 1.04x at 12 B, 1.2x at 48 B, 2.3x at 768 B, 3.5x at 1 MiB |
 | NativeFormatting| 1.58x decimal, 2.48x grouped, 1.17x hex (public path) |
+| StringExtras    | 2.17x camel-to-snake, 1.62x snake-to-camel, 1.16x/1.27x getToken, 1.38x/1.30x split, 2.89x escaped, 2.25x HTML, 3.84x lowercase, 3.07x percent |
+| line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
+| LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
+| AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -405,12 +430,12 @@ generic body is 0.99x to 1.07x (parity to slightly faster). The `asm!` path is
 x86-64 only; other targets use the pure-Rust grouping. The crate tests
 compare the generic and BMI bodies bit for bit.
 
-The only sub-1.0 rows are SHA-1's scalar fallback on long inputs
-(0.96x-0.97x, within the 5% gate), xxHash 64-bit at 12 bytes (0.99x, parity),
-UTF-16 -> UTF-8 mixed at 16 units (0.99x), and the exact-size UTF-32 -> UTF-16
-path at 16-64 units (0.94x-0.98x); the last three are small-input overhead. The default SHA-NI path is 1.8x faster, so
-the shipped configuration still wins. SipHash is at parity under generic
-codegen (0.99x-1.03x) and 5-9% faster with `-C target-cpu=native`.
+The only remaining sub-1.0 rows are xxHash 64-bit at 12 bytes (0.99x-1.03x,
+parity), UTF-16 -> UTF-8 mixed at 16-64 units (0.96x-1.01x), and the exact-size
+UTF-32 -> UTF-16 path at 16 units (0.98x); these are small-input overhead. The
+default SHA-NI path is 1.9x faster and the scalar SHA-1 path is now 1.04-1.09x.
+SipHash is at parity under generic codegen (0.99x-1.03x) and 5-9% faster with
+`-C target-cpu=native`.
 
 The point of this phase is volume: prove that the plumbing works for many small
 crates, and settle conventions (error reporting via return codes, output buffer
@@ -654,24 +679,32 @@ Correctness:
 
 Performance. `llvm-crc-differential` prints this table; numbers below are from
 the CMake build on the same machine (AMD EPYC 9B14, GCC 14.2 at `-O3`,
-`rustc 1.100.0`), ns per call:
+`rustc 1.100.1`), ns per call:
 
 | bytes | C++ byte-wise | C++ slicing-by-8 | Rust | vs byte-wise | vs slicing-by-8 |
 | ----- | ------------- | ---------------- | ---- | ------------ | --------------- |
-| 16    | 41.0          | 8.3              | 7.5  | 5.45x        | 1.10x           |
-| 64    | 151.4         | 31.6             | 24.3 | 6.24x        | 1.30x           |
-| 256   | 604.3         | 124.3            | 93.7 | 6.45x        | 1.33x           |
-| 1024  | 2414.9        | 494.9            | 372.8| 6.48x        | 1.33x           |
-| 4096  | 9651.8        | 2028.8           | 1504.3| 6.42x       | 1.35x           |
-| 65536 | 154289.8      | 32459.9          | 24804.7| 6.22x      | 1.31x           |
+| 16    | 38.3          | 8.3              | 7.5  | 5.07x        | 1.10x           |
+| 64    | 151.3         | 31.6             | 24.2 | 6.26x        | 1.31x           |
+| 256   | 603.1         | 124.2            | 65.1 | 9.27x        | 1.91x           |
+| 1024  | 2410.3        | 494.6            | 84.7 | 28.46x       | 5.84x           |
+| 4096  | 9642.0        | 1976.4           | 155.9| 61.85x       | 12.68x          |
+| 65536 | 154196.9      | 31616.0          | 1486.2| 103.75x     | 21.27x          |
 
-With matched target flags (`g++ -O3 -march=native` and
-`-C target-cpu=native`) the picture holds: 5.4-6.7x over the byte-wise loop and
-1.09-1.26x over the same slicing-by-8 algorithm.
+From 128 bytes up, a PCLMUL carry-less-multiply fold is selected through CPUID.
+From 256 bytes, CPUs with AVX-512F, AVX-512BW, AVX-512DQ, VPCLMULQDQ and GFNI
+use two 512-bit accumulators, i.e. eight 128-bit lanes, each folding every
+eighth block with `x^1024` constants. From 8 KiB they use four accumulators and
+sixteen lanes with `x^2048` constants. GFNI reverses the bits of all 64 bytes in
+one instruction; a byte shuffle then fixes the per-block byte order. Other
+PCLMUL CPUs use four SSE accumulators, and shorter inputs use one. The lanes are
+combined with the appropriate `x^(128 * n)` constants, and a compile-time table
+reduces the final 160-bit value. Below 128 bytes, and on CPUs without PCLMUL or
+SSSE3, the slicing-by-32 fallback is used. All paths are bit-identical; `cargo
+test` compares the SSE PCLMUL and AVX-512 paths directly against the slicing
+path across the thresholds and for a range of tail lengths.
 
-The C++ implementation LLVM ships is byte-at-a-time, so most of the win comes
-from the algorithm: 32 bytes per iteration with 32 slicing tables, then 16, 8,
-4 and 1 byte steps. Tables are generated at compile time by a `const fn`, so
+The fallback keeps 32 bytes per iteration with 32 slicing tables, then 16, 8,
+4 and 1 byte steps. All tables are generated at compile time by `const fn`, so
 there is no runtime initialization and no build script.
 
 One codegen trap is worth recording. With AVX2 enabled, LLVM's SLP vectorizer
@@ -754,16 +787,16 @@ Performance, ns per call, generic codegen (`g++ -O3` vs `-C opt-level=3`, no
 
 | bytes | C++ | Rust scalar | Rust auto | scalar vs C++ | auto vs C++ |
 | ----- | --- | ----------- | --------- | ------------- | ----------- |
-| 16    | 104.5 | 99.9      | 59.6      | 1.05x         | 1.75x       |
-| 64    | 190.8 | 190.4     | 104.7     | 1.00x         | 1.82x       |
-| 256   | 440.2 | 452.4     | 238.6     | 0.97x         | 1.84x       |
-| 1024  | 1437.4 | 1502.2   | 774.9     | 0.96x         | 1.86x       |
-| 4096  | 5438.9 | 5669.4   | 2919.5    | 0.96x         | 1.86x       |
-| 65536 | 85607.0 | 88710.2 | 45774.1   | 0.97x         | 1.87x       |
+| 16    | 106.3 | 97.5      | 59.6      | 1.09x         | 1.78x       |
+| 64    | 190.1 | 175.9     | 104.7     | 1.08x         | 1.82x       |
+| 256   | 439.1 | 415.6     | 238.5     | 1.06x         | 1.84x       |
+| 1024  | 1446.3 | 1375.3   | 774.4     | 1.05x         | 1.87x       |
+| 4096  | 5461.4 | 5223.8   | 2917.6    | 1.05x         | 1.87x       |
+| 65536 | 86000.5 | 82520.6 | 45777.4   | 1.04x         | 1.88x       |
 
-The scalar port is at parity up to 64 bytes and about 4% behind on long inputs,
-inside the 5% gate. The default (auto) path is 1.75-1.87x faster because it
-dispatches at runtime to the x86 SHA extensions.
+The scalar port uses a BMI2-dispatched block loop when available; it is now
+1.04-1.09x faster than the C++ reference on this host. The default (auto) path
+is 1.77-1.87x faster because it dispatches at runtime to the x86 SHA extensions.
 
 ## Fifth port: SHA-256
 
@@ -910,29 +943,45 @@ the maximal-subpart replacement used by `ConvertUTF8toUTF32` in lenient mode.
 On top of that it adds ASCII fast paths: `ConvertUTF8toUTF16` and
 `ConvertUTF8toUTF32` write ASCII directly, the UTF-16/UTF-32 directions consume
 a leading ASCII run before entering the scalar loop, and UTF-32 -> UTF-16
-writes four ASCII units per 64-bit store. `isLegalUTF8String` scans ASCII eight
-bytes at a time, which matters for JSON and command-line parsing.
+writes four ASCII units per 64-bit store. On AVX-512 BW CPUs blocks of 64 ASCII
+units are widened or packed with `vpmovzxbw`, `vpmovzxbd`, and `vpmovwb` before
+the scalar loop runs. The C++ wrapper sends UTF-16 <-> UTF-32 inputs of at
+least 256 units to dedicated `*_large` entry points; those consume the ASCII
+prefix with 16-unit AVX-512 blocks and then hand the remaining mixed suffix to
+the scalar path. Small and mixed inputs keep the original path and parity. `isLegalUTF8String` scans ASCII eight bytes at a time,
+which matters for JSON and command-line parsing.
 
 `test/differential.cpp` compiles the original `ConvertUTF.cpp` (without the
 option define) next to the Rust archive and compares result codes, source and
 target offsets, and every output element for all target capacities, both
 conversion flags, valid and malformed UTF-8, UTF-16 with unpaired surrogates,
-and UTF-32 values above U+10FFFF. It also exhaustively compares the helper
-functions over every one- and two-byte sequence, every three-byte sequence
-starting with `E0`-`EF`, and a sampled set of four-byte sequences.
-`test/stable.cpp` is the golden test that runs against `LLVMSupport` with the
-option both on and off.
+and UTF-32 values above U+10FFFF. Its boundary cases call the scalar entry
+point at 255 units and the `*_large` entry point at 256, 257, and 512 units.
+The public API's real dispatch at those sizes is covered separately by
+`stable.cpp` through `LLVMSupport`: the static Linux test target wraps the
+four Rust scalar/large symbols with `--wrap`, counts which one the public
+wrapper calls, and fails unless 255 units reaches the scalar entry point four
+times and 256, 257, and 512 units reach the large entry point four times. The
+large converters call a private scalar helper rather than the exported scalar
+symbol, so `--wrap` observes only calls made by the public wrapper. The
+differential also exhaustively compares the helper functions over every one-
+and two-byte sequence, every three-byte sequence starting with `E0`-`EF`, and a
+sampled set of four-byte sequences. `test/stable.cpp` is the golden test that runs against
+`LLVMSupport` with the option both on and off; it exercises the public
+`ConvertUTF16toUTF32` and `ConvertUTF32toUTF16` API at 255, 256, 257, and 512
+units, including target exhaustion, and checks the selected backend where the
+linker supports `--wrap`.
 
 Measured on this Zen 4 host, `g++ -O3` against `-C opt-level=3`:
 
 | Conversion              | ASCII          | Mixed          |
 |-------------------------|----------------|----------------|
-| UTF-8 -> UTF-16         | 3.4x - 4.5x    | 1.20x - 1.26x  |
-| UTF-8 -> UTF-32         | 3.8x - 4.7x    | 1.27x - 1.37x  |
-| UTF-16 -> UTF-8         | 1.38x - 1.50x  | 0.99x - 1.01x  |
+| UTF-8 -> UTF-16         | 3.2x - 74x     | 1.06x - 1.24x  |
+| UTF-8 -> UTF-32         | 2.1x - 37x     | 1.33x - 1.52x  |
+| UTF-16 -> UTF-8         | 1.75x - 25x    | 1.00x - 1.05x  |
 | UTF-32 -> UTF-8         | 1.31x - 1.37x  | 1.04x - 1.09x  |
-| UTF-16 -> UTF-32        | 1.29x - 1.49x  | 1.00x - 1.06x  |
-| UTF-32 -> UTF-16        | 1.45x - 1.61x  | 1.00x - 1.01x  |
+| UTF-16 -> UTF-32        | 1.3x small, 10.5x - 13.4x at 256+ | 1.00x - 1.06x  |
+| UTF-32 -> UTF-16        | 1.4x small, 9.9x - 12.3x at 256+ | 1.00x - 1.01x  |
 | `isLegalUTF8String`     | 2.3x at 16 B, 6x - 12x from 64 B | 1.5x - 2.2x |
 
 The UTF-32 -> UTF-16 direction now has a guaranteed-capacity loop that skips
@@ -1026,10 +1075,13 @@ of bytes written, so failed UTF-8 input leaves the same partial output as the
 C++ loop.
 
 The hot path assumes the wrapper's sizing and drops the per-byte capacity check
-when the full worst-case buffer is available. The EBCDIC-to-UTF-8 path always
-writes two bytes and advances by one or two, which removes the output branch;
-the UTF-8-to-EBCDIC path keeps the C++ validation rules for `C2`/`C3` sequences
-and rejects truncated or malformed input with the same `std::errc` mapping.
+when the full worst-case buffer is available. On AVX-512 VBMI CPUs a 16-64 byte
+block is translated with `vpermi2b` table lookups. EBCDIC-to-UTF-8 also uses
+`vpermb` and `vcompressb` to expand high bytes into two-byte sequences in
+place, while UTF-8-to-EBCDIC rejects any block containing a non-ASCII byte and
+falls back to the scalar loop. The UTF-8-to-EBCDIC path keeps the C++
+validation rules for `C2`/`C3` sequences and rejects truncated or malformed
+input with the same `std::errc` mapping.
 
 `test/differential.cpp` compares both directions against the original C++
 implementation compiled under `ConverterEBCDICCpp`, over golden inputs and
@@ -1043,9 +1095,9 @@ for the Rust matrix. Measured on this Zen 4 host with `g++ -O3` and
 
 | Case | Rust vs C++ |
 |------|-------------|
-| EBCDIC -> UTF-8, 16-64 B | 1.04-1.10x |
-| UTF-8 -> EBCDIC, 16-64 B | 1.28-1.30x |
-| GOFF ASCII names, 129-256 B | 1.40-1.43x |
+| EBCDIC -> UTF-8, 16-64 B | 1.70x |
+| UTF-8 -> EBCDIC, 16-64 B | 2.0x |
+| GOFF ASCII names, 129-256 B | 6.3x |
 
 The option is `LLVM_ENABLE_RUST_CONVERTEBCDIC` (default `OFF`). A local
 configure adds `llvm_convertebcdic` to `LLVM_SYSTEM_LIBS`; the standalone
@@ -1252,6 +1304,278 @@ rebuilds, including the copy, prune, strip, and wrapper compile, are 336.84 ms
 and 94.32 MiB against 414.38 ms and 96.00 MiB for the C++ recompile (0.81x
 wall, -1.8% peak RSS). The option stays opt-in by policy, but this port is a
 gate-clearing result.
+
+## Thirteenth port: StringExtras case conversion, tokenization, and print helpers
+
+Implementation: `llvm/lib/Support/rust/stringextras`, behind
+`LLVM_ENABLE_RUST_STRINGEXTRAS` (default `OFF`). The public functions remain
+`llvm::convertToSnakeFromCamelCase` and
+`llvm::convertToCamelFromSnakeCase`; only their bodies change. The C++ wrapper
+lives in `llvm/lib/Support/StringExtrasRust.cpp`, is compiled only when the
+option is on, and includes only `StringRef` and `std::string`. Keeping it out
+of `StringExtras.cpp` prevents the other StringExtras functions from pulling
+`raw_ostream` into a consumer that only uses case conversion. The wrapper
+allocates the result string, and the Rust crate receives `(pointer, length)`
+and an output buffer. Short snake-case inputs use a 128-byte stack buffer so
+the wrapper does not zero-fill a `2 * size` string before Rust overwrites it;
+camel inputs without underscores are copied and fixed in C++ without entering
+the converter. This keeps `StringRef`, `std::string`, and allocator ownership
+in C++.
+
+`getToken` and `SplitString` also move to the crate. The Rust side builds a
+256-bit delimiter table once, finds the leading delimiter run and the token in
+one pass, and `SplitString` writes `(start, length)` ranges directly. The C++
+wrapper allocates the range buffer, constructs `StringRef`s over the original
+input, and keeps the fallback loop for an undersized range buffer. Delimiters
+are matched as raw bytes, including embedded NULs.
+
+The print helpers `printEscapedString`, `printHTMLEscaped`,
+`printLowerCase`, and `printPercentEncoded` also move to the crate. Their
+public signatures still stream into `raw_ostream`; the wrapper sizes a
+worst-case buffer, lets Rust write the exact bytes, and issues one
+`raw_ostream::write` instead of one insertion per byte. The option-off bodies
+keep the original loops unchanged.
+
+The C++ fallback stays in `StringExtras.cpp` under
+`#if !defined(LLVM_RUST_STRINGEXTRAS)` for case conversion and per-function
+`#else` branches for the print helpers, and keeps the original `<cctype>`
+bodies unchanged, so an option-off build is byte-identical to the pre-port
+binary.
+The Rust path and the differential oracle use LLVM's C-locale ASCII helpers;
+the differential test runs in the C locale, where the original fallback has
+the same byte rules. High bytes are left unchanged, and the differential test
+checks every single byte with a portable oracle.
+
+The crate uses `no_std`, the aborting panic handler, fat LTO, and one codegen
+unit, matching the staticlib policy. `PRUNE_ARCHIVE` and `STRIP_DEBUG` reduce
+the staged archive to 5,444 bytes; the full crate archive is 5,049,984 bytes.
+The staged archive is installed with `LLVMSupport`, and
+`llvm-config --link-static --system-libs support` emits
+`-lllvm_stringextras`; a `g++` consumer linked through `llvm-config` prints
+`http_server FooBar`.
+
+`StringExtrasRust.cpp` also defines a weak `rust_eh_personality`. A Rust
+archive built with `-Cdebug-assertions=yes` can reference core panic routines
+that need this symbol; the crate uses `panic=abort`, so unwinding never
+reaches it. The definition is weak so a real Rust runtime still wins, and
+another Rust port's weak definition is harmless. The
+`check-llvm-rust-stringextras-debug` target builds an archive with debug
+assertions and overflow checks and links it with the StringExtras wrapper
+alone, without `LLVMSupport`, so a StringExtras-only configuration is
+exercised independently. The target encodes `LLVM_RUST_FLAGS`, any ambient
+`CARGO_ENCODED_RUSTFLAGS`, and the check flags into
+`CARGO_ENCODED_RUSTFLAGS`; Cargo cannot ignore the check flags when the
+ambient encoded variable is set. Its build, content, and staging stamps follow
+the same `RustStageArchive.cmake` pattern as the other crates, so Make does not
+repeat staging after a byte-identical Cargo rebuild. The same check is part of
+the Rust CI differential job.
+
+Correctness coverage:
+
+* Seven crate tests cover capital runs, digit-to-capital boundaries, leading and
+  trailing underscores, empty input, high bytes, a short output buffer, the
+  escaped/HTML/lowercase/percent rules, and tokenization with embedded NULs.
+* `llvm-rust-stringextras-differential` compares the public Rust path against
+  an exact C++ reference over 621,736 inputs, including every single byte,
+  100,000 random mixed-case strings, 20,000 random binary strings, 4,095,
+  4,096, 4,097, and 8,193-byte inputs that cross the printer chunk boundary,
+  plus the same lengths built from bytes that expand in the escaped, HTML,
+  and percent printers; all four print helpers and `getToken`/`SplitString`
+  with five delimiter sets: 0 mismatches.
+* `llvm-stringextras-stable` checks the public API with the option on and off;
+  `check-llvm-rust-stringextras` runs both the differential and golden tests,
+  and `check-llvm-rust-stringextras-debug` runs the debug-assertion link check.
+* With the option off, the `StringExtras.cpp` object and the
+  `llvm-stringextras-stable` binary are byte-identical to the pre-port
+  baseline; this was checked by rebuilding the baseline source at the same
+  path and comparing the outputs.
+
+Measured on this Zen 4 host with `g++ -O3` against `-C opt-level=s`, five pinned
+runs (`taskset -c 0`) over the differential corpus through the public C++ API,
+median ns/call:
+
+| Operation | C++ median (min–max) | Rust median (min–max) | Rust speedup |
+|-----------|----------------------|-----------------------|--------------|
+| Camel to snake | 196.66 (192.90–198.05) | 90.43 (90.23–91.18) | **2.17x** |
+| Snake to camel | 33.56 (33.35–33.76) | 20.77 (20.66–20.84) | **1.62x** |
+| Escaped string | 170.80 (168.98–171.35) | 59.14 (59.03–60.01) | **2.89x** |
+| HTML escaped | 117.26 (116.66–119.91) | 52.18 (51.78–52.38) | **2.25x** |
+| Lowercase | 122.96 (121.79–124.70) | 32.03 (31.78–32.32) | **3.84x** |
+| Percent encoded | 187.24 (186.85–189.94) | 60.91 (60.56–61.42) | **3.07x** |
+| `getToken` plain | 20.02 (19.96–20.11) | 17.33 (17.21–17.72) | **1.16x** |
+| `getToken` delimited | 16.87 (16.80–17.10) | 13.29 (13.22–13.45) | **1.27x** |
+| `SplitString` plain | 26.94 (26.84–28.64) | 19.58 (19.53–19.69) | **1.38x** |
+| `SplitString` delimited | 41.78 (41.66–41.90) | 32.12 (31.97–33.81) | **1.30x** |
+
+The C++ numbers come from the separately compiled reference target; the Rust
+numbers time the public wrapper, including its allocation and resize.
+`getToken` and `SplitString` each have two rows. The plain rows use only the
+subset of the corpus that contains no space, comma, or semicolon. The delimited
+rows insert `" ,;"` every seven bytes into each input and add 64-, 255-, 256-,
+257-, 4,095-, 4,096-, 4,097-, and 8,193-byte multi-token strings, so they cover
+inputs that split into several tokens. The two corpora are timed separately
+and are not averaged together.
+
+The Rust snake path computes the lower-case byte and ASCII class with checked
+slice access, a rolling three-byte window, and an `iter_mut()` output cursor.
+There is no unchecked load or store, no one-past-the-end write, and no
+`MaybeUninit` slot left uninitialized on the error path. The camel wrapper
+handles the common no-underscore case without a Rust call and uses branchless
+ASCII upper-casing for the first byte.
+
+The staged Rust archive is 5,444 bytes. The unstripped public stable test is
+1,581,520 bytes with Rust versus 1,580,664 bytes with C++. After `strip`, the
+final linked binary is 1,231,312 bytes with Rust versus 1,231,320 bytes with
+C++ (-8 bytes), so the linked-binary gate is met while the `.eh_frame` unwind
+metadata for Rust frames stays in place for `PrintStackTrace` and DWARF
+profilers. The C++ stable test pulls the rest of `StringExtras.cpp` and its
+`raw_ostream` users into the link; the minimal Rust wrapper does not. Compile
+rows are
+medians of five pinned runs, using the CMake Release compile command and
+`cargo build --release --locked`. The Rust rows include the
+`StringExtras.cpp` object that `LLVMSupport` still compiles with the option
+on, not only the crate and wrapper. Peak RSS is the larger process peak, not a
+sum:
+
+| Backend | Wall ms | User ms | Sys ms | Peak RSS MiB | Object/archive bytes |
+|---------|---------|---------|--------|--------------|----------------------|
+| C++ (option OFF) | 560 | 470 | 90 | 116.23 | 12,560 |
+| `StringExtras.cpp` (option ON) | 540 | 450 | 80 | 114.09 | 9,072 |
+| Rust crate | 170 | 90 | 70 | 111.50 | 5,049,984 |
+| Rust wrapper (option ON) | 370 | 290 | 60 | 83.88 | 4,760 |
+| Rust serial sum | 1,080 | 830 | 210 | 114.09 | 5,444 staged |
+
+The serial sum is 1,080 ms because the three Rust-side processes do not share
+a cache entry. That is not the build cost the compile gate measures: the
+actual incremental Ninja build of `LLVMSupport` plus
+`llvm-stringextras-stable`, with all three files and the links included, is
+**860 ms (860-880)** for Rust against **880 ms (873-905)** for C++ option off
+(0.98x). The peak RSS is 113.8 MiB against 116.23 MiB (-2.1%). The option
+remains opt-in under the migration policy.
+
+## Fourteenth port: line_iterator advance
+
+Implementation: `llvm/lib/Support/rust/lineiterator`, behind
+`LLVM_ENABLE_RUST_LINEITERATOR` (default `OFF`). The public class layout and
+the `LineIterator.h` interface are unchanged; only `line_iterator::advance`
+changes. The C++ wrapper passes the current line end, the buffer's terminating
+NUL, `CommentMarker`, `SkipBlanks`, and the current line number to Rust. Rust
+returns the next line range and the updated line number, or EOF. Blank-line
+handling, comment skipping, CRLF, lone CR bytes, and line numbering follow the
+C++ control flow exactly.
+
+The line measurement scans for `\n` or the terminating NUL with 32-byte AVX2
+blocks selected by CPUID, then strips a preceding `\r` when the terminator was
+`\n`. A lone `\r` is content, matching `isAtLineEnd`. Short lines use the
+scalar tail. The C++ fallback body remains under `#ifndef
+LLVM_RUST_LINEITERATOR`, so an option-off build is unchanged.
+
+Correctness and performance:
+
+* One crate test covers CRLF, blank lines, comments, and embedded cases.
+* `llvm-rust-lineiterator-differential` compares 80,076 generated cases across
+  `SkipBlanks` and comment modes against an exact copy of the C++ advance
+  logic: 0 mismatches.
+* `llvm-lineiterator-stable` checks the public API through `LLVMSupport`.
+* Over 20,000 lines of 80 bytes the Rust path is 1.57x faster; over 4,000
+  lines of 4 KiB with CRLF it is 6.78x faster. Both numbers include collecting
+  the lines into `std::string` on both sides.
+* The staged archive is 3,042 bytes; the full crate archive is 5,047,856
+  bytes. `LineIterator.cpp` is 3,496 bytes with the option on. The stable test
+  is 1,594,792 bytes. No full LLVM build was run.
+
+## Fifteenth port: LEB128 size helpers
+
+Implementation: `llvm/lib/Support/rust/leb128`, behind
+`LLVM_ENABLE_RUST_LEB128` (default `OFF`). `LEB128.cpp` only defines
+`getULEB128Size` and `getSLEB128Size`; the inline decode/encode helpers in
+`LEB128.h` are unchanged. The C++ entry points keep their signatures and call
+the Rust functions when the option is on.
+
+The Rust implementation replaces the byte-at-a-time loops with bit-length
+arithmetic. ULEB128 size is `ceil(bit_length(Value | 1) / 7)`. SLEB128 size is
+`ceil((bit_length(Value ^ (Value >> 63)) + 1) / 7)`, which accounts for the
+sign bit and returns 1 for zero. The option-off loops remain verbatim.
+
+Correctness and performance:
+
+* One crate test compares 200,000 random values and boundary values against
+  the original loops.
+* `llvm-rust-leb128-differential` checks 2,000,024 values, including all
+  boundaries around 7-bit, 14-bit, 32-bit, and 64-bit transitions: 0
+  mismatches.
+* `llvm-leb128-stable` checks the public API through `LLVMSupport`.
+* On this host ULEB128 size is 2.69x faster (7.108 ns to 2.644 ns) and SLEB128
+  size is 2.63x faster (7.878 ns to 2.996 ns), including the C ABI call.
+* The staged archive is 1,492 bytes; the full crate archive is 5,046,218
+  bytes. `LEB128.cpp` is 1,696 bytes with the option on. The stable test is
+  16,184 bytes. No full LLVM build was run.
+
+## Sixteenth port: allocation tokens
+
+Implementation: `llvm/lib/Support/rust/alloctoken`, behind
+`LLVM_ENABLE_RUST_ALLOCTOKEN` (default `OFF`). All out-of-line functions in
+`AllocToken.cpp` dispatch to Rust when the option is on: mode-name lookup,
+canonical mode names, and stateless token calculation. The C++ class layout
+and public header are unchanged.
+
+The Rust crate contains an inlined, bit-compatible SipHash-2-4 using LLVM's
+fixed stable key, so the token calculation does not make the extra
+`getStableSipHash` and `getSipHash_2_4_64` calls used by the C++ path. It also
+uses a mask instead of a 64-bit modulo when `MaxTokens` is a power of two;
+the remainder path is unchanged for other sizes. Stateful modes still return
+`nullopt`.
+
+Correctness and performance:
+
+* Crate test covers the three stateless modes, `MaxTokens == 0` and
+  `MaxTokens == 1`, and stateful modes.
+* `llvm-rust-alloctoken-differential` checks 240,384 token and mode-name
+  comparisons: 0 mismatches.
+* `llvm-alloctoken-stable` exercises the public API through `LLVMSupport`.
+* On this host the full token path is 1.09x faster (33.89 ns to 30.97 ns).
+  The gain is modest because SipHash dominates; the modulo fast path removes
+  the only cheap win available without changing the ABI-stable hash.
+* The staged archive is 6,840 bytes; the full crate archive is 5,054,238
+  bytes. `AllocToken.cpp` is 2,448 bytes with the option on. The stable test
+  is 16,784 bytes. No full LLVM build was run.
+
+## Static linking of the optional Rust archives
+
+`LLVMSupport` links its enabled Rust archives privately, so a static
+downstream link must see those archives after `libLLVMSupport.a`. The
+`LLVM_CONFIG_RUST_SUPPORT_PORTS` list now includes `STRINGEXTRAS`,
+`LINEITERATOR`, `LEB128`, and `ALLOCTOKEN`; `llvm-config --link-static
+--libs --system-libs support` emits all four:
+
+```text
+-lllvm_siphash ... -lllvm_stringextras -lllvm_lineiterator -lllvm_leb128
+-lllvm_alloctoken
+```
+
+`LLVMConfig.cmake` recreates each archive as an imported target from the
+recorded `LLVM_CONFIG_RUST_IMPORTED_TARGETS` metadata, so both the build-tree
+and installed packages resolve the private dependency. A `g++` consumer using
+`line_iterator`, `getULEB128Size`, and `getAllocToken` linked through
+`llvm-config` and through a `find_package(LLVM CONFIG)` build-tree package;
+both print `lines=2 uleb=3 token=2835`.
+
+The release archives for `line_iterator`, LEB128, and AllocToken reference only
+`abort` (plus `memcpy` where needed), so no Rust panic runtime is pulled in.
+Their `.eh_frame` sections stay in the archive: `panic=abort` disables panic
+unwinding, not stack walking, and LLVM's `PrintStackTrace`/DWARF profilers need
+the Rust FDEs. `AllocToken.cpp`, `LineIterator.cpp`, and the StringExtras
+wrappers keep a weak `rust_eh_personality` for debug-assertion archives. A
+printer-only StringExtras link that omits `StringExtrasRust.cpp` was checked
+against the debug-assertion archive: the weak provider in `StringExtras.cpp`
+resolves the core panic reference.
+
+`AddRustLibrary.cmake` is now a dependency of every Rust build stamp, so a
+configured prune/strip recipe change invalidates an existing Make build's
+archive instead of leaving the old archive staged. This was checked with a
+Unix Makefiles tree: changing `strip_args` to remove `.eh_frame` restaged the
+LEB128 archive without `.eh_frame`, and restoring the recipe restaged it with
+the section present again.
 
 ## Resource measurements for EBCDIC, D, DJB, and Unicode
 

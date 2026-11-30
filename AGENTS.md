@@ -43,6 +43,7 @@ cmake -S llvm -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_ENABLE_RUST_XXHASH=ON -DLLVM_ENABLE_RUST_DJB=ON \
   -DLLVM_ENABLE_RUST_VERSIONTUPLE=ON -DLLVM_ENABLE_RUST_OPTIONSTRCMP=ON \
   -DLLVM_ENABLE_RUST_NATIVEFORMATTING=ON -DLLVM_ENABLE_RUST_UNICODE=ON \
+  -DLLVM_ENABLE_RUST_STRINGEXTRAS=ON \
   -DLLVM_ENABLE_RUST_RUSTDEMANGLE=ON -DLLVM_ENABLE_RUST_DLANG=ON \
   -DLLVM_TARGETS_TO_BUILD=X86 \
   -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_TERMINFO=OFF \
@@ -164,7 +165,11 @@ ConvertUTF is the first whole-file port: every exported function in
 fallback bodies are compiled only when the option is off. The public header and
 `ConvertUTFWrapper.cpp` are unchanged. Its differential test compiles the
 original `ConvertUTF.cpp` next to the Rust archive, so it needs the LLVM
-include directories and does not link `LLVMSupport`.
+include directories and does not link `LLVMSupport`. The static Linux
+`llvm-convertutf-stable` target also links with `--wrap` around the four Rust
+UTF-16/UTF-32 entry points and asserts that 255 units selects scalar while
+256, 257, and 512 select `*_large`. The large converters call a private
+scalar helper, so the probe does not see internal calls.
 
 Checks for a crate:
 
@@ -351,6 +356,70 @@ breaks the compile gate. `llvm-min-tblgen` is byte-identical (1,796,632
 bytes). `llvm-unicode-stable` is 20,288 bytes with C++ and 16,408 bytes with
 Rust (-3,880). The option stays opt-in by policy.
 
+## StringExtras port
+
+`llvm/lib/Support/rust/stringextras` ports the ASCII camel/snake conversions
+behind `LLVM_ENABLE_RUST_STRINGEXTRAS` (default `OFF`). The public
+`StringExtras.h` API and the other `StringExtras.cpp` functions are unchanged;
+the C++ wrapper owns the `std::string` and the Rust crate writes into a
+caller-sized buffer. The wrapper is the minimal `StringExtrasRust.cpp`, not
+`StringExtras.cpp`, so it does not pull `raw_ostream` into small consumers.
+The crate uses `opt-level=s` rather than the default `3`: `s` keeps the
+stripped linked test at parity with the C++ fallback while preserving Rust
+`.eh_frame` entries, and still leaves every measured operation at least 1.16x
+faster. The C++ fallback keeps the original `<cctype>` body so option `OFF` is
+byte-identical to the pre-port build. The Rust path and differential oracle
+use LLVM's C-locale ASCII helpers; the differential runs in the C locale. The
+wrapper also supplies a weak `rust_eh_personality` for debug-assertion
+archives.
+The crate uses `PRUNE_ARCHIVE` and `STRIP_DEBUG`, so the staged archive is
+5,444 bytes. The archive is installed with `LLVMSupport`, and
+`llvm-config --system-libs support` emits `-lllvm_stringextras`.
+
+```sh
+(cd llvm/lib/Support/rust/stringextras &&
+  cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test &&
+  cargo build --release --locked)
+
+ninja -C build check-llvm-rust-stringextras check-llvm-rust-stringextras-debug
+```
+
+`test/differential.cpp` compares the public Rust path with an exact C++
+reference over 621,736 inputs, including all 256 single bytes, 100,000 random
+strings, 4,095/4,096/4,097/8,193-byte inputs that cross the printer chunk
+boundary, and the same lengths made of bytes that expand in the print helpers;
+`test/stable.cpp` is built with the option on and off.
+`check-llvm-rust-stringextras-debug` builds the crate with
+`-Cdebug-assertions=yes -Coverflow-checks=yes` and links it without
+`LLVMSupport`. It encodes those flags, plus `LLVM_RUST_FLAGS` and any ambient
+`CARGO_ENCODED_RUSTFLAGS`, so Cargo cannot ignore the checks. Its staging uses
+the normal build/content/staged stamp scripts, so Make does not repeat staging
+after a byte-identical Cargo rebuild. Five pinned runs
+on this Zen 4 host: camel-to-snake is 2.17x faster (196.66 ns -> 90.43 ns),
+snake-to-camel is 1.62x faster (33.56 ns -> 20.77 ns); plain
+`getToken`/`SplitString` are 1.16x and 1.38x faster, and the delimiter-rich
+variants are 1.27x and 1.30x faster. The unstripped Rust stable binary is
+1,581,520 bytes versus 1,580,664 bytes for the C++ fallback;
+after `strip` it is 1,231,312 bytes versus 1,231,320 bytes (-8 bytes), so the
+linked-binary gate is met with `.eh_frame` intact. The staged archive is
+5,444 bytes. The option-off object and stable binary are byte-identical to
+the baseline. The compile rows include the `StringExtras.cpp` object that is
+still built with Rust on; the actual incremental Ninja build is 860 ms for
+Rust versus 880 ms for C++ (0.98x), and peak RSS is 113.8 MiB versus
+116.23 MiB (-2.1%). The option stays opt-in.
+
+`AddRustLibrary.cmake` is a dependency of each Rust build stamp, so changing
+the prune/strip recipe invalidates existing Make archives. Do not strip
+`.eh_frame` from Rust archives: `panic=abort` stops panic unwinding, not stack
+walking, and LLVM stack traces and DWARF profilers need the Rust FDEs.
+
+The Rust snake loop computes the lower-case byte and ASCII class with checked
+slice access, a rolling three-byte window, and an `iter_mut()` output cursor.
+There are no unchecked loads or stores and no one-past-the-end write. The
+wrapper writes short snake results into a stack buffer instead of zero-filling
+a `2 * size` string, and handles underscore-free camel input without a Rust
+call. Both wrappers use branchless ASCII upper-casing.
+
 ## Demangler port
 
 `llvm/lib/Demangle/rust/rustdemangle` is the Phase 2 port of
@@ -444,7 +513,9 @@ Every C++/Rust comparison must measure both sides, not only throughput:
   or instruction counts where relevant.
 - Use the same optimization level (`g++ -O3` against `-C opt-level=3`), input
   corpus, CPU affinity, and warmup. Report at least five repetitions as median
-  and min-max. Never compare `-O2` C++ with `-O3` Rust.
+  and min-max. Never compare `-O2` C++ with `-O3` Rust. StringExtras is the
+  documented exception: it uses `-C opt-level=s` to meet the linked-binary
+  gate while keeping `.eh_frame`; still compare it against `g++ -O3`.
 - Toolchain caveat: `cargo build` invokes the installed `rustc`, which uses its
   own bundled LLVM (currently 23.1.6), not the LLVM built from this repository.
   The C++ reference is built by GCC 14.2. The repository's LLVM is used by

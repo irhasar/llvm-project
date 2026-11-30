@@ -15,6 +15,7 @@
 // The range checks mirror the C++ source one-for-one; keeping the explicit
 // comparisons makes the translation easier to audit.
 #![allow(clippy::manual_range_contains)]
+#![allow(unsafe_op_in_unsafe_fn)]
 
 #[cfg(not(test))]
 #[panic_handler]
@@ -366,6 +367,17 @@ pub unsafe extern "C" fn llvm_convertutf_utf32_to_utf16(
     target_end: *mut u16,
     flags: u32,
 ) -> u32 {
+    unsafe { utf32_to_utf16_impl(source_start, source_end, target_start, target_end, flags) }
+}
+
+#[inline]
+unsafe fn utf32_to_utf16_impl(
+    source_start: *mut *const u32,
+    source_end: *const u32,
+    target_start: *mut *mut u16,
+    target_end: *mut u16,
+    flags: u32,
+) -> u32 {
     let mut source = unsafe { *source_start };
     let mut target = unsafe { *target_start };
     let mut result = CONVERSION_OK;
@@ -382,63 +394,6 @@ pub unsafe extern "C" fn llvm_convertutf_utf32_to_utf16(
         unsafe { *target = *source as u16 };
         source = unsafe { source.add(1) };
         target = unsafe { target.add(1) };
-    }
-    // With two output slots per input code point the worst case cannot
-    // exhaust the target, so the hot loop can skip the capacity checks.
-    let src_len = if source == source_end {
-        0
-    } else {
-        (unsafe { source_end.offset_from(source) }) as usize
-    };
-    let dst_len = if target == target_end {
-        0
-    } else {
-        (unsafe { target_end.offset_from(target) }) as usize
-    };
-    if dst_len / 2 >= src_len {
-        while source < source_end {
-            let ch = unsafe { *source };
-            source = unsafe { source.add(1) };
-            if ch <= UNI_MAX_BMP {
-                if is_utf16_surrogate(ch) {
-                    if flags == STRICT_CONVERSION {
-                        source = unsafe { source.sub(1) };
-                        result = SOURCE_ILLEGAL;
-                        break;
-                    } else {
-                        unsafe { *target = UNI_REPLACEMENT_CHAR as u16 };
-                        target = unsafe { target.add(1) };
-                    }
-                } else {
-                    unsafe { *target = ch as u16 };
-                    target = unsafe { target.add(1) };
-                }
-            } else if ch > UNI_MAX_LEGAL_UTF32 {
-                if flags == STRICT_CONVERSION {
-                    result = SOURCE_ILLEGAL;
-                } else {
-                    unsafe { *target = UNI_REPLACEMENT_CHAR as u16 };
-                    target = unsafe { target.add(1) };
-                }
-            } else {
-                let ch = ch - HALF_BASE;
-                let hi = ((ch >> HALF_SHIFT) + UNI_SUR_HIGH_START) as u16;
-                let lo = ((ch & HALF_MASK) + UNI_SUR_LOW_START) as u16;
-                #[cfg(target_endian = "little")]
-                unsafe {
-                    (target as *mut u32).write_unaligned((hi as u32) | ((lo as u32) << 16));
-                }
-                #[cfg(not(target_endian = "little"))]
-                unsafe {
-                    *target = hi;
-                    *target.add(1) = lo;
-                }
-                target = unsafe { target.add(2) };
-            }
-        }
-        unsafe { *source_start = source };
-        unsafe { *target_start = target };
-        return result;
     }
     while source < source_end {
         if target >= target_end {
@@ -503,6 +458,17 @@ pub unsafe extern "C" fn llvm_convertutf_utf16_to_utf32(
     target_end: *mut u32,
     flags: u32,
 ) -> u32 {
+    unsafe { utf16_to_utf32_impl(source_start, source_end, target_start, target_end, flags) }
+}
+
+#[inline]
+unsafe fn utf16_to_utf32_impl(
+    source_start: *mut *const u16,
+    source_end: *const u16,
+    target_start: *mut *mut u32,
+    target_end: *mut u32,
+    flags: u32,
+) -> u32 {
     let mut source = unsafe { *source_start };
     let mut target = unsafe { *target_start };
     let mut result = CONVERSION_OK;
@@ -555,6 +521,119 @@ pub unsafe extern "C" fn llvm_convertutf_utf16_to_utf32(
     result
 }
 
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static HAVE: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn available() -> bool {
+        match HAVE.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = unsafe {
+                    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+                    let leaf1 = __cpuid(1);
+                    let osxsave = leaf1.ecx & (1 << 27) != 0;
+                    let avx = leaf1.ecx & (1 << 28) != 0;
+                    if __cpuid(0).eax < 7 || !osxsave || !avx || (_xgetbv(0) & 0xe6) != 0xe6 {
+                        false
+                    } else {
+                        let leaf7 = __cpuid_count(7, 0);
+                        leaf7.ebx & (1 << 5) != 0
+                            && leaf7.ebx & (1 << 16) != 0
+                            && leaf7.ebx & (1 << 30) != 0
+                    }
+                };
+                HAVE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,avx512f,avx512bw")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn ascii_u8_to_u16(src: *const u8, dst: *mut u16, max: usize) -> usize {
+        use core::arch::x86_64::*;
+        let mut i = 0;
+        while i + 32 <= max {
+            let v = _mm256_loadu_si256(src.add(i).cast());
+            if _mm256_movemask_epi8(v) != 0 {
+                break;
+            }
+            _mm512_storeu_si512(dst.add(i).cast(), _mm512_cvtepu8_epi16(v));
+            i += 32;
+        }
+        i
+    }
+
+    #[target_feature(enable = "avx2,avx512f,avx512bw")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn ascii_u8_to_u32(src: *const u8, dst: *mut u32, max: usize) -> usize {
+        use core::arch::x86_64::*;
+        let mut i = 0;
+        while i + 16 <= max {
+            let v = _mm_loadu_si128(src.add(i).cast());
+            if _mm_movemask_epi8(v) != 0 {
+                break;
+            }
+            _mm512_storeu_si512(dst.add(i).cast(), _mm512_cvtepu8_epi32(v));
+            i += 16;
+        }
+        i
+    }
+
+    #[target_feature(enable = "avx2,avx512f,avx512bw")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn ascii_u16_to_u32(src: *const u16, dst: *mut u32, max: usize) -> usize {
+        use core::arch::x86_64::*;
+        let mut i = 0;
+        while i + 16 <= max {
+            let v = _mm256_loadu_si256(src.add(i).cast());
+            let w = _mm512_zextsi256_si512(v);
+            if _mm512_cmpge_epu16_mask(w, _mm512_set1_epi16(0x80)) != 0 {
+                break;
+            }
+            _mm512_storeu_si512(dst.add(i).cast(), _mm512_cvtepu16_epi32(v));
+            i += 16;
+        }
+        i
+    }
+
+    #[target_feature(enable = "avx2,avx512f,avx512bw")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn ascii_u32_to_u16(src: *const u32, dst: *mut u16, max: usize) -> usize {
+        use core::arch::x86_64::*;
+        let mut i = 0;
+        while i + 16 <= max {
+            let v = _mm512_loadu_si512(src.add(i).cast());
+            if _mm512_cmpge_epu32_mask(v, _mm512_set1_epi32(0x80)) != 0 {
+                break;
+            }
+            _mm256_storeu_si256(dst.add(i).cast(), _mm512_cvtepi32_epi16(v));
+            i += 16;
+        }
+        i
+    }
+
+    #[target_feature(enable = "avx2,avx512f,avx512bw")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn ascii_u16_to_u8(src: *const u16, dst: *mut u8, max: usize) -> usize {
+        use core::arch::x86_64::*;
+        let mut i = 0;
+        while i + 32 <= max {
+            let v = _mm512_loadu_si512(src.add(i).cast());
+            if _mm512_cmpge_epu16_mask(v, _mm512_set1_epi16(0x80)) != 0 {
+                break;
+            }
+            _mm256_storeu_si256(dst.add(i).cast(), _mm512_cvtepi16_epi8(v));
+            i += 32;
+        }
+        i
+    }
+}
+
 #[inline(always)]
 unsafe fn write_utf8(ch: u32, target: *mut u8, bytes: usize) {
     match bytes {
@@ -595,6 +674,24 @@ pub unsafe extern "C" fn llvm_convertutf_utf16_to_utf8(
     let mut source = unsafe { *source_start };
     let mut target = unsafe { *target_start };
     let mut result = CONVERSION_OK;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let src_len = source_end.offset_from(source) as usize;
+        let dst_len = target_end.offset_from(target) as usize;
+        if src_len >= 64
+            && dst_len >= 64
+            && unsafe {
+                core::ptr::read_unaligned(source.cast::<u64>()) & 0x8080_8080_8080_8080 == 0
+            }
+            && avx512::available()
+        {
+            let max = core::cmp::min(src_len, dst_len);
+            let n = avx512::ascii_u16_to_u8(source, target, max);
+            source = source.add(n);
+            target = target.add(n);
+        }
+    }
 
     while source < source_end && target < target_end && unsafe { *source } < 0x80 {
         unsafe { *target = *source as u8 };
@@ -771,6 +868,24 @@ pub unsafe extern "C" fn llvm_convertutf_utf8_to_utf16(
     let mut target = unsafe { *target_start };
     let mut result = CONVERSION_OK;
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        let src_len = source_end.offset_from(source) as usize;
+        let dst_len = target_end.offset_from(target) as usize;
+        if src_len >= 64
+            && dst_len >= 64
+            && unsafe {
+                core::ptr::read_unaligned(source.cast::<u64>()) & 0x8080_8080_8080_8080 == 0
+            }
+            && avx512::available()
+        {
+            let max = core::cmp::min(src_len, dst_len);
+            let n = avx512::ascii_u8_to_u16(source, target, max);
+            source = source.add(n);
+            target = target.add(n);
+        }
+    }
+
     while source < source_end {
         if unsafe { *source } < 0x80 {
             if target >= target_end {
@@ -854,6 +969,24 @@ unsafe fn convert_utf8_to_utf32_impl(
     let mut source = unsafe { *source_start };
     let mut target = unsafe { *target_start };
     let mut result = CONVERSION_OK;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let src_len = source_end.offset_from(source) as usize;
+        let dst_len = target_end.offset_from(target) as usize;
+        if src_len >= 64
+            && dst_len >= 64
+            && unsafe {
+                core::ptr::read_unaligned(source.cast::<u64>()) & 0x8080_8080_8080_8080 == 0
+            }
+            && avx512::available()
+        {
+            let max = core::cmp::min(src_len, dst_len);
+            let n = avx512::ascii_u8_to_u32(source, target, max);
+            source = source.add(n);
+            target = target.add(n);
+        }
+    }
 
     while source < source_end {
         if unsafe { *source } < 0x80 {
@@ -982,6 +1115,68 @@ pub unsafe extern "C" fn llvm_convertutf_utf8_to_utf32(
             false,
         )
     }
+}
+
+/// ASCII fast path for large UTF-16 to UTF-32 conversions.
+///
+/// # Safety
+///
+/// The cursor and range contracts match `llvm_convertutf_utf16_to_utf32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_convertutf_utf16_to_utf32_large(
+    source_start: *mut *const u16,
+    source_end: *const u16,
+    target_start: *mut *mut u32,
+    target_end: *mut u32,
+    flags: u32,
+) -> u32 {
+    let source = unsafe { *source_start };
+    let target = unsafe { *target_start };
+    let src_len = source_end.offset_from(source) as usize;
+    let dst_len = target_end.offset_from(target) as usize;
+    #[cfg(target_arch = "x86_64")]
+    if src_len >= 256
+        && unsafe { core::ptr::read_unaligned(source.cast::<u64>()) & 0x8080_8080_8080_8080 == 0 }
+        && avx512::available()
+    {
+        let n = avx512::ascii_u16_to_u32(source, target, core::cmp::min(src_len, dst_len));
+        unsafe {
+            *source_start = source.add(n);
+            *target_start = target.add(n);
+        }
+    }
+    unsafe { utf16_to_utf32_impl(source_start, source_end, target_start, target_end, flags) }
+}
+
+/// ASCII fast path for large UTF-32 to UTF-16 conversions.
+///
+/// # Safety
+///
+/// The cursor and range contracts match `llvm_convertutf_utf32_to_utf16`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llvm_convertutf_utf32_to_utf16_large(
+    source_start: *mut *const u32,
+    source_end: *const u32,
+    target_start: *mut *mut u16,
+    target_end: *mut u16,
+    flags: u32,
+) -> u32 {
+    let source = unsafe { *source_start };
+    let target = unsafe { *target_start };
+    let src_len = source_end.offset_from(source) as usize;
+    let dst_len = target_end.offset_from(target) as usize;
+    #[cfg(target_arch = "x86_64")]
+    if src_len >= 256
+        && unsafe { core::ptr::read_unaligned(source.cast::<u64>()) & 0x8080_8080_8080_8080 == 0 }
+        && avx512::available()
+    {
+        let n = avx512::ascii_u32_to_u16(source, target, core::cmp::min(src_len, dst_len));
+        unsafe {
+            *source_start = source.add(n);
+            *target_start = target.add(n);
+        }
+    }
+    unsafe { utf32_to_utf16_impl(source_start, source_end, target_start, target_end, flags) }
 }
 
 #[cfg(test)]

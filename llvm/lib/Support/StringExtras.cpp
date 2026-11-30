@@ -17,6 +17,56 @@
 
 using namespace llvm;
 
+#if defined(LLVM_RUST_STRINGEXTRAS)
+extern "C" size_t llvm_stringextras_print_escaped(const uint8_t *Src,
+                                                  size_t SrcLen,
+                                                  uint8_t *Dst);
+extern "C" size_t llvm_stringextras_print_html(const uint8_t *Src,
+                                               size_t SrcLen, uint8_t *Dst);
+extern "C" size_t llvm_stringextras_print_lower(const uint8_t *Src,
+                                                size_t SrcLen, uint8_t *Dst);
+extern "C" size_t llvm_stringextras_print_percent(const uint8_t *Src,
+                                                  size_t SrcLen,
+                                                  uint8_t *Dst);
+extern "C" void llvm_stringextras_get_token(const uint8_t *Src, size_t SrcLen,
+                                            const uint8_t *Delims,
+                                            size_t DelimsLen,
+                                            size_t *TokenStart,
+                                            size_t *TokenLen,
+                                            size_t *TailStart);
+extern "C" size_t llvm_stringextras_split(const uint8_t *Src, size_t SrcLen,
+                                          const uint8_t *Delims,
+                                          size_t DelimsLen, size_t *Out,
+                                          size_t OutCap);
+
+#if defined(__GNUC__) || defined(__clang__)
+// Rust core can reference this personality symbol even with panic=abort.
+// Define it in the printer object too, so a printer-only consumer does not
+// depend on the case-conversion object being pulled out of the archive.
+extern "C" __attribute__((weak)) void rust_eh_personality() {}
+#endif
+
+namespace {
+template <size_t Expansion>
+void writeRustPrint(StringRef S, raw_ostream &Out,
+                    size_t (*Print)(const uint8_t *, size_t, uint8_t *)) {
+  constexpr size_t ChunkSize = 4096;
+  SmallVector<char, 256> Buffer;
+  for (size_t Offset = 0; Offset != S.size();) {
+    size_t N = S.size() - Offset;
+    if (N > ChunkSize)
+      N = ChunkSize;
+    Buffer.resize_for_overwrite(N * Expansion);
+    size_t Len = Print(reinterpret_cast<const uint8_t *>(S.data() + Offset), N,
+                       reinterpret_cast<uint8_t *>(Buffer.data()));
+    if (Len)
+      Out.write(Buffer.data(), Len);
+    Offset += N;
+  }
+}
+} // namespace
+#endif
+
 /// getToken - This function extracts one token from source, ignoring any
 /// leading characters that appear in the Delimiters string, and ending the
 /// token at any of the characters that appear in the Delimiters string.  If
@@ -25,6 +75,14 @@ using namespace llvm;
 /// remaining tail string.
 std::pair<StringRef, StringRef> llvm::getToken(StringRef Source,
                                                StringRef Delimiters) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  size_t Start, Len, Tail;
+  llvm_stringextras_get_token(
+      reinterpret_cast<const uint8_t *>(Source.data()), Source.size(),
+      reinterpret_cast<const uint8_t *>(Delimiters.data()), Delimiters.size(),
+      &Start, &Len, &Tail);
+  return {Source.substr(Start, Len), Source.substr(Tail)};
+#else
   // Figure out where the token starts.
   StringRef::size_type Start = Source.find_first_not_of(Delimiters);
 
@@ -32,6 +90,7 @@ std::pair<StringRef, StringRef> llvm::getToken(StringRef Source,
   StringRef::size_type End = Source.find_first_of(Delimiters, Start);
 
   return {Source.slice(Start, End), Source.substr(End)};
+#endif
 }
 
 /// SplitString - Split up the specified string according to the specified
@@ -39,14 +98,37 @@ std::pair<StringRef, StringRef> llvm::getToken(StringRef Source,
 void llvm::SplitString(StringRef Source,
                        SmallVectorImpl<StringRef> &OutFragments,
                        StringRef Delimiters) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  SmallVector<size_t, 64> Ranges;
+  Ranges.resize_for_overwrite((Source.size() + 1) * 2);
+  size_t Count = llvm_stringextras_split(
+      reinterpret_cast<const uint8_t *>(Source.data()), Source.size(),
+      reinterpret_cast<const uint8_t *>(Delimiters.data()), Delimiters.size(),
+      Ranges.data(), Ranges.size());
+  if (Count == size_t(-1)) {
+    std::pair<StringRef, StringRef> S = getToken(Source, Delimiters);
+    while (!S.first.empty()) {
+      OutFragments.push_back(S.first);
+      S = getToken(S.second, Delimiters);
+    }
+    return;
+  }
+  for (size_t I = 0; I != Count; ++I)
+    OutFragments.push_back(
+        StringRef(Source.data() + Ranges[2 * I], Ranges[2 * I + 1]));
+#else
   std::pair<StringRef, StringRef> S = getToken(Source, Delimiters);
   while (!S.first.empty()) {
     OutFragments.push_back(S.first);
     S = getToken(S.second, Delimiters);
   }
+#endif
 }
 
 void llvm::printEscapedString(StringRef Name, raw_ostream &Out) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  writeRustPrint<3>(Name, Out, llvm_stringextras_print_escaped);
+#else
   for (unsigned char C : Name) {
     if (C == '\\')
       Out << '\\' << C;
@@ -55,9 +137,13 @@ void llvm::printEscapedString(StringRef Name, raw_ostream &Out) {
     else
       Out << '\\' << hexdigit(C >> 4) << hexdigit(C & 0x0F);
   }
+#endif
 }
 
 void llvm::printHTMLEscaped(StringRef String, raw_ostream &Out) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  writeRustPrint<6>(String, Out, llvm_stringextras_print_html);
+#else
   for (char C : String) {
     if (C == '&')
       Out << "&amp;";
@@ -72,21 +158,32 @@ void llvm::printHTMLEscaped(StringRef String, raw_ostream &Out) {
     else
       Out << C;
   }
+#endif
 }
 
 void llvm::printLowerCase(StringRef String, raw_ostream &Out) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  writeRustPrint<1>(String, Out, llvm_stringextras_print_lower);
+#else
   for (const char C : String)
     Out << toLower(C);
+#endif
 }
 
 void llvm::printPercentEncoded(StringRef String, raw_ostream &Out) {
+#if defined(LLVM_RUST_STRINGEXTRAS)
+  writeRustPrint<3>(String, Out, llvm_stringextras_print_percent);
+#else
   for (unsigned char C : String) {
     if (isAlnum(C) || StringRef("-_.~").contains(C))
       Out << C;
     else
       Out << '%' << hexdigit(C >> 4) << hexdigit(C & 0x0F);
   }
+#endif
 }
+
+#if !defined(LLVM_RUST_STRINGEXTRAS)
 
 std::string llvm::convertToSnakeFromCamelCase(StringRef input) {
   if (input.empty())
@@ -131,3 +228,5 @@ std::string llvm::convertToCamelFromSnakeCase(StringRef input,
   }
   return output;
 }
+
+#endif

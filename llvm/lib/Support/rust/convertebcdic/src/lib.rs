@@ -69,12 +69,199 @@ const IBM1047_TO_ISO88591: [u8; 256] = [
     0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0xb3, 0xdb, 0xdc, 0xd9, 0xda, 0x9f,
 ];
 
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static HAVE: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn available() -> bool {
+        match HAVE.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = unsafe {
+                    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+                    let leaf1 = __cpuid(1);
+                    let osxsave = leaf1.ecx & (1 << 27) != 0;
+                    let avx = leaf1.ecx & (1 << 28) != 0;
+                    if __cpuid(0).eax < 7 || !osxsave || !avx || (_xgetbv(0) & 0xe6) != 0xe6 {
+                        false
+                    } else {
+                        let leaf7 = __cpuid_count(7, 0);
+                        leaf7.ebx & (1 << 16) != 0
+                            && leaf7.ebx & (1 << 30) != 0
+                            && leaf7.ecx & (1 << 1) != 0
+                    }
+                };
+                HAVE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
+    }
+
+    static HAVE_EXPAND: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn available_expand() -> bool {
+        match HAVE_EXPAND.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = available() && {
+                    use core::arch::x86_64::__cpuid_count;
+                    let leaf7 = __cpuid_count(7, 0);
+                    leaf7.ebx & (1 << 8) != 0 && leaf7.ecx & (1 << 6) != 0
+                };
+                HAVE_EXPAND.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn lane_mask(n: usize) -> u64 {
+        if n == 64 { u64::MAX } else { (1u64 << n) - 1 }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn to_ebcdic_block(src: *const u8, dst: *mut u8, n: usize) -> bool {
+        use core::arch::x86_64::*;
+        let mask = lane_mask(n);
+        let input = _mm512_maskz_loadu_epi8(mask, src.cast());
+        if _mm512_movepi8_mask(input) != 0 {
+            return false;
+        }
+        let lo = _mm512_loadu_si512(super::ISO88591_TO_IBM1047.as_ptr().cast());
+        let hi = _mm512_loadu_si512(super::ISO88591_TO_IBM1047.as_ptr().add(64).cast());
+        let mapped = _mm512_permutex2var_epi8(lo, input, hi);
+        _mm512_mask_storeu_epi8(dst.cast(), mask, mapped);
+        true
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn to_utf8_block(src: *const u8, dst: *mut u8, n: usize) -> bool {
+        use core::arch::x86_64::*;
+        let mask = lane_mask(n);
+        let input = _mm512_maskz_loadu_epi8(mask, src.cast());
+        let table = super::IBM1047_TO_ISO88591.as_ptr();
+        let lo = _mm512_permutex2var_epi8(
+            _mm512_loadu_si512(table.cast()),
+            input,
+            _mm512_loadu_si512(table.add(64).cast()),
+        );
+        let hi = _mm512_permutex2var_epi8(
+            _mm512_loadu_si512(table.add(128).cast()),
+            input,
+            _mm512_loadu_si512(table.add(192).cast()),
+        );
+        let mapped = _mm512_mask_blend_epi8(_mm512_movepi8_mask(input), lo, hi);
+        if _mm512_movepi8_mask(mapped) != 0 {
+            return false;
+        }
+        _mm512_mask_storeu_epi8(dst.cast(), mask, mapped);
+        true
+    }
+    static PAIR_SELECT: [u8; 64] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+        0x1e, 0x1f, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c,
+        0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b,
+        0x5c, 0x5d, 0x5e, 0x5f,
+    ];
+    static PAIR_SPREAD: [u8; 64] = [
+        0x00, 0x20, 0x01, 0x21, 0x02, 0x22, 0x03, 0x23, 0x04, 0x24, 0x05, 0x25, 0x06, 0x26, 0x07,
+        0x27, 0x08, 0x28, 0x09, 0x29, 0x0a, 0x2a, 0x0b, 0x2b, 0x0c, 0x2c, 0x0d, 0x2d, 0x0e, 0x2e,
+        0x0f, 0x2f, 0x10, 0x30, 0x11, 0x31, 0x12, 0x32, 0x13, 0x33, 0x14, 0x34, 0x15, 0x35, 0x16,
+        0x36, 0x17, 0x37, 0x18, 0x38, 0x19, 0x39, 0x1a, 0x3a, 0x1b, 0x3b, 0x1c, 0x3c, 0x1d, 0x3d,
+        0x1e, 0x3e, 0x1f, 0x3f,
+    ];
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn to_utf8_expand_block(src: *const u8, dst: *mut u8, n: usize) -> usize {
+        use core::arch::x86_64::*;
+        let input_mask = lane_mask(n);
+        let input = _mm512_maskz_loadu_epi8(input_mask, src.cast());
+        let table = super::IBM1047_TO_ISO88591.as_ptr();
+        let lo = _mm512_permutex2var_epi8(
+            _mm512_loadu_si512(table.cast()),
+            input,
+            _mm512_loadu_si512(table.add(64).cast()),
+        );
+        let hi = _mm512_permutex2var_epi8(
+            _mm512_loadu_si512(table.add(128).cast()),
+            input,
+            _mm512_loadu_si512(table.add(192).cast()),
+        );
+        let mapped = _mm512_mask_blend_epi8(_mm512_movepi8_mask(input), lo, hi);
+
+        let high_mask = _mm512_movepi8_mask(mapped) & input_mask;
+        let high_byte = _mm512_or_si512(
+            _mm512_and_si512(_mm512_srli_epi16::<6>(mapped), _mm512_set1_epi8(0x03)),
+            _mm512_set1_epi8(0xC0u8 as i8),
+        );
+        let first = _mm512_mask_blend_epi8(high_mask, mapped, high_byte);
+        let second = _mm512_or_si512(
+            _mm512_and_si512(mapped, _mm512_set1_epi8(0x3f)),
+            _mm512_set1_epi8(0x80u8 as i8),
+        );
+
+        let select = _mm512_loadu_si512(PAIR_SELECT.as_ptr().cast());
+        let source = _mm512_permutex2var_epi8(first, select, second);
+        let spread = _mm512_loadu_si512(PAIR_SPREAD.as_ptr().cast());
+        let pairs = _mm512_permutexvar_epi8(spread, source);
+
+        let even = _pdep_u64(input_mask, 0x5555_5555_5555_5555);
+        let odd = _pdep_u64(high_mask, 0xaaaa_aaaa_aaaa_aaaa);
+        let compress = even | odd;
+        let packed = _mm512_maskz_compress_epi8(compress, pairs);
+        let count = compress.count_ones() as usize;
+        let store_mask = if count == 64 {
+            u64::MAX
+        } else {
+            (1u64 << count) - 1
+        };
+        _mm512_mask_storeu_epi8(dst.cast(), store_mask, packed);
+        count
+    }
+}
+
 /// Converts UTF-8 (only the two-byte subset accepted by the C++ code) to
 /// EBCDIC-1047. Returns `(status, bytes_written)`.
+#[inline(never)]
 unsafe fn to_ebcdic(src: *const u8, len: usize, dst: *mut u8, cap: usize) -> (i32, usize) {
     let mut i = 0;
     let mut written = 0;
     if cap >= len {
+        #[cfg(target_arch = "x86_64")]
+        if avx512::available() {
+            while i + 16 <= len {
+                let n = core::cmp::min(64, len - i);
+                if !avx512::to_ebcdic_block(src.add(i), dst.add(written), n) {
+                    break;
+                }
+                i += n;
+                written += n;
+            }
+        }
+        while i + 8 <= len {
+            let word = u64::from_le(core::ptr::read_unaligned(src.add(i).cast::<u64>()));
+            if word & 0x8080_8080_8080_8080 != 0 {
+                break;
+            }
+            let mut out = 0u64;
+            let mut j = 0;
+            while j < 8 {
+                let ch = ISO88591_TO_IBM1047[((word >> (j * 8)) & 0xff) as usize];
+                out |= (ch as u64) << (j * 8);
+                j += 1;
+            }
+            core::ptr::write_unaligned(dst.add(written).cast::<u64>(), out.to_le());
+            i += 8;
+            written += 8;
+        }
         while i < len {
             let mut ch = *src.add(i);
             i += 1;
@@ -128,18 +315,58 @@ unsafe fn to_ebcdic(src: *const u8, len: usize, dst: *mut u8, cap: usize) -> (i3
 /// failure is insufficient output space. Returns `(status, bytes_written,
 /// bytes_consumed)`; on `OUTPUT_TOO_SMALL` the caller can resume at
 /// `bytes_consumed` instead of restarting the conversion.
+#[inline(never)]
 unsafe fn to_utf8(src: *const u8, len: usize, dst: *mut u8, cap: usize) -> (i32, usize, usize) {
     let mut written = 0;
     let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if cap >= len.saturating_mul(2) && avx512::available_expand() {
+        while i + 16 <= len {
+            let n = core::cmp::min(32, len - i);
+            written += avx512::to_utf8_expand_block(src.add(i), dst.add(written), n);
+            i += n;
+        }
+    } else if cap >= len && avx512::available() {
+        while i + 16 <= len {
+            let n = core::cmp::min(64, len - i);
+            if !avx512::to_utf8_block(src.add(i), dst.add(written), n) {
+                break;
+            }
+            i += n;
+            written += n;
+        }
+    }
     if cap >= len.saturating_mul(2) {
+        while i + 8 <= len {
+            let word = u64::from_le(core::ptr::read_unaligned(src.add(i).cast::<u64>()));
+            let mut out = 0u64;
+            let mut j = 0;
+            while j < 8 {
+                let ch = IBM1047_TO_ISO88591[((word >> (j * 8)) & 0xff) as usize];
+                if ch >= 128 {
+                    break;
+                }
+                out |= (ch as u64) << (j * 8);
+                j += 1;
+            }
+            if j != 8 {
+                break;
+            }
+            core::ptr::write_unaligned(dst.add(written).cast::<u64>(), out.to_le());
+            i += 8;
+            written += 8;
+        }
         while i < len {
             let ch = IBM1047_TO_ISO88591[*src.add(i) as usize];
             i += 1;
-            let high = ch >= 128;
-            let b0 = if high { 0xc0 | (ch >> 6) } else { ch };
-            *dst.add(written) = b0;
-            *dst.add(written + 1) = ch & 0xbf;
-            written += 1 + high as usize;
+            if ch >= 128 {
+                *dst.add(written) = 0xc0 | (ch >> 6);
+                *dst.add(written + 1) = ch & 0xbf;
+                written += 2;
+            } else {
+                *dst.add(written) = ch;
+                written += 1;
+            }
         }
         return (OK, written, len);
     }

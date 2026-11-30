@@ -157,6 +157,10 @@ else()
   set_source_files_properties(UnicodeCaseFoldRust.cpp PROPERTIES HEADER_FILE_ONLY TRUE)
 endif()
 
+if(NOT LLVM_ENABLE_RUST_STRINGEXTRAS)
+  set_source_files_properties(StringExtrasRust.cpp PROPERTIES HEADER_FILE_ONLY TRUE)
+endif()
+
 add_llvm_component_library(LLVMSupport
   ABIBreak.cpp
   AMDGPUMetadata.cpp
@@ -276,6 +280,7 @@ add_llvm_component_library(LLVMSupport
   SpecialCaseList.cpp
   Statistic.cpp
   StringExtras.cpp
+  StringExtrasRust.cpp
   StringMap.cpp
   StringSaver.cpp
   StringRef.cpp
@@ -472,12 +477,29 @@ endif()
 add_executable(llvm-base64-stable EXCLUDE_FROM_ALL rust/base64/test/stable.cpp)
 target_link_libraries(llvm-base64-stable PRIVATE LLVMSupport)
 
+add_executable(llvm-convertutf-stable EXCLUDE_FROM_ALL
+  rust/convertutf/test/stable.cpp)
+target_link_libraries(llvm-convertutf-stable PRIVATE LLVMSupport)
+
 if(LLVM_ENABLE_RUST_CONVERTUTF)
   include(AddRustLibrary)
   add_llvm_rust_staticlib(llvm_convertutf
     "${CMAKE_CURRENT_SOURCE_DIR}/rust/convertutf/Cargo.toml")
   target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_CONVERTUTF)
   target_link_libraries(LLVMSupport PRIVATE llvm_convertutf)
+
+  # Let stable.cpp observe which Rust entry point the public wrapper picks.
+  # --wrap works for the static support library on GNU and LLD linkers.
+  if(NOT MSVC AND NOT APPLE AND NOT BUILD_SHARED_LIBS
+     AND NOT LLVM_LINK_LLVM_DYLIB)
+    target_compile_definitions(llvm-convertutf-stable
+      PRIVATE LLVM_RUST_CONVERTUTF_WRAP)
+    target_link_options(llvm-convertutf-stable PRIVATE
+      "LINKER:--wrap=llvm_convertutf_utf16_to_utf32"
+      "LINKER:--wrap=llvm_convertutf_utf32_to_utf16"
+      "LINKER:--wrap=llvm_convertutf_utf16_to_utf32_large"
+      "LINKER:--wrap=llvm_convertutf_utf32_to_utf16_large")
+  endif()
 
   add_executable(llvm-rust-convertutf-differential EXCLUDE_FROM_ALL
     rust/convertutf/test/differential.cpp
@@ -493,10 +515,6 @@ if(LLVM_ENABLE_RUST_CONVERTUTF)
     DEPENDS llvm-rust-convertutf-differential llvm-convertutf-stable
     USES_TERMINAL)
 endif()
-
-add_executable(llvm-convertutf-stable EXCLUDE_FROM_ALL
-  rust/convertutf/test/stable.cpp)
-target_link_libraries(llvm-convertutf-stable PRIVATE LLVMSupport)
 
 # The standalone EBCDIC tests avoid linking LLVMSupport on 64-bit ELF by
 # providing the one SmallVector out-of-line symbol they can reach. Other
@@ -771,6 +789,249 @@ add_custom_target(check-llvm-unicode
   DEPENDS llvm-unicode-stable
   USES_TERMINAL)
 
+if(LLVM_ENABLE_RUST_LINEITERATOR)
+  include(AddRustLibrary)
+  add_llvm_rust_staticlib(llvm_lineiterator
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/lineiterator/Cargo.toml"
+    STRIP_DEBUG PRUNE_ARCHIVE)
+  target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_LINEITERATOR)
+  target_link_libraries(LLVMSupport PRIVATE llvm_lineiterator)
+
+  add_executable(llvm-rust-lineiterator-differential EXCLUDE_FROM_ALL
+    rust/lineiterator/test/differential.cpp)
+  target_include_directories(llvm-rust-lineiterator-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-lineiterator-differential PRIVATE LLVMSupport)
+
+  add_executable(llvm-lineiterator-stable EXCLUDE_FROM_ALL
+    rust/lineiterator/test/stable.cpp)
+  target_link_libraries(llvm-lineiterator-stable PRIVATE LLVMSupport)
+
+  add_custom_target(check-llvm-rust-lineiterator
+    COMMAND llvm-rust-lineiterator-differential
+    COMMAND llvm-lineiterator-stable
+    DEPENDS llvm-rust-lineiterator-differential llvm-lineiterator-stable
+    USES_TERMINAL)
+endif()
+
+if(LLVM_ENABLE_RUST_LEB128)
+  include(AddRustLibrary)
+  add_llvm_rust_staticlib(llvm_leb128
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/leb128/Cargo.toml"
+    STRIP_DEBUG PRUNE_ARCHIVE)
+  target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_LEB128)
+  target_link_libraries(LLVMSupport PRIVATE llvm_leb128)
+
+  add_executable(llvm-rust-leb128-differential EXCLUDE_FROM_ALL
+    rust/leb128/test/differential.cpp)
+  target_include_directories(llvm-rust-leb128-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-leb128-differential PRIVATE LLVMSupport)
+
+  add_executable(llvm-leb128-stable EXCLUDE_FROM_ALL
+    rust/leb128/test/stable.cpp)
+  target_link_libraries(llvm-leb128-stable PRIVATE LLVMSupport)
+
+  add_custom_target(check-llvm-rust-leb128
+    COMMAND llvm-rust-leb128-differential
+    COMMAND llvm-leb128-stable
+    DEPENDS llvm-rust-leb128-differential llvm-leb128-stable
+    USES_TERMINAL)
+endif()
+
+if(LLVM_ENABLE_RUST_ALLOCTOKEN)
+  include(AddRustLibrary)
+  add_llvm_rust_staticlib(llvm_alloctoken
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/alloctoken/Cargo.toml"
+    STRIP_DEBUG PRUNE_ARCHIVE)
+  target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_ALLOCTOKEN)
+  target_link_libraries(LLVMSupport PRIVATE llvm_alloctoken)
+
+  add_executable(llvm-rust-alloctoken-differential EXCLUDE_FROM_ALL
+    rust/alloctoken/test/differential.cpp)
+  target_include_directories(llvm-rust-alloctoken-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-alloctoken-differential PRIVATE LLVMSupport)
+
+  add_executable(llvm-alloctoken-stable EXCLUDE_FROM_ALL
+    rust/alloctoken/test/stable.cpp)
+  target_link_libraries(llvm-alloctoken-stable PRIVATE LLVMSupport)
+
+  add_custom_target(check-llvm-rust-alloctoken
+    COMMAND llvm-rust-alloctoken-differential
+    COMMAND llvm-alloctoken-stable
+    DEPENDS llvm-rust-alloctoken-differential llvm-alloctoken-stable
+    USES_TERMINAL)
+endif()
+
+if(LLVM_ENABLE_RUST_STRINGEXTRAS)
+  include(AddRustLibrary)
+  add_llvm_rust_staticlib(llvm_stringextras
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/stringextras/Cargo.toml"
+    STRIP_DEBUG PRUNE_ARCHIVE)
+  target_compile_definitions(LLVMSupport PRIVATE LLVM_RUST_STRINGEXTRAS)
+  target_link_libraries(LLVMSupport PRIVATE llvm_stringextras)
+
+  add_executable(llvm-rust-stringextras-differential EXCLUDE_FROM_ALL
+    rust/stringextras/test/differential.cpp
+    rust/stringextras/test/reference.cpp)
+  target_include_directories(llvm-rust-stringextras-differential PRIVATE
+    ${LLVM_MAIN_INCLUDE_DIR}
+    ${LLVM_BINARY_DIR}/include)
+  target_link_libraries(llvm-rust-stringextras-differential PRIVATE LLVMSupport)
+  add_custom_target(check-llvm-rust-stringextras
+    COMMAND llvm-rust-stringextras-differential
+    COMMAND llvm-stringextras-stable
+    DEPENDS llvm-rust-stringextras-differential llvm-stringextras-stable
+    USES_TERMINAL)
+
+  # Debug assertions and overflow checks make the Rust object reference
+  # core's panic providers. Link this archive without LLVMSupport so the check
+  # proves that the StringExtras backend can supply its own weak personality
+  # routine.
+  if(NOT MSVC)
+    set(stringextras_debug_dir
+      "${CMAKE_CURRENT_BINARY_DIR}/rust-stringextras-debug")
+    set(stringextras_debug_archive
+      "${stringextras_debug_dir}/release/${CMAKE_STATIC_LIBRARY_PREFIX}llvm_stringextras${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(stringextras_debug_pruned
+      "${stringextras_debug_dir}/release/libllvm_stringextras.pruned.a")
+    set(stringextras_debug_staged
+      "${stringextras_debug_dir}/release/libllvm_stringextras.staged.a")
+    set(stringextras_debug_build_stamp
+      "${stringextras_debug_dir}/build.stamp")
+    set(stringextras_debug_content_stamp
+      "${stringextras_debug_dir}/content.stamp")
+    set(stringextras_debug_staged_stamp
+      "${stringextras_debug_dir}/staged.stamp")
+    set(stringextras_debug_flags
+      "${stringextras_debug_dir}/rust-flags.txt")
+    file(GENERATE OUTPUT "${stringextras_debug_flags}"
+      CONTENT "${LLVM_RUST_FLAGS}\n$ENV{CARGO_ENCODED_RUSTFLAGS}\n")
+
+    # Cargo prefers CARGO_ENCODED_RUSTFLAGS over RUSTFLAGS, so put the debug
+    # checks in the encoded variable as well. Preserve the caller's encoded
+    # flags and LLVM_RUST_FLAGS, which would otherwise be ignored.
+    string(ASCII 31 stringextras_flag_sep)
+    set(stringextras_debug_encoded "")
+    if(DEFINED ENV{CARGO_ENCODED_RUSTFLAGS}
+       AND NOT "$ENV{CARGO_ENCODED_RUSTFLAGS}" STREQUAL "")
+      set(stringextras_debug_encoded "$ENV{CARGO_ENCODED_RUSTFLAGS}")
+    endif()
+    set(stringextras_debug_flag_list "")
+    if(LLVM_RUST_FLAGS)
+      separate_arguments(stringextras_debug_flag_list NATIVE_COMMAND
+        "${LLVM_RUST_FLAGS}")
+    endif()
+    list(APPEND stringextras_debug_flag_list
+      "-Cdebug-assertions=yes" "-Coverflow-checks=yes")
+    list(JOIN stringextras_debug_flag_list "${stringextras_flag_sep}"
+      stringextras_debug_encoded_flags)
+    if(stringextras_debug_encoded)
+      set(stringextras_debug_encoded_flags
+        "${stringextras_debug_encoded}${stringextras_flag_sep}${stringextras_debug_encoded_flags}")
+    endif()
+
+    file(GLOB_RECURSE stringextras_debug_sources CONFIGURE_DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/rust/stringextras/src/*.rs"
+      "${CMAKE_CURRENT_SOURCE_DIR}/rust/stringextras/Cargo.lock")
+    list(APPEND stringextras_debug_sources
+      "${CMAKE_CURRENT_SOURCE_DIR}/rust/stringextras/Cargo.toml"
+      "${stringextras_debug_flags}")
+
+    set(stringextras_debug_prune_script
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/modules/RustPruneArchive.cmake")
+    set(stringextras_debug_stamp_script
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/modules/RustArchiveStamp.cmake")
+    set(stringextras_debug_stage_script
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/modules/RustStageArchive.cmake")
+    set(stringextras_debug_ensure_script
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/modules/RustEnsureStaged.cmake")
+
+    add_custom_command(OUTPUT "${stringextras_debug_build_stamp}"
+      BYPRODUCTS "${stringextras_debug_archive}" "${stringextras_debug_pruned}"
+      COMMAND "${CMAKE_COMMAND}" -E env
+              "CARGO_ENCODED_RUSTFLAGS=${stringextras_debug_encoded_flags}"
+              "${LLVM_RUST_CARGO_EXECUTABLE}" build --release --locked
+              --manifest-path
+              "${CMAKE_CURRENT_SOURCE_DIR}/rust/stringextras/Cargo.toml"
+              --target-dir "${stringextras_debug_dir}"
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+              "${stringextras_debug_archive}" "${stringextras_debug_pruned}"
+      COMMAND "${CMAKE_COMMAND}"
+              "-DARCHIVE=${stringextras_debug_pruned}" "-DCRATE=llvm_stringextras"
+              "-DAR=${CMAKE_AR}" "-DNM=${CMAKE_NM}"
+              -P "${stringextras_debug_prune_script}"
+      COMMAND "${CMAKE_COMMAND}" -E touch "${stringextras_debug_build_stamp}"
+      DEPENDS ${stringextras_debug_sources} "${stringextras_debug_prune_script}"
+      COMMENT "Building StringExtras crate with debug assertions"
+      VERBATIM)
+
+    add_custom_command(OUTPUT "${stringextras_debug_content_stamp}"
+      COMMAND "${CMAKE_COMMAND}"
+              "-DSRC=${stringextras_debug_pruned}"
+              "-DSTAMP=${stringextras_debug_content_stamp}"
+              -P "${stringextras_debug_stamp_script}"
+      DEPENDS "${stringextras_debug_build_stamp}" "${stringextras_debug_stamp_script}"
+      COMMENT "Checking debug-assertion StringExtras archive"
+      VERBATIM)
+
+    add_custom_command(OUTPUT "${stringextras_debug_staged_stamp}"
+      COMMAND "${CMAKE_COMMAND}"
+              "-DSRC=${stringextras_debug_pruned}"
+              "-DDST=${stringextras_debug_staged}"
+              "-DSTAMP=${stringextras_debug_staged_stamp}"
+              "-DEXPECTED=${stringextras_debug_content_stamp}"
+              -P "${stringextras_debug_stage_script}"
+      BYPRODUCTS "${stringextras_debug_staged}"
+      DEPENDS "${stringextras_debug_content_stamp}" "${stringextras_debug_stage_script}"
+      COMMENT "Staging debug-assertion StringExtras archive"
+      VERBATIM)
+
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+      add_custom_target(llvm-rust-stringextras-debug-archive
+        DEPENDS "${stringextras_debug_staged_stamp}" "${stringextras_debug_staged}")
+    else()
+      add_custom_target(llvm-rust-stringextras-debug-archive
+        COMMAND "${CMAKE_COMMAND}"
+                "-DSRC=${stringextras_debug_pruned}"
+                "-DDST=${stringextras_debug_staged}"
+                "-DEXPECTED=${stringextras_debug_content_stamp}"
+                -P "${stringextras_debug_ensure_script}"
+        DEPENDS "${stringextras_debug_build_stamp}"
+                "${stringextras_debug_content_stamp}"
+                "${stringextras_debug_staged_stamp}"
+        VERBATIM)
+    endif()
+
+    add_executable(llvm-rust-stringextras-debug-stable EXCLUDE_FROM_ALL
+      rust/stringextras/test/stable_case.cpp
+      StringExtrasRust.cpp
+      ABIBreak.cpp)
+    add_dependencies(llvm-rust-stringextras-debug-stable
+      llvm-rust-stringextras-debug-archive)
+    target_include_directories(llvm-rust-stringextras-debug-stable PRIVATE
+      ${LLVM_MAIN_INCLUDE_DIR}
+      ${LLVM_BINARY_DIR}/include)
+    target_link_libraries(llvm-rust-stringextras-debug-stable PRIVATE
+      "${stringextras_debug_staged}" ${CMAKE_DL_LIBS})
+    if(UNIX)
+      target_link_libraries(llvm-rust-stringextras-debug-stable PRIVATE m pthread)
+    endif()
+    add_custom_target(check-llvm-rust-stringextras-debug
+      COMMAND llvm-rust-stringextras-debug-stable
+      DEPENDS llvm-rust-stringextras-debug-stable
+      USES_TERMINAL)
+  endif()
+endif()
+
+add_executable(llvm-stringextras-stable EXCLUDE_FROM_ALL
+  rust/stringextras/test/stable.cpp)
+target_link_libraries(llvm-stringextras-stable PRIVATE LLVMSupport)
+
 add_executable(llvm-nativeformatting-stable EXCLUDE_FROM_ALL
   rust/nativeformatting/test/stable.cpp)
 target_link_libraries(llvm-nativeformatting-stable PRIVATE LLVMSupport)
@@ -822,7 +1083,8 @@ set_property(TARGET LLVMSupport PROPERTY LLVM_SYSTEM_LIBS "${llvm_system_libs}")
 # The Rust ports are static archives installed next to the other LLVM
 # libraries, so downstream links need them in llvm-config --system-libs.
 foreach(rust_port SIPHASH CRC MD5 SHA1 SHA256 BASE64 CONVERTUTF CONVERTEBCDIC
-                  XXHASH RUSTDEMANGLE DLANG NATIVEFORMATTING UNICODE)
+                  XXHASH RUSTDEMANGLE DLANG NATIVEFORMATTING UNICODE
+                  STRINGEXTRAS LINEITERATOR LEB128 ALLOCTOKEN)
   if(LLVM_ENABLE_RUST_${rust_port})
     if(rust_port STREQUAL "DLANG")
       set(rust_port_lower "dlangdemangle")

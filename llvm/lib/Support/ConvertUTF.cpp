@@ -101,8 +101,12 @@ namespace llvm {
 extern "C" {
 unsigned llvm_convertutf_utf32_to_utf16(const UTF32 **, const UTF32 *,
                                         UTF16 **, UTF16 *, unsigned);
+unsigned llvm_convertutf_utf32_to_utf16_large(const UTF32 **, const UTF32 *,
+                                              UTF16 **, UTF16 *, unsigned);
 unsigned llvm_convertutf_utf16_to_utf32(const UTF16 **, const UTF16 *,
                                         UTF32 **, UTF32 *, unsigned);
+unsigned llvm_convertutf_utf16_to_utf32_large(const UTF16 **, const UTF16 *,
+                                              UTF32 **, UTF32 *, unsigned);
 unsigned llvm_convertutf_utf16_to_utf8(const UTF16 **, const UTF16 *,
                                        UTF8 **, UTF8 *, unsigned);
 unsigned llvm_convertutf_utf32_to_utf8(const UTF32 **, const UTF32 *,
@@ -190,6 +194,9 @@ ConversionResult ConvertUTF32toUTF16 (
         const UTF32** sourceStart, const UTF32* sourceEnd,
         UTF16** targetStart, UTF16* targetEnd, ConversionFlags flags) {
 #ifdef LLVM_RUST_CONVERTUTF
+    if (sourceEnd - *sourceStart >= 256)
+        return (ConversionResult)llvm_convertutf_utf32_to_utf16_large(
+            sourceStart, sourceEnd, targetStart, targetEnd, (unsigned)flags);
     return (ConversionResult)llvm_convertutf_utf32_to_utf16(
         sourceStart, sourceEnd, targetStart, targetEnd, (unsigned)flags);
 #else
@@ -244,6 +251,9 @@ ConversionResult ConvertUTF16toUTF32 (
         const UTF16** sourceStart, const UTF16* sourceEnd,
         UTF32** targetStart, UTF32* targetEnd, ConversionFlags flags) {
 #ifdef LLVM_RUST_CONVERTUTF
+    if (sourceEnd - *sourceStart >= 256)
+        return (ConversionResult)llvm_convertutf_utf16_to_utf32_large(
+            sourceStart, sourceEnd, targetStart, targetEnd, (unsigned)flags);
     return (ConversionResult)llvm_convertutf_utf16_to_utf32(
         sourceStart, sourceEnd, targetStart, targetEnd, (unsigned)flags);
 #else

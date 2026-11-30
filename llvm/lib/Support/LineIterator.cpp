@@ -11,6 +11,13 @@
 
 using namespace llvm;
 
+#ifdef LLVM_RUST_LINEITERATOR
+extern "C" unsigned char llvm_lineiterator_advance(
+    const uint8_t *Pos, const uint8_t *End, uint8_t CommentMarker,
+    uint8_t SkipBlanks, uint32_t *LineNumber, const uint8_t **LineStart,
+    size_t *LineLen);
+#endif
+
 static bool isAtLineEnd(const char *P) {
   if (*P == '\n')
     return true;
@@ -57,6 +64,24 @@ void line_iterator::advance() {
 
   const char *Pos = CurrentLine.end();
   assert(Pos == Buffer->getBufferStart() || isAtLineEnd(Pos) || *Pos == '\0');
+
+#ifdef LLVM_RUST_LINEITERATOR
+  uint32_t Number = LineNumber;
+  const uint8_t *Start = nullptr;
+  size_t Len = 0;
+  if (!llvm_lineiterator_advance(
+          reinterpret_cast<const uint8_t *>(Pos),
+          reinterpret_cast<const uint8_t *>(Buffer->getBufferEnd()),
+          static_cast<uint8_t>(CommentMarker), SkipBlanks, &Number, &Start,
+          &Len)) {
+    Buffer = std::nullopt;
+    CurrentLine = StringRef();
+    return;
+  }
+  LineNumber = Number;
+  CurrentLine = StringRef(reinterpret_cast<const char *>(Start), Len);
+  return;
+#endif
 
   if (skipIfAtLineEnd(Pos))
     ++LineNumber;

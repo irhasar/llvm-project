@@ -130,19 +130,12 @@ mod ssse3 {
         }
     }
 
-    /// 12 bytes in, 16 characters out per iteration. Only called with
-    /// `len` a multiple of 12 and at least 16 readable bytes, so the 16-byte
-    /// load never crosses the end of the input.
     #[target_feature(enable = "ssse3")]
     #[allow(unsafe_op_in_unsafe_fn)]
-    pub(super) unsafe fn encode(src: *const u8, dst: *mut u8, len: usize) {
+    unsafe fn encode_vec(v: core::arch::x86_64::__m128i) -> core::arch::x86_64::__m128i {
         use core::arch::x86_64::*;
 
-        // Spread each 3-byte group over a 32-bit lane.
         let spread = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
-        // Offsets that turn a 6-bit value into its ASCII digit. The index is
-        // saturated at 51 and corrected by the "greater than 25" mask, so the
-        // four ranges (A-Z, a-z, 0-9, +/) select entries 0/1/2..11/12/13.
         let translate = _mm_setr_epi8(
             65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 0, 0,
         );
@@ -153,19 +146,171 @@ mod ssse3 {
         let m2 = _mm_set1_epi32(0x003f_03f0u32 as i32);
         let m3 = _mm_set1_epi32(0x0100_0010u32 as i32);
 
+        let v = _mm_shuffle_epi8(v, spread);
+        let hi = _mm_mulhi_epu16(_mm_and_si128(v, m0), m1);
+        let lo = _mm_mullo_epi16(_mm_and_si128(v, m2), m3);
+        let v = _mm_or_si128(hi, lo);
+        let idx = _mm_subs_epu8(v, c51);
+        let idx = _mm_sub_epi8(idx, _mm_cmpgt_epi8(v, c25));
+        _mm_add_epi8(v, _mm_shuffle_epi8(translate, idx))
+    }
+
+    /// 12 bytes in, 16 characters out per iteration. Only called with
+    /// `len` a multiple of 12 and at least 16 readable bytes, so the 16-byte
+    /// load never crosses the end of the input.
+    #[target_feature(enable = "ssse3")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn encode(src: *const u8, dst: *mut u8, len: usize) {
+        use core::arch::x86_64::*;
         let mut i = 0;
         while i < len {
             let v = _mm_loadu_si128(src.add(i).cast());
-            let v = _mm_shuffle_epi8(v, spread);
-            let hi = _mm_mulhi_epu16(_mm_and_si128(v, m0), m1);
-            let lo = _mm_mullo_epi16(_mm_and_si128(v, m2), m3);
-            let v = _mm_or_si128(hi, lo);
-            let idx = _mm_subs_epu8(v, c51);
-            let idx = _mm_sub_epi8(idx, _mm_cmpgt_epi8(v, c25));
-            let v = _mm_add_epi8(v, _mm_shuffle_epi8(translate, idx));
+            let v = encode_vec(v);
             _mm_storeu_si128(dst.add(i / 3 * 4).cast(), v);
             i += 12;
         }
+    }
+
+    /// Encodes exactly 12 bytes without reading past them. The two safe loads
+    /// avoid the stack copy that a 16-byte load would need for the final group.
+    #[target_feature(enable = "ssse3")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn encode12(src: *const u8, dst: *mut u8) {
+        use core::arch::x86_64::*;
+        let lo = _mm_loadl_epi64(src.cast());
+        let hi = _mm_loadu_si32(src.add(8).cast());
+        let v = _mm_or_si128(lo, _mm_slli_si128(hi, 8));
+        _mm_storeu_si128(dst.cast(), encode_vec(v));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static HAVE: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn available() -> bool {
+        match HAVE.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = unsafe {
+                    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+                    let leaf1 = __cpuid(1);
+                    let osxsave = leaf1.ecx & (1 << 27) != 0;
+                    let avx = leaf1.ecx & (1 << 28) != 0;
+                    if __cpuid(0).eax < 7 || !osxsave || !avx || (_xgetbv(0) & 0xe6) != 0xe6 {
+                        false
+                    } else {
+                        let leaf7 = __cpuid_count(7, 0);
+                        leaf7.ebx & (1 << 16) != 0
+                            && leaf7.ebx & (1 << 30) != 0
+                            && leaf7.ecx & (1 << 1) != 0
+                    }
+                };
+                HAVE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
+    }
+
+    /// Lane i receives input bytes `3i+2, 3i+1, 3i`, so the low 24 bits are
+    /// the big-endian three-byte group.
+    static ARRANGE: [u8; 64] = [
+        0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x04, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x08, 0x07, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x0a, 0x09, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x0e, 0x0d, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x10, 0x0f, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x14, 0x13, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x16, 0x15, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    /// Gather the four output bytes of each lane into 32 contiguous bytes.
+    static COMPACT: [u8; 64] = [
+        0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b, 0x10, 0x11, 0x12, 0x13, 0x18, 0x19, 0x1a,
+        0x1b, 0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2a, 0x2b, 0x30, 0x31, 0x32, 0x33, 0x38, 0x39,
+        0x3a, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    /// Bit offsets 18, 12, 6, 0 select the four 6-bit fields per lane.
+    static CONTROL: [u8; 64] = [
+        0x12, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x12, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x0c, 0x06, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x12, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x0c, 0x06, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x12, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x0c, 0x06, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn encode(src: *const u8, dst: *mut u8, len: usize) {
+        use core::arch::x86_64::*;
+        let arrange = _mm512_loadu_si512(ARRANGE.as_ptr().cast());
+        let control = _mm512_loadu_si512(CONTROL.as_ptr().cast());
+        let compact = _mm512_loadu_si512(COMPACT.as_ptr().cast());
+        let alphabet = _mm512_loadu_si512(super::ALPHABET.as_ptr().cast());
+        let mask = _mm512_set1_epi8(0x3f);
+        let mut i = 0;
+        while i < len {
+            let input = _mm512_maskz_loadu_epi8(0x0000_0000_00ff_ffff, src.add(i).cast());
+            let spread = _mm512_permutexvar_epi8(arrange, input);
+            let six = _mm512_and_si512(_mm512_multishift_epi64_epi8(control, spread), mask);
+            let compacted = _mm512_permutexvar_epi8(compact, six);
+            let chars = _mm512_permutexvar_epi8(compacted, alphabet);
+            _mm256_storeu_si256(dst.add(i / 3 * 4).cast(), _mm512_castsi512_si256(chars));
+            i += 24;
+        }
+    }
+    static DECODE_LO: [u8; 64] = [
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x3e, 0x80,
+        0x80, 0x80, 0x3f, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x80, 0x80,
+        0x80, 0x80, 0x80, 0x80,
+    ];
+    static DECODE_HI: [u8; 64] = [
+        0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+        0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x80, 0x80, 0x80,
+        0x80, 0x80, 0x80, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25,
+        0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x80,
+        0x80, 0x80, 0x80, 0x80,
+    ];
+    static DECODE_COMPACT: [u8; 64] = [
+        0x02, 0x01, 0x00, 0x06, 0x05, 0x04, 0x0a, 0x09, 0x08, 0x0e, 0x0d, 0x0c, 0x12, 0x11, 0x10,
+        0x16, 0x15, 0x14, 0x1a, 0x19, 0x18, 0x1e, 0x1d, 0x1c, 0x22, 0x21, 0x20, 0x26, 0x25, 0x24,
+        0x2a, 0x29, 0x28, 0x2e, 0x2d, 0x2c, 0x32, 0x31, 0x30, 0x36, 0x35, 0x34, 0x3a, 0x39, 0x38,
+        0x3e, 0x3d, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn decode_blocks<const WRITE: bool>(
+        src: *const u8,
+        dst: *mut u8,
+        len: usize,
+    ) -> usize {
+        use core::arch::x86_64::*;
+        let lo = _mm512_loadu_si512(DECODE_LO.as_ptr().cast());
+        let hi = _mm512_loadu_si512(DECODE_HI.as_ptr().cast());
+        let compact = _mm512_loadu_si512(DECODE_COMPACT.as_ptr().cast());
+        let pair_weights = _mm512_set1_epi16(0x0140);
+        let quad_weights = _mm512_set1_epi32(0x0001_1000);
+        let mut i = 0;
+        while i < len {
+            let input = _mm512_loadu_si512(src.add(i).cast());
+            let mapped = _mm512_permutex2var_epi8(lo, input, hi);
+            if _mm512_movepi8_mask(input) != 0 || _mm512_movepi8_mask(mapped) != 0 {
+                break;
+            }
+            let pairs = _mm512_maddubs_epi16(mapped, pair_weights);
+            let quads = _mm512_madd_epi16(pairs, quad_weights);
+            let packed = _mm512_permutexvar_epi8(compact, quads);
+            if WRITE {
+                _mm512_mask_storeu_epi8(dst.add(i / 64 * 48).cast(), 0x0000_ffff_ffff_ffff, packed);
+            }
+            i += 64;
+        }
+        i
     }
 }
 
@@ -188,14 +333,32 @@ pub unsafe extern "C" fn llvm_base64_encode_rust(
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // The SSSE3 loop needs at least 16 readable bytes and 12 input bytes
-        // to make a full vector; short inputs stay scalar and skip the CPUID
-        // cache check.
-        if len >= 16 && ssse3::available() {
-            let vec_len = (len - 4) / 12 * 12;
+        if len >= 24 && avx512::available() {
+            let full = len / 24 * 24;
             unsafe {
-                ssse3::encode(src, dst, vec_len);
-                encode_scalar(src.add(vec_len), len - vec_len, dst.add(vec_len / 3 * 4));
+                avx512::encode(src, dst, full);
+                encode_scalar(src.add(full), len - full, dst.add(full / 3 * 4));
+            }
+            return len.div_ceil(3) * 4;
+        }
+        // Every complete 12-byte group can use the SSSE3 kernel. The last
+        // group may not have 16 readable bytes, so use two safe loads.
+        if len >= 12 && ssse3::available() {
+            let full = len / 12 * 12;
+            // Number of groups whose 16-byte load stays inside the input.
+            let direct = if len >= 16 {
+                ((len - 16) / 12 + 1) * 12
+            } else {
+                0
+            };
+            unsafe {
+                if direct != 0 {
+                    ssse3::encode(src, dst, direct);
+                }
+                if direct < full {
+                    ssse3::encode12(src.add(direct), dst.add(direct / 3 * 4));
+                }
+                encode_scalar(src.add(full), len - full, dst.add(full / 3 * 4));
             }
             return len.div_ceil(3) * 4;
         }
@@ -235,6 +398,13 @@ pub unsafe extern "C" fn llvm_base64_decode_rust(
         let chunks = len / 4;
         let mut written = 0;
         let mut chunk = 0;
+        #[cfg(target_arch = "x86_64")]
+        if avx512::available() && chunk + 16 < chunks {
+            let max_chars = ((chunks - 1 - chunk) / 16) * 64;
+            let n = avx512::decode_blocks::<true>(src.add(chunk * 4), dst.add(written), max_chars);
+            written += n / 4 * 3;
+            chunk += n / 4;
+        }
         while chunk + 1 < chunks {
             let i = chunk * 4;
             let a = *DECODE_NO_PAD.get_unchecked(*src.add(i) as usize);
@@ -317,6 +487,17 @@ pub unsafe extern "C" fn llvm_base64_validate_rust(
         let chunks = len / 4;
         let mut written = 0;
         let mut chunk = 0;
+        #[cfg(target_arch = "x86_64")]
+        if avx512::available() && chunk + 16 < chunks {
+            let max_chars = ((chunks - 1 - chunk) / 16) * 64;
+            let n = avx512::decode_blocks::<false>(
+                src.add(chunk * 4),
+                core::ptr::null_mut(),
+                max_chars,
+            );
+            written += n / 4 * 3;
+            chunk += n / 4;
+        }
         while chunk + 1 < chunks {
             let i = chunk * 4;
             let a = *DECODE_NO_PAD.get_unchecked(*src.add(i) as usize);
@@ -391,6 +572,13 @@ pub unsafe extern "C" fn llvm_base64_decode_valid_rust(
         let chunks = len / 4;
         let mut written = 0;
         let mut chunk = 0;
+        #[cfg(target_arch = "x86_64")]
+        if avx512::available() && chunk + 16 < chunks {
+            let max_chars = ((chunks - 1 - chunk) / 16) * 64;
+            let n = avx512::decode_blocks::<true>(src.add(chunk * 4), dst.add(written), max_chars);
+            written += n / 4 * 3;
+            chunk += n / 4;
+        }
         while chunk + 1 < chunks {
             let i = chunk * 4;
             let a = *DECODE_NO_PAD.get_unchecked(*src.add(i) as usize);

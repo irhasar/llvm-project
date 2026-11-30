@@ -35,13 +35,35 @@ unsigned llvm_convertutf_utf32_to_utf8(const UTF32 **, const UTF32 *, UTF8 **,
                                        UTF8 *, unsigned);
 unsigned llvm_convertutf_utf16_to_utf32(const UTF16 **, const UTF16 *, UTF32 **,
                                         UTF32 *, unsigned);
+unsigned llvm_convertutf_utf16_to_utf32_large(const UTF16 **, const UTF16 *,
+                                              UTF32 **, UTF32 *, unsigned);
 unsigned llvm_convertutf_utf32_to_utf16(const UTF32 **, const UTF32 *, UTF16 **,
                                         UTF16 *, unsigned);
+unsigned llvm_convertutf_utf32_to_utf16_large(const UTF32 **, const UTF32 *,
+                                              UTF16 **, UTF16 *, unsigned);
 unsigned char llvm_convertutf_is_legal_utf8_string(const UTF8 **, const UTF8 *);
 unsigned char llvm_convertutf_is_legal_utf8_sequence(const UTF8 *, const UTF8 *);
 unsigned llvm_convertutf_get_utf8_sequence_size(const UTF8 *, const UTF8 *);
 unsigned llvm_convertutf_find_maximal_subpart(const UTF8 *, const UTF8 *);
 unsigned llvm_convertutf_get_num_bytes_for_utf8(unsigned char);
+}
+
+// Benchmark-only helpers mirror the public dispatch so the UTF-16/UTF-32
+// throughput rows measure the same path as LLVMSupport. Boundary correctness
+// uses the explicit scalar/large entries below and stable.cpp covers the real
+// public cutoff.
+unsigned benchmarkConvertUTF16toUTF32(const UTF16 **S, const UTF16 *SE,
+                                      UTF32 **T, UTF32 *TE) {
+  if (SE - *S >= 256)
+    return llvm_convertutf_utf16_to_utf32_large(S, SE, T, TE, 0);
+  return llvm_convertutf_utf16_to_utf32(S, SE, T, TE, 0);
+}
+
+unsigned benchmarkConvertUTF32toUTF16(const UTF32 **S, const UTF32 *SE,
+                                      UTF16 **T, UTF16 *TE) {
+  if (SE - *S >= 256)
+    return llvm_convertutf_utf32_to_utf16_large(S, SE, T, TE, 0);
+  return llvm_convertutf_utf32_to_utf16(S, SE, T, TE, 0);
 }
 
 namespace {
@@ -249,6 +271,58 @@ void compareUTF32(const std::vector<UTF32> &Src, size_t Case) {
       if (unsigned(RA) != RB || size_t(SA - Src.data()) != size_t(SB - Src.data()) ||
           PA != PB || !same(A, B, std::min(Cap, PA)))
         fail("utf32->utf16", Case, Cap, Flags);
+    }
+  }
+}
+
+
+// The scalar and large entry points are selected explicitly here. The public
+// dispatch cutoff itself is covered by stable.cpp through the real API.
+void compareLargeEntry(size_t N, bool Large, size_t Case) {
+  std::vector<UTF16> Src16(N);
+  std::vector<UTF32> Src32(N);
+  for (size_t I = 0; I != N; ++I) {
+    Src16[I] = UTF16((I % 19 == 0) ? 0x20AC : ('a' + I % 26));
+    Src32[I] = UTF32((I % 23 == 0) ? 0x1F600 : ('A' + I % 26));
+  }
+  for (unsigned Flags = 0; Flags <= 1; ++Flags) {
+    for (size_t Cap : {size_t(0), N / 2, N, N + 4}) {
+      std::vector<UTF32> A(Cap + 8, 0xCD), B(Cap + 8, 0xCD);
+      const UTF16 *SA = Src16.data(), *SB = Src16.data();
+      UTF32 *TA = A.data(), *TB = B.data();
+      ConversionResult RA = ConvertUTF16toUTF32(
+          &SA, Src16.data() + Src16.size(), &TA, A.data() + Cap,
+          (ConversionFlags)Flags);
+      unsigned RB =
+          Large ? llvm_convertutf_utf16_to_utf32_large(
+                      &SB, Src16.data() + Src16.size(), &TB, B.data() + Cap,
+                      Flags)
+                : llvm_convertutf_utf16_to_utf32(
+                      &SB, Src16.data() + Src16.size(), &TB, B.data() + Cap,
+                      Flags);
+      size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
+      if (unsigned(RA) != RB || size_t(SA - Src16.data()) != size_t(SB - Src16.data()) ||
+          PA != PB || !same(A, B, std::min(Cap, PA)))
+        fail("large utf16->utf32", Case, Cap, Flags);
+    }
+    for (size_t Cap : {size_t(0), N / 2, N, N * 2 + 4}) {
+      std::vector<UTF16> A(Cap + 8, 0xCD), B(Cap + 8, 0xCD);
+      const UTF32 *SA = Src32.data(), *SB = Src32.data();
+      UTF16 *TA = A.data(), *TB = B.data();
+      ConversionResult RA = ConvertUTF32toUTF16(
+          &SA, Src32.data() + Src32.size(), &TA, A.data() + Cap,
+          (ConversionFlags)Flags);
+      unsigned RB =
+          Large ? llvm_convertutf_utf32_to_utf16_large(
+                      &SB, Src32.data() + Src32.size(), &TB, B.data() + Cap,
+                      Flags)
+                : llvm_convertutf_utf32_to_utf16(
+                      &SB, Src32.data() + Src32.size(), &TB, B.data() + Cap,
+                      Flags);
+      size_t PA = size_t(TA - A.data()), PB = size_t(TB - B.data());
+      if (unsigned(RA) != RB || size_t(SA - Src32.data()) != size_t(SB - Src32.data()) ||
+          PA != PB || !same(A, B, std::min(Cap, PA)))
+        fail("large utf32->utf16", Case, Cap, Flags);
     }
   }
 }
@@ -535,14 +609,14 @@ void benchmark() {
         ConvertUTF16toUTF32(S, SE, T, TE, strictConversion);
       },
       [](const UTF16 **S, const UTF16 *SE, UTF32 **T, UTF32 *TE) {
-        llvm_convertutf_utf16_to_utf32(S, SE, T, TE, 0);
+        benchmarkConvertUTF16toUTF32(S, SE, T, TE);
       });
     benchOne<UTF16, UTF32>("u16->u32 mixed", M16, M16.size() + 4,
       [](const UTF16 **S, const UTF16 *SE, UTF32 **T, UTF32 *TE) {
         ConvertUTF16toUTF32(S, SE, T, TE, strictConversion);
       },
       [](const UTF16 **S, const UTF16 *SE, UTF32 **T, UTF32 *TE) {
-        llvm_convertutf_utf16_to_utf32(S, SE, T, TE, 0);
+        benchmarkConvertUTF16toUTF32(S, SE, T, TE);
       });
 
     benchOne<UTF32, UTF16>("u32->u16 ascii", A32, A32.size() * 2 + 4,
@@ -550,14 +624,14 @@ void benchmark() {
         ConvertUTF32toUTF16(S, SE, T, TE, strictConversion);
       },
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
-        llvm_convertutf_utf32_to_utf16(S, SE, T, TE, 0);
+        benchmarkConvertUTF32toUTF16(S, SE, T, TE);
       });
     benchOne<UTF32, UTF16>("u32->u16 mixed", M32, M32.size() * 2 + 4,
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
         ConvertUTF32toUTF16(S, SE, T, TE, strictConversion);
       },
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
-        llvm_convertutf_utf32_to_utf16(S, SE, T, TE, 0);
+        benchmarkConvertUTF32toUTF16(S, SE, T, TE);
       });
     // Mixed input has 5 UTF-16 units per 4 code points; give the converter
     // exactly that much room so it cannot take the guaranteed-capacity path.
@@ -567,7 +641,7 @@ void benchmark() {
         ConvertUTF32toUTF16(S, SE, T, TE, strictConversion);
       },
       [](const UTF32 **S, const UTF32 *SE, UTF16 **T, UTF16 *TE) {
-        llvm_convertutf_utf32_to_utf16(S, SE, T, TE, 0);
+        benchmarkConvertUTF32toUTF16(S, SE, T, TE);
       });
 
     const UTF8 *SA = A8.data();
@@ -677,6 +751,10 @@ int main() {
     compareUTF32(V, Case++);
   }
 
+  compareLargeEntry(255, false, Case++);
+  compareLargeEntry(256, true, Case++);
+  compareLargeEntry(257, true, Case++);
+  compareLargeEntry(512, true, Case++);
   std::printf("differential: %zu cases OK\n", Case);
   benchmark();
   return 0;
