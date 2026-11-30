@@ -871,6 +871,15 @@ add_executable(llvm-stringref-stable EXCLUDE_FROM_ALL
   rust/stringref/test/stable.cpp)
 target_link_libraries(llvm-stringref-stable PRIVATE LLVMSupport)
 
+# Buildable with the option off as the C++ fallback baseline and with the
+# option on for per-process RSS measurements.
+add_executable(llvm-stringref-bench EXCLUDE_FROM_ALL
+  rust/stringref/test/differential.cpp)
+target_include_directories(llvm-stringref-bench PRIVATE
+  ${LLVM_MAIN_INCLUDE_DIR}
+  ${LLVM_BINARY_DIR}/include)
+target_link_libraries(llvm-stringref-bench PRIVATE LLVMSupport)
+
 if(LLVM_ENABLE_RUST_STRINGREF)
   include(AddRustLibrary)
   add_llvm_rust_staticlib(llvm_stringref

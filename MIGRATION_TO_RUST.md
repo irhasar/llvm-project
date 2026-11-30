@@ -1619,10 +1619,12 @@ methods:
 The `find_first_of` row scans 4 KiB and 64 KiB strings with no delimiter until
 the final byte; it exercises the AVX2 path rather than the early-match
 prologue. Compile time, peak RSS, object/archive bytes, and linked bytes are in
-the resource table below. Runtime process rows isolate each backend with
-`--no-checks --bench-backend=cpp|rust`, so the RSS numbers are per process
-rather than the in-process benchmark. The crate uses `opt-level = "s"` to keep
-the linked size at parity;
+the resource table below. Runtime process rows compare three separate
+executables: the option-off C++ fallback, the option-on binary running its C++
+path, and the option-on binary running its Rust path. That isolates both the
+linked-code RSS impact of enabling the port and the backend loop; the
+`--bench-backend` flag alone on one binary cannot do that. The crate uses
+`opt-level = "s"` to keep the linked size at parity;
 `opt-level = 3` measured 1.40x/1.27x/19.31x but added 4,096 stripped bytes.
 The staged archive is 5,402 bytes with `PRUNE_ARCHIVE` and `STRIP_DEBUG`. With
 all other Rust ports held equal, the stripped stable binary has the same size
@@ -1712,8 +1714,10 @@ stripped linked binary has the same size, and the unstripped binary grows by
 96 bytes. The option stays opt-in.
 
 Runtime process rows use `--no-checks --bench-backend=cpp|rust`, five pinned
-runs, and include startup plus the benchmark loop. Throughput is the separate
-in-process measurement.
+runs, and include startup plus the benchmark loop. StringRef's rows use
+`llvm-stringref-bench` built once with the option off and once with it on, so
+the option-off C++ fallback is a real baseline rather than the C++ path inside
+the Rust-enabled binary. Throughput is the separate in-process measurement.
 
 | Port | Backend | Wall ms | User ms | Sys ms | Peak RSS MiB | Throughput |
 |------|---------|---------|---------|--------|--------------|------------|
@@ -1721,8 +1725,9 @@ in-process measurement.
 | EBCDIC | Rust | 617.03 | 614.86 | 2.00 | 3.75 | 1.30x |
 | D | C++ | 68.78 | 67.16 | 1.01 | 3.88 | 1.00x |
 | D | Rust | 58.83 | 57.73 | 2.00 | 4.00 | 1.18x |
-| StringRef | C++ | 82.0 (79-93) | 79.0 (78-90) | 2.0 (1-2) | 10.63 (10.50-10.75) | 1.00x |
-| StringRef | Rust | 11.0 (11-13) | 10.0 (10-11) | 0.0 (0-2) | 10.63 (10.63-10.75) | 1.34x/1.25x/9.74x |
+| StringRef (option OFF) | C++ fallback | 80.0 (78-82) | 79.0 (77-82) | 1.0 (0-2) | 10.63 (10.50-10.75) | 1.00x |
+| StringRef (option ON) | C++ path | 79.0 (78-81) | 78.0 (77-79) | 1.0 (1-2) | 10.63 (10.50-10.75) | 1.00x |
+| StringRef (option ON) | Rust path | 11.0 (11-11) | 10.0 (9-11) | 1.0 (0-2) | 10.63 (10.63-10.63) | 1.34x/1.25x/9.74x |
 
 ## Risks and mitigations
 

@@ -442,6 +442,7 @@ prologue: it avoids SIMD setup for short or early matches.
   cargo build --release --locked)
 
 ninja -C build check-llvm-rust-stringref
+ninja -C build llvm-stringref-bench
 ```
 
 `test/differential.cpp` compares public methods against exact C++ references
