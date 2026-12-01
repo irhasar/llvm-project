@@ -131,8 +131,8 @@ bitcode reader/writer plus `llvm-as-rust` and `llvm-dis-rust`. The differential
 corpus in `llvm-rust/tests/corpus/` matches LLVM 19.1.7 in both directions, and
 the build/runtime/memory numbers are recorded in `llvm-rust/README.md`. On the
 1000-function parser/printer/bitcode corpus, the current Rust tools are about
-2.3x faster for assembly and 2.5x faster for disassembly than the LLVM 19 C++
-tools and use about 6.5x/4.3x less peak RSS. A separate in-process C API
+2.8x faster for assembly and 2.7x faster for disassembly than the LLVM 19 C++
+tools and use about 4.3x/4.1x less peak RSS. A separate in-process C API
 comparison, which removes loader startup, still puts Rust at 1.86x for parsing,
 1.96x for assembly, and 2.25x for bitcode reading, with 4.7-6.5x lower peak RSS.
 The parser streams tokens through a two-token window instead of retaining the
@@ -148,7 +148,8 @@ attributes (`byval`, `sret`, `elementtype`), packed `allocsize` and
 `vscale_range` integer attributes with optional bounds and LLVM-style
 validation, aggregate/vector element extraction and insertion, vector integer and floating-point arithmetic,
 vector comparisons and `select`, `shufflevector` with scalable operands and
-masks, `freeze`, `fence`, and
+masks, `splat` constants canonicalized like C++ (zero, poison/undef, and
+scalable non-zero shuffle forms), `freeze`, `fence`, and
 atomic `load`/`store` with system and single-thread sync scopes, `atomicrmw`,
 `cmpxchg`, `va_arg`, `blockaddress` constants, `indirectbr`, inline asm
 constants, the `callbr` asm-goto terminator, and the exception-handling
