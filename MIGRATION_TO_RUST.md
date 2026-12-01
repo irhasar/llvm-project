@@ -2810,6 +2810,53 @@ the stripped Rust archive is 277,430 bytes, and debug-symbol-stripped size is
 1,865,536 bytes. This remains inside the documented APInt size-gate exception.
 Option-off preprocessed `APInt.cpp` is unchanged.
 
+## Forty-ninth port: 19-digit APInt decimal parsing
+
+`llvm_stringref_consume_integer_radix` now consumes 19 decimal digits per
+chunk instead of 9. The accumulator and the chunk multiplier both stay below
+`2^64`, and the per-limb `u128` product still fits, so the number of full-limb
+passes is roughly halved. The parser remains usable at any width supplied by
+the caller; radix 36 keeps its 12-digit chunk, and radices 2, 8, and 16 keep
+their existing 63-, 21-, and 15-digit chunks.
+
+The differential corpus is 43,482 checks with zero mismatches on and off. It
+adds a 262144-bit parse for radix 2, 8, and 16 and a 65536-bit parse for radix
+10 and 36; the decimal reference is per-digit quadratic and is impractical at
+262144 bits. Five pinned runs on this Zen 4 host:
+
+| Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|-------|------------------------|-------------------------|---------|
+| 2 | 262144 | 1,310,557,287.00 (1,288,018,417.00-1,375,676,175.00) | 13,120,570.00 (13,077,100.00-15,061,580.00) | 99.69x (91.34-100.39) |
+| 8 | 262144 | 432,356,819.00 (426,618,289.00-443,870,299.00) | 12,831,130.00 (12,759,300.00-12,956,900.00) | 33.61x (33.35-34.79) |
+| 16 | 262144 | 324,663,692.00 (321,905,182.00-343,298,951.00) | 13,700,780.00 (13,562,549.00-13,921,069.00) | 23.73x (23.25-25.18) |
+| 10 | 65536 | 14,005,137,100.00 (13,891,402,663.00-14,083,357,128.00) | 806,870.00 (802,020.00-1,304,720.00) | 17,365.97x (10,715.58-17,559.86) |
+| 36 | 65536 | 8,290,691,352.00 (8,263,701,593.00-8,429,597,229.00) | 849,880.00 (849,240.00-856,030.00) | 9,757.05x (9,685.05-9,918.57) |
+
+Runtime resources use isolated parse mode, one round per radix,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`; the C++ row uses
+the per-digit reference, the Rust row uses the public `APInt` parse path, and
+both link the same option-on binary:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 24,291.36 (24,262.58-24,425.87) | 24,284.00 (24,254.53-24,415.08) | 5.00 (2.00-9.00) | 100.0% | 4.38 (4.12-4.38) | 1,873,576 |
+| Rust | 45.73 (45.68-46.26) | 44.17 (42.58-44.58) | 1.96 (1.01-2.97) | 99.7% | 4.16 (4.16-4.41) | 1,873,576 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,506.19 (2,481.51-2,514.27) | 2,363.60 (2,313.92-2,366.75) | 147.14 (139.50-167.14) | 100.0% | 177.05 (176.82-177.14) | 158,600 |
+| C++ incremental | 2,510.67 (2,506.14-2,522.55) | 2,363.23 (2,352.50-2,376.28) | 143.55 (136.95-162.57) | 100.0% | 176.98 (176.79-177.06) | 158,600 |
+| Rust clean | 1,280.88 (1,271.24-1,317.96) | 1,179.08 (1,166.85-1,211.07) | 102.21 (97.29-110.26) | 99.8% | 140.68 (140.67-140.70) | 5,324,420 |
+| Rust incremental | 1,245.91 (1,237.51-1,263.63) | 1,162.81 (1,150.35-1,176.12) | 86.25 (68.91-87.46) | 99.9% | 140.68 (140.55-140.68) | 5,324,420 |
+
+The fully stripped test binary is 1,522,064 bytes; `.text` is 1,493,152 bytes,
+the stripped Rust archive is 277,430 bytes, and debug-symbol-stripped size is
+1,871,368 bytes. This remains inside the documented APInt size-gate exception.
+Option-off preprocessed `APInt.cpp` is unchanged.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

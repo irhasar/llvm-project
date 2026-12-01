@@ -32,7 +32,7 @@ pub unsafe extern "C" fn llvm_stringref_consume_integer_radix(
     let chunk_limit = match radix {
         2 => 63usize,
         8 => 21usize,
-        10 => 9usize,
+        10 => 19usize,
         16 => 15usize,
         36 => 12usize,
         _ => return 0,
@@ -401,6 +401,23 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_chunk_crosses_word_boundary() {
+        let input = b"10000000000000000000";
+        let mut words = [0u64; MAX_WORDS];
+        let n = unsafe {
+            llvm_stringref_consume_integer_radix(
+                input.as_ptr(),
+                input.len(),
+                10,
+                words.as_mut_ptr(),
+                words.len(),
+            )
+        };
+        assert_eq!(n, input.len());
+        assert_eq!(words[0], 10_000_000_000_000_000_000);
+    }
 
     #[test]
     fn big_base10() {

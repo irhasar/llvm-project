@@ -163,6 +163,47 @@ bool checkFromString(StringRef Input, unsigned Radix, size_t &Checks,
   return true;
 }
 
+std::string makeWideDigits(std::mt19937_64 &Rng, unsigned W, unsigned Radix) {
+  static const char Digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+  size_t Len;
+  switch (Radix) {
+  case 2: Len = W; break;
+  case 8: Len = W / 3; break;
+  case 16: Len = W / 4; break;
+  case 10: Len = (size_t(W) * 30103) / 100000; break;
+  case 36: Len = (size_t(W) * 193) / 1000; break;
+  default: llvm_unreachable("unsupported radix");
+  }
+  std::string S(Len, '0');
+  for (char &C : S)
+    C = Digits[Rng() % Radix];
+  S[0] = Digits[1 + Rng() % (Radix - 1)];
+  return S;
+}
+
+bool checkWideParse(StringRef Input, unsigned W, unsigned Radix,
+                    size_t &Checks, size_t &Failures) {
+  StringRef RefRem = Input;
+  unsigned Log2Radix = 0;
+  while ((1U << Log2Radix) < Radix)
+    ++Log2Radix;
+  unsigned RefW = std::max(W, Log2Radix * unsigned(Input.size()));
+  APInt Ref(RefW, 0);
+  bool RefFailed = (Radix == 2 || Radix == 8 || Radix == 16)
+                       ? refConsumeShift(RefRem, Ref, Radix)
+                       : refConsume(RefRem, Ref, Radix);
+  APInt Got(W, Input, Radix);
+  ++Checks;
+  if (RefFailed || !RefRem.empty() || Ref.trunc(W) != Got) {
+    ++Failures;
+    if (Failures <= 5)
+      std::printf("FAIL wide parse R=%u W=%u '%.*s'\n", Radix, W,
+                  (int)Input.size(), Input.data());
+    return false;
+  }
+  return true;
+}
+
 void refToStringShift(const APInt &V, SmallVectorImpl<char> &Str, bool Signed,
                       bool Separators, unsigned Radix, bool Upper) {
   const char *Lower = "0123456789abcdefghijklmnopqrstuvwxyz";
@@ -299,10 +340,62 @@ void runWideDecimal(std::mt19937_64 &Rng, BenchBackend Backend,
   }
 }
 
+void runWideParse(std::mt19937_64 &Rng, BenchBackend Backend,
+                  unsigned RoundsOverride) {
+  auto RunRadix = [&](unsigned Radix, unsigned W) {
+    std::string S = makeWideDigits(Rng, W, Radix);
+    unsigned Iterations = RoundsOverride ? RoundsOverride : 1;
+    auto Run = [&](bool Rust) {
+      volatile size_t Sink = 0;
+      auto Start = std::chrono::steady_clock::now();
+      for (unsigned R = 0; R != Iterations; ++R) {
+        if (Rust) {
+          APInt V(W, StringRef(S), Radix);
+          Sink += V.getNumWords();
+        } else {
+          StringRef Rem = S;
+          unsigned Log2Radix = 0;
+          while ((1U << Log2Radix) < Radix)
+            ++Log2Radix;
+          unsigned RefW = std::max(W, Log2Radix * unsigned(S.size()));
+          APInt V(RefW, 0);
+          if (Radix == 2 || Radix == 8 || Radix == 16)
+            refConsumeShift(Rem, V, Radix);
+          else
+            refConsume(Rem, V, Radix);
+          Sink += V.getNumWords();
+        }
+      }
+      auto End = std::chrono::steady_clock::now();
+      return std::chrono::duration<double, std::nano>(End - Start).count() /
+             Iterations;
+    };
+    double Cpp = 0;
+    double Rust = 0;
+    if (Backend != BenchBackend::Rust)
+      Cpp = Run(false);
+    if (Backend != BenchBackend::Cpp)
+      Rust = Run(true);
+    if (Backend == BenchBackend::Both)
+      std::printf("benchmark parse r=%u W=%u: c++ %.2f ns rust %.2f ns "
+                  "speedup %.2fx\n",
+                  Radix, W, Cpp, Rust, Cpp / Rust);
+    else if (Backend == BenchBackend::Cpp)
+      std::printf("benchmark parse r=%u W=%u: c++ %.2f ns\n", Radix, W, Cpp);
+    else
+      std::printf("benchmark parse r=%u W=%u: rust %.2f ns\n", Radix, W, Rust);
+  };
+  for (unsigned Radix : {2u, 8u, 16u})
+    RunRadix(Radix, 262144);
+  for (unsigned Radix : {10u, 36u})
+    RunRadix(Radix, 65536);
+}
+
 int main(int argc, char **argv) {
   bool NoChecks = false;
   bool WideOnly = false;
   bool DecimalOnly = false;
+  bool ParseOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   unsigned WideRounds = 0;
   unsigned WideRadix = 0;
@@ -314,6 +407,8 @@ int main(int argc, char **argv) {
       WideOnly = true;
     } else if (Arg == "--bench=decimal") {
       DecimalOnly = true;
+    } else if (Arg == "--bench=parse") {
+      ParseOnly = true;
     } else if (Arg == "--bench-backend=cpp") {
       Backend = BenchBackend::Cpp;
     } else if (Arg == "--bench-backend=rust") {
@@ -363,6 +458,14 @@ int main(int argc, char **argv) {
       check(V, true, false, Checks, Failures, 16, false);
       check(V, false, true, Checks, Failures, 16, true);
     }
+  }
+  for (unsigned Radix : {2u, 8u, 16u}) {
+    std::string S = makeWideDigits(Rng, 262144, Radix);
+    checkWideParse(StringRef(S), 262144, Radix, Checks, Failures);
+  }
+  for (unsigned Radix : {10u, 36u}) {
+    std::string S = makeWideDigits(Rng, 65536, Radix);
+    checkWideParse(StringRef(S), 65536, Radix, Checks, Failures);
   }
   {
     APInt V(65536, 1);
@@ -447,6 +550,10 @@ int main(int argc, char **argv) {
   }
   if (DecimalOnly) {
     runWideDecimal(Rng, Backend, WideRounds);
+    return Failures ? 1 : 0;
+  }
+  if (ParseOnly) {
+    runWideParse(Rng, Backend, WideRounds);
     return Failures ? 1 : 0;
   }
 
