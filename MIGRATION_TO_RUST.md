@@ -2591,8 +2591,8 @@ phase-42 baseline.
 
 `APInt::toString` radix 10 and radix 36 now route through Rust up to 65536
 bits. The crate holds 1024 limbs and a 32768-byte digit buffer; widths above
-65536 keep the C++ divide-and-remainder path. Binary and hexadecimal remain
-capped at 16384 bits. The 65536-bit differential case uses one value and the
+65536 keep the C++ divide-and-remainder path. At this phase binary and
+hexadecimal were still capped at 16384 bits; the next phase lifts that cap. The 65536-bit differential case uses one value and the
 focused benchmark uses ten iterations, because the C++ reference is quadratic.
 
 The differential corpus is 36,647 checks with zero mismatches on and off. A
@@ -2614,6 +2614,35 @@ exceptions to the no-linked-growth gate. APInt's 256 KiB hexadecimal table
 accounts for the 274,336-byte binary growth and buys the 4.0-616x hexadecimal
 formatting result; DIVISION's 4,032-byte growth buys 5.8-6.2x signed magic.
 Both remain opt-in and are not claimed as gate-clearing defaults.
+
+## Forty-fifth port: APInt binary and hexadecimal formatting to 65536 bits
+
+`APInt::toString` radix 2 and radix 16 now route through Rust up to 65536 bits,
+matching the radix 10/36 limit. The binary formatter uses a 65536-byte scratch
+buffer and the hexadecimal formatter writes into its existing 32768-byte
+buffer; both check capacity before each fixed-size table copy. The binary table
+turns each input byte into eight output digits, and the hexadecimal table turns
+each 16-bit group into four digits, so neither path shifts the APInt once per
+digit.
+
+The differential corpus is 36,647 checks with zero mismatches on and off. A
+focused benchmark, median of three pinned runs on this Zen 4 host; the wide
+iterations are 5 for 32768 bits and 1 for 65536 bits because the C++ shifts are
+quadratic:
+
+| Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|-------|------------------------|-------------------------|---------|
+| 2 | 32768 | 14,992,925.80 (14,555,996.00-18,294,631.80) | 6,512.00 (6,204.00-6,796.00) | 2,416.65x (2,235.26-2,691.97) |
+| 16 | 32768 | 3,660,486.00 (3,653,263.80-3,740,012.00) | 5,838.00 (5,452.00-6,726.00) | 625.77x (556.05-671.40) |
+| 2 | 65536 | 57,886,089.00 (57,853,620.00-59,556,840.00) | 76,850.00 (72,860.00-83,960.00) | 753.23x (709.35-794.04) |
+| 16 | 65536 | 14,548,210.00 (14,496,299.00-14,777,890.00) | 65,980.00 (59,850.00-90,720.00) | 220.49x (162.90-242.21) |
+
+The fully stripped test binary remains 1,513,840 bytes; `.text` is 1,481,954
+bytes (340 more than phase 44), the stripped Rust archive remains 275,814
+bytes, and debug-symbol-stripped size is 1,858,880 bytes. This stays inside the
+documented APInt size-gate exception. Option-off preprocessed `APInt.cpp`
+remains identical to the phase-44 baseline. A 65536-bit crate test checks the
+binary scratch boundary.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 

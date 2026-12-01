@@ -153,12 +153,16 @@ unsafe fn format_hex(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    let mut storage = core::mem::MaybeUninit::<[u8; 32768]>::uninit();
+    const SCRATCH_LEN: usize = 32768;
+    let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
     let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
     for word in limbs.iter().take(words_len) {
         let mut shift = 0usize;
         while shift < 64 {
+            if len + 4 > SCRATCH_LEN {
+                return 0;
+            }
             let digits = HEX_TABLE[((word >> shift) & 0xffff) as usize].to_le_bytes();
             core::ptr::copy_nonoverlapping(digits.as_ptr(), reversed_ptr.add(len), 4);
             len += 4;
@@ -223,12 +227,16 @@ unsafe fn format_binary(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    let mut storage = core::mem::MaybeUninit::<[u8; 16384]>::uninit();
+    const SCRATCH_LEN: usize = 65536;
+    let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
     let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
     for word in limbs.iter().take(words_len) {
         let mut byte = 0usize;
         while byte < 8 {
+            if len + 8 > SCRATCH_LEN {
+                return 0;
+            }
             let value = ((word >> (byte * 8)) & 0xff) as usize;
             let digits = BINARY_TABLE[value].to_le_bytes();
             core::ptr::copy_nonoverlapping(digits.as_ptr(), reversed_ptr.add(len), 8);
@@ -347,6 +355,27 @@ mod tests {
             llvm_apint_to_string_radix(words.as_ptr(), 32, 10, 1, 0, out.as_mut_ptr(), out.len())
         };
         assert!(n > 0);
+    }
+
+    #[test]
+    fn max_width_binary_fits_scratch() {
+        let mut words = [0u64; MAX_WORDS];
+        words[0] = 1;
+        words[MAX_WORDS - 1] = 1u64 << 62;
+        let mut out = [0u8; 65536];
+        let n = unsafe {
+            llvm_apint_to_string_radix(
+                words.as_ptr(),
+                MAX_WORDS,
+                2,
+                1,
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n > 65000);
+        assert!(n <= out.len());
     }
 
     #[test]

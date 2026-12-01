@@ -504,11 +504,11 @@ int main() {
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
   }
-  auto RunPowFormat = [](bool Rust, const APInt &V, unsigned Radix,
-                         bool Upper) {
+  auto RunPowFormatN = [](bool Rust, const APInt &V, unsigned Radix,
+                          bool Upper, unsigned Iterations) {
     volatile size_t Sink = 0;
     auto Start = std::chrono::steady_clock::now();
-    for (int R = 0; R != 2000; ++R) {
+    for (unsigned R = 0; R != Iterations; ++R) {
       SmallVector<char, 4096> Str;
       if (Rust)
         V.toString(Str, Radix, false, false, Upper, false);
@@ -518,7 +518,11 @@ int main() {
     }
     auto End = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::nano>(End - Start).count() /
-           2000.0;
+           Iterations;
+  };
+  auto RunPowFormat = [&](bool Rust, const APInt &V, unsigned Radix,
+                          bool Upper) {
+    return RunPowFormatN(Rust, V, Radix, Upper, 2000);
   };
   for (unsigned W : {256u, 512u, 1024u, 4096u}) {
     unsigned N = APInt::getNumWords(W);
@@ -547,15 +551,16 @@ int main() {
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
   }
-  for (unsigned W : {8192u, 16384u}) {
+  for (unsigned W : {8192u, 16384u, 32768u, 65536u}) {
     unsigned N = APInt::getNumWords(W);
     std::vector<uint64_t> Words(N);
     for (auto &Word : Words)
       Word = Rng();
     APInt V(W, ArrayRef<uint64_t>(Words));
+    unsigned Iterations = W >= 65536 ? 1 : (W >= 32768 ? 5 : 20);
     for (unsigned Radix : {2u, 16u}) {
-      double Cpp = RunPowFormat(false, V, Radix, false);
-      double Rust = RunPowFormat(true, V, Radix, false);
+      double Cpp = RunPowFormatN(false, V, Radix, false, Iterations);
+      double Rust = RunPowFormatN(true, V, Radix, false, Iterations);
       std::printf("benchmark powfmt r=%u W=%u: c++ %.2f ns rust %.2f ns "
                   "speedup %.2fx\n",
                   Radix, W, Cpp, Rust, Cpp / Rust);
