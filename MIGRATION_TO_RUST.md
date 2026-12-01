@@ -2857,6 +2857,56 @@ the stripped Rust archive is 277,430 bytes, and debug-symbol-stripped size is
 1,871,368 bytes. This remains inside the documented APInt size-gate exception.
 Option-off preprocessed `APInt.cpp` is unchanged.
 
+## Fiftieth port: streaming APInt power-of-two formatting to 1,048,576 bits
+
+The radix 2, 8, and 16 formatters now emit digits most-significant first
+directly into the caller's buffer. They no longer allocate the 262144-byte
+reversed-digit scratch, and the 256 KiB hexadecimal table plus the binary byte
+table are gone. `MAX_WORDS` is 16384, so power-of-two formatting reaches
+1048576 bits; decimal and radix 36 remain capped at 262144 bits because they
+still need the division scratch. The C++ route is unchanged for option-off
+builds. Binary formatting is slower at 262144 bits than the table path, but it
+remains 3,978x faster than C++, and the table removal cuts the linked binary by
+262144 bytes while enabling the 1M-bit case.
+
+Five pinned runs on this Zen 4 host at 1048576 bits, isolated wide mode:
+
+| Radix | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|------------------------|-------------------------|---------|
+| 2 | 14,729,308,093.00 (14,721,852,263.00-14,829,767,841.00) | 1,888,430.00 (1,860,850.00-1,968,130.00) | 7,795.82x (7,483.11-7,969.35) |
+| 8 | 4,902,488,911.00 (4,885,088,382.00-4,970,859,400.00) | 1,054,720.00 (1,014,640.00-1,057,560.00) | 4,701.14x (4,635.66-4,824.38) |
+| 16 | 3,689,648,430.00 (3,665,859,901.00-3,739,977,509.00) | 275,480.00 (268,490.00-283,700.00) | 13,414.42x (12,962.77-13,653.62) |
+
+Runtime resources use isolated binary wide mode with one round,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 16,022.02 (15,950.16-16,129.43) | 16,008.30 (15,938.81-16,111.77) | 9.00 (4.00-12.00) | 100.0% | 5.57 (5.57-5.70) | 1,611,432 |
+| Rust | 5.74 (5.72-5.95) | 2.86 (0.94-4.88) | 2.82 (0.98-4.72) | 98.5% | 6.52 (6.45-6.70) | 1,611,432 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,482.87 (2,473.88-2,529.03) | 2,339.84 (2,328.07-2,387.41) | 141.64 (138.34-152.28) | 100.0% | 177.02 (176.73-177.21) | 158,328 |
+| C++ incremental | 2,492.68 (2,460.29-2,516.64) | 2,338.19 (2,322.79-2,373.57) | 144.06 (137.09-157.15) | 100.0% | 177.00 (176.90-177.13) | 158,328 |
+| Rust clean | 239.28 (238.37-243.75) | 170.18 (163.83-172.27) | 69.53 (66.18-73.37) | 99.2% | 115.48 (115.37-115.55) | 5,058,084 |
+| Rust incremental | 215.56 (212.72-227.32) | 159.18 (153.52-172.93) | 53.84 (48.96-59.74) | 99.7% | 115.48 (115.41-115.62) | 5,058,084 |
+
+The fully stripped test binary is 1,259,920 bytes; `.text` is 1,226,840 bytes,
+the stripped Rust archive is 11,118 bytes, and debug-symbol-stripped size is
+1,609,224 bytes. The corresponding option-off binary is 1,247,696 bytes fully
+stripped and 1,595,544 bytes debug-stripped, so linked growth is 12,224 bytes
+(1.0%) fully stripped and 13,680 bytes debug-stripped. This is a 262144-byte
+reduction from phase 49 and stays inside the APInt size-gate exception.
+
+The differential corpus is 43,482 checks with zero mismatches on and off. The
+1M-bit binary unit test checks the exact digit count and both endpoint bits;
+the 262144-bit differential corpus and 1M isolated benchmark cover the public
+formatting path.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

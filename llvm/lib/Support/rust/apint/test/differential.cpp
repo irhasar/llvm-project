@@ -253,7 +253,7 @@ enum class BenchBackend { Both, Cpp, Rust };
 
 void runWideFormat(std::mt19937_64 &Rng, BenchBackend Backend,
                    unsigned RoundsOverride, unsigned OnlyRadix) {
-  for (unsigned W : {8192u, 16384u, 32768u, 65536u, 131072u, 262144u}) {
+  for (unsigned W : {8192u, 16384u, 32768u, 65536u, 131072u, 262144u, 1048576u}) {
     unsigned N = APInt::getNumWords(W);
     std::vector<uint64_t> Words(N);
     for (auto &Word : Words)

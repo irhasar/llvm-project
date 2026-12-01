@@ -10,7 +10,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unsafe { abort() }
 }
 
-const MAX_WORDS: usize = 4096;
+const MAX_WORDS: usize = 16384;
 
 /// Parses leading radix-10 or radix-36 digits into little-endian APInt limbs.
 ///
@@ -127,6 +127,84 @@ pub unsafe extern "C" fn llvm_apint_to_string_radix(
     }
 }
 
+unsafe fn active_bits(limbs: &[u64; MAX_WORDS], words_len: usize) -> usize {
+    for i in (0..words_len).rev() {
+        let word = limbs[i];
+        if word != 0 {
+            return i * 64 + (64 - word.leading_zeros() as usize);
+        }
+    }
+    0
+}
+
+unsafe fn extract_bits(
+    limbs: &[u64; MAX_WORDS],
+    words_len: usize,
+    bit: usize,
+    width: usize,
+) -> u64 {
+    let word = bit / 64;
+    if word >= words_len {
+        return 0;
+    }
+    let shift = bit % 64;
+    let mut value = limbs[word] >> shift;
+    if shift + width > 64 && word + 1 < words_len {
+        value |= limbs[word + 1] << (64 - shift);
+    }
+    value & ((1u64 << width) - 1)
+}
+
+unsafe fn format_pow2(
+    limbs: &[u64; MAX_WORDS],
+    words_len: usize,
+    grouping: u32,
+    upper: u32,
+    bits_per_digit: usize,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let digits_table = if upper != 0 { UPPER } else { LOWER };
+    let active = active_bits(limbs, words_len);
+    let digits = if active == 0 {
+        1
+    } else {
+        active.div_ceil(bits_per_digit)
+    };
+    let grouping = grouping.max(1) as usize;
+    let extra = if grouping > 1 {
+        (digits - 1) / grouping
+    } else {
+        0
+    };
+    if digits + extra > cap {
+        return 0;
+    }
+    let mut o = 0usize;
+    for i in 0..digits {
+        if grouping > 1 && i > 0 && (digits - i) % grouping == 0 {
+            *out.add(o) = b'\'';
+            o += 1;
+        }
+        let digit_index = digits - 1 - i;
+        let value = if active == 0 {
+            0
+        } else {
+            extract_bits(
+                limbs,
+                words_len,
+                digit_index * bits_per_digit,
+                bits_per_digit,
+            )
+        };
+        *out.add(o) = digits_table[value as usize];
+        o += 1;
+    }
+    o
+}
+
 unsafe fn format_octal(
     limbs: &[u64; MAX_WORDS],
     words_len: usize,
@@ -134,74 +212,8 @@ unsafe fn format_octal(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    const SCRATCH_LEN: usize = 262144;
-    let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
-    let reversed_ptr = storage.as_mut_ptr() as *mut u8;
-    let mut len = 0usize;
-    let total_bits = words_len * 64;
-    let mut bit = 0usize;
-    while bit < total_bits {
-        let word = bit / 64;
-        let shift = bit % 64;
-        let mut value = limbs[word] >> shift;
-        if shift > 61 && word + 1 < words_len {
-            value |= limbs[word + 1] << (64 - shift);
-        }
-        if len + 1 > SCRATCH_LEN {
-            return 0;
-        }
-        *reversed_ptr.add(len) = b'0' + (value & 7) as u8;
-        len += 1;
-        bit += 3;
-    }
-    let reversed = core::slice::from_raw_parts_mut(reversed_ptr, len);
-    reversed.reverse();
-    let mut first = 0usize;
-    while first + 1 < len && reversed[first] == b'0' {
-        first += 1;
-    }
-    let digits_len = len - first;
-    let grouping = grouping.max(1) as usize;
-    let extra = if grouping > 1 {
-        (digits_len - 1) / grouping
-    } else {
-        0
-    };
-    if digits_len + extra > cap {
-        return 0;
-    }
-    let mut o = 0usize;
-    for i in 0..digits_len {
-        if grouping > 1 && i > 0 && (digits_len - i) % grouping == 0 {
-            *out.add(o) = b'\'';
-            o += 1;
-        }
-        *out.add(o) = reversed[first + i];
-        o += 1;
-    }
-    o
+    format_pow2(limbs, words_len, grouping, 0, 3, out, cap)
 }
-
-const fn make_hex_table() -> [u32; 65536] {
-    const LOWER: &[u8; 16] = b"0123456789abcdef";
-    let mut table = [0u32; 65536];
-    let mut value = 0usize;
-    while value < 65536 {
-        let mut bytes = [0u8; 4];
-        let mut v = value;
-        let mut i = 0usize;
-        while i < 4 {
-            bytes[i] = LOWER[v & 0xf];
-            v >>= 4;
-            i += 1;
-        }
-        table[value] = u32::from_le_bytes(bytes);
-        value += 1;
-    }
-    table
-}
-
-static HEX_TABLE: [u32; 65536] = make_hex_table();
 
 unsafe fn format_hex(
     limbs: &[u64; MAX_WORDS],
@@ -211,72 +223,8 @@ unsafe fn format_hex(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    const SCRATCH_LEN: usize = 262144;
-    let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
-    let reversed_ptr = storage.as_mut_ptr() as *mut u8;
-    let mut len = 0usize;
-    for word in limbs.iter().take(words_len) {
-        let mut shift = 0usize;
-        while shift < 64 {
-            if len + 4 > SCRATCH_LEN {
-                return 0;
-            }
-            let digits = HEX_TABLE[((word >> shift) & 0xffff) as usize].to_le_bytes();
-            core::ptr::copy_nonoverlapping(digits.as_ptr(), reversed_ptr.add(len), 4);
-            len += 4;
-            shift += 16;
-        }
-    }
-    let reversed = core::slice::from_raw_parts_mut(reversed_ptr, len);
-    reversed.reverse();
-    let mut first = 0usize;
-    while first + 1 < len && reversed[first] == b'0' {
-        first += 1;
-    }
-    let digits_len = len - first;
-    let grouping = grouping.max(1) as usize;
-    let extra = if grouping > 1 {
-        (digits_len - 1) / grouping
-    } else {
-        0
-    };
-    if digits_len + extra > cap {
-        return 0;
-    }
-    let mut o = 0usize;
-    for i in 0..digits_len {
-        if grouping > 1 && i > 0 && (digits_len - i) % grouping == 0 {
-            *out.add(o) = b'\'';
-            o += 1;
-        }
-        let mut c = reversed[first + i];
-        if upper != 0 && c > b'9' {
-            c -= 32;
-        }
-        *out.add(o) = c;
-        o += 1;
-    }
-    o
+    format_pow2(limbs, words_len, grouping, upper, 4, out, cap)
 }
-
-const fn make_binary_table() -> [u64; 256] {
-    let mut table = [0u64; 256];
-    let mut value = 0usize;
-    while value < 256 {
-        let mut bits = 0u64;
-        let mut bit = 0usize;
-        while bit < 8 {
-            let digit = if value & (1 << bit) != 0 { b'1' } else { b'0' };
-            bits |= (digit as u64) << (bit * 8);
-            bit += 1;
-        }
-        table[value] = bits;
-        value += 1;
-    }
-    table
-}
-
-static BINARY_TABLE: [u64; 256] = make_binary_table();
 
 unsafe fn format_binary(
     limbs: &[u64; MAX_WORDS],
@@ -285,49 +233,7 @@ unsafe fn format_binary(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    const SCRATCH_LEN: usize = 262144;
-    let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
-    let reversed_ptr = storage.as_mut_ptr() as *mut u8;
-    let mut len = 0usize;
-    for word in limbs.iter().take(words_len) {
-        let mut byte = 0usize;
-        while byte < 8 {
-            if len + 8 > SCRATCH_LEN {
-                return 0;
-            }
-            let value = ((word >> (byte * 8)) & 0xff) as usize;
-            let digits = BINARY_TABLE[value].to_le_bytes();
-            core::ptr::copy_nonoverlapping(digits.as_ptr(), reversed_ptr.add(len), 8);
-            len += 8;
-            byte += 1;
-        }
-    }
-    let reversed = core::slice::from_raw_parts_mut(reversed_ptr, len);
-    reversed.reverse();
-    let mut first = 0usize;
-    while first + 1 < len && reversed[first] == b'0' {
-        first += 1;
-    }
-    let digits_len = len - first;
-    let grouping = grouping.max(1) as usize;
-    let extra = if grouping > 1 {
-        (digits_len - 1) / grouping
-    } else {
-        0
-    };
-    if digits_len + extra > cap {
-        return 0;
-    }
-    let mut o = 0usize;
-    for i in 0..digits_len {
-        if grouping > 1 && i > 0 && (digits_len - i) % grouping == 0 {
-            *out.add(o) = b'\'';
-            o += 1;
-        }
-        *out.add(o) = reversed[first + i];
-        o += 1;
-    }
-    o
+    format_pow2(limbs, words_len, grouping, 0, 1, out, cap)
 }
 
 unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
@@ -437,7 +343,7 @@ mod tests {
         let mut words = [0u64; MAX_WORDS];
         words[0] = 1;
         words[MAX_WORDS - 1] = 1u64 << 62;
-        let mut out = [0u8; 262144];
+        let mut out = [0u8; 524288];
         let n = unsafe {
             llvm_apint_to_string_radix(
                 words.as_ptr(),
@@ -449,7 +355,7 @@ mod tests {
                 out.len(),
             )
         };
-        assert!(n > 87000);
+        assert!(n > 349000);
         assert!(n <= out.len());
     }
 
@@ -458,7 +364,7 @@ mod tests {
         let mut words = [0u64; MAX_WORDS];
         words[0] = 1;
         words[MAX_WORDS - 1] = 1u64 << 62;
-        let mut out = [0u8; 262144];
+        let mut out = [0u8; 1048576];
         let n = unsafe {
             llvm_apint_to_string_radix(
                 words.as_ptr(),
@@ -470,26 +376,20 @@ mod tests {
                 out.len(),
             )
         };
-        assert!(n > 260000);
-        assert!(n <= out.len());
+        assert_eq!(n, MAX_WORDS * 64 - 1);
+        assert_eq!(out[0], b'1');
+        assert_eq!(out[n - 1], b'1');
+        assert!(out[1..n - 1].iter().all(|&b| b == b'0'));
     }
 
     #[test]
     fn max_width_decimal_fits_scratch() {
         let mut words = [0u64; MAX_WORDS];
         words[0] = 1;
-        words[MAX_WORDS - 1] = 1u64 << 62;
+        words[4095] = 1u64 << 62;
         let mut out = [0u8; 131072];
         let n = unsafe {
-            llvm_apint_to_string_radix(
-                words.as_ptr(),
-                MAX_WORDS,
-                10,
-                1,
-                0,
-                out.as_mut_ptr(),
-                out.len(),
-            )
+            llvm_apint_to_string_radix(words.as_ptr(), 4096, 10, 1, 0, out.as_mut_ptr(), out.len())
         };
         assert!(n > 78000);
         assert!(n < out.len());
