@@ -131,8 +131,8 @@ bitcode reader/writer plus `llvm-as-rust` and `llvm-dis-rust`. The differential
 corpus in `llvm-rust/tests/corpus/` matches LLVM 19.1.7 in both directions, and
 the build/runtime/memory numbers are recorded in `llvm-rust/README.md`. On the
 1000-function parser/printer/bitcode corpus, the current Rust tools are about
-2.4x faster for assembly and 2.7x faster for disassembly than the LLVM 19 C++
-tools and use about 4.0x/3.9x less peak RSS. A separate in-process C API
+2.3x faster for assembly and 2.5x faster for disassembly than the LLVM 19 C++
+tools and use about 6.5x/4.3x less peak RSS. A separate in-process C API
 comparison, which removes loader startup, still puts Rust at 1.86x for parsing,
 1.96x for assembly, and 2.25x for bitcode reading, with 4.7-6.5x lower peak RSS.
 The parser streams tokens through a two-token window instead of retaining the
