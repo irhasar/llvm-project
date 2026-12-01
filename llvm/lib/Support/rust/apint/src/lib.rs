@@ -247,6 +247,7 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
     const LOWER: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     const UPPER: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let digits = if upper != 0 { UPPER } else { LOWER };
+    let mut words_len = words_len;
     let mut len = 0usize;
     loop {
         let mut rem = 0u64;
@@ -271,6 +272,9 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
         }
         if !nonzero {
             break;
+        }
+        while words_len > 0 && limbs[words_len - 1] == 0 {
+            words_len -= 1;
         }
     }
     let reversed = core::slice::from_raw_parts_mut(out, len);

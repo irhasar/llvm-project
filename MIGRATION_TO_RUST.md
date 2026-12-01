@@ -2950,6 +2950,45 @@ and 1,595,544 bytes debug-stripped, so linked growth stays at 12,224 bytes
 (1.0%). The differential corpus is 43,482 checks with zero mismatches on and
 off; the crate has five tests, including a 1M-bit decimal width test.
 
+## Fifty-second port: shrink the APInt long-division span
+
+The decimal and radix-36 chunk loops now drop high zero limbs after every
+chunk. The quotient shrinks as digits are consumed, so later passes iterate
+over the live word span instead of the original width. This nearly halves the
+limb visits and lifts the 1M-bit decimal speedup from 26.90x to 52.40x without
+changing the chunk size, the output buffer usage, or the C++ route.
+
+Five pinned runs at 1048576 bits:
+
+| Format | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|--------|------------------------|-------------------------|---------|
+| decimal | 32,837,347,487.00 (32,809,524,498.00-32,846,781,587.00) | 626,833,984.00 (626,036,275.00-628,078,385.00) | 52.40x (52.28-52.46) |
+
+Runtime resources use isolated decimal mode, one round,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 37,669.43 (37,475.77-37,729.14) | 35,833.57 (35,800.17-35,850.88) | 1,814.97 (1,634.61-1,845.04) | 99.9% | 4.84 (4.72-4.84) | 1,611,432 |
+| Rust | 681.48 (681.37-682.05) | 679.16 (675.28-679.36) | 2.00 (2.00-5.99) | 100.0% | 6.21 (6.21-6.33) | 1,611,432 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,471.62 (2,468.03-2,509.26) | 2,323.57 (2,314.27-2,355.36) | 149.49 (141.14-157.18) | 100.0% | 177.11 (176.99-177.12) | 158,312 |
+| C++ incremental | 2,481.50 (2,466.97-2,490.86) | 2,336.19 (2,324.77-2,349.22) | 140.84 (134.65-144.41) | 100.0% | 176.98 (176.96-177.00) | 158,312 |
+| Rust clean | 248.86 (244.22-249.78) | 170.56 (158.66-178.30) | 77.04 (68.56-83.68) | 99.2% | 114.46 (114.44-114.52) | 5,056,012 |
+| Rust incremental | 218.27 (214.84-228.77) | 161.68 (155.30-166.58) | 57.85 (54.45-61.21) | 99.6% | 114.44 (114.39-114.50) | 5,056,012 |
+
+The fully stripped test binary is 1,259,920 bytes; `.text` is 1,227,844 bytes,
+the stripped Rust archive is 11,286 bytes, and debug-symbol-stripped size is
+1,609,224 bytes. The option-off binary remains 1,247,696 bytes fully stripped
+and 1,595,544 bytes debug-stripped, so linked growth stays at 12,224 bytes
+(1.0%). The differential corpus is 43,482 checks with zero mismatches on and
+off; the crate has five tests.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the
