@@ -212,7 +212,7 @@ enum class BenchBackend { Both, Cpp, Rust };
 
 void runWideFormat(std::mt19937_64 &Rng, BenchBackend Backend,
                    unsigned RoundsOverride, unsigned OnlyRadix) {
-  for (unsigned W : {8192u, 16384u, 32768u, 65536u}) {
+  for (unsigned W : {8192u, 16384u, 32768u, 65536u, 131072u, 262144u}) {
     unsigned N = APInt::getNumWords(W);
     std::vector<uint64_t> Words(N);
     for (auto &Word : Words)
@@ -297,7 +297,7 @@ int main(int argc, char **argv) {
   if (!NoChecks) {
   std::vector<unsigned> Widths = {65, 66, 96, 127, 128, 129, 191, 256,
                                   257, 384, 511, 512, 1024, 2048, 4096,
-                                  8192, 16384, 32768, 65536};
+                                  8192, 16384, 32768, 65536, 131072, 262144};
   for (unsigned W : Widths) {
     unsigned N = APInt::getNumWords(W);
     unsigned Count = W >= 65536 ? 1 : (W >= 32768 ? 2 : 200);
@@ -627,7 +627,7 @@ int main(int argc, char **argv) {
                   Radix, W, Cpp, Rust, Cpp / Rust);
     }
   }
-  for (unsigned W : {8192u, 16384u, 32768u, 65536u}) {
+  for (unsigned W : {8192u, 16384u, 32768u, 65536u, 131072u, 262144u}) {
     unsigned N = APInt::getNumWords(W);
     std::vector<uint64_t> Words(N);
     for (auto &Word : Words)
@@ -640,7 +640,7 @@ int main(int argc, char **argv) {
                 "%.2fx\n",
                 W, Cpp, Rust, Cpp / Rust);
   }
-  for (unsigned W : {8192u, 16384u, 32768u, 65536u}) {
+  for (unsigned W : {8192u, 16384u, 32768u, 65536u, 131072u, 262144u}) {
     unsigned N = APInt::getNumWords(W);
     std::vector<uint64_t> Words(N);
     for (auto &Word : Words)

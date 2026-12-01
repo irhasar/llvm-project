@@ -2703,6 +2703,9 @@ option-on `LLVMSupport`:
 | C++ | 1,309.06 (1,299.21-1,367.10) | 1,305.80 (1,294.90-1,364.79) | 2.00 (2.00-4.00) | 100.0% | 4.00 (4.00-4.25) | 1,587,312 |
 | Rust | 5.65 (5.56-6.50) | 3.60 (1.89-3.71) | 2.70 (1.83-3.77) | 97.2% | 4.25 (4.12-4.25) | 1,866,728 |
 
+These phase-46 rows predate the 131072- and 262144-bit widths added in phase
+47.
+
 Compile resources use the same flags and five pinned `bench_metrics.py` runs as
 phase 45:
 
@@ -2714,6 +2717,53 @@ phase 45:
 | Rust incremental | 1,280.52 (1,271.55-1,283.78) | 1,186.93 (1,177.36-1,189.84) | 93.43 (88.14-94.90) | 99.8% | 141.18 (141.07-141.23) | 5,323,796 |
 
 The fully stripped test binary is 1,517,968 bytes; `.text` is 1,484,761 bytes,
+the stripped Rust archive is 276,806 bytes, and debug-symbol-stripped size is
+1,864,520 bytes. This remains inside the documented APInt size-gate exception.
+Option-off preprocessed `APInt.cpp` is unchanged.
+
+## Forty-seventh port: APInt formatting to 262144 bits
+
+`APInt::toString` now routes radix 2, 8, 10, 16, and 36 through Rust up to
+262144 bits. The crate raises its limb array to 4096 words and its reversed
+digit scratch buffers to 262144 bytes, including the binary formatter. Widths
+above 262144 keep the C++ fallback. The 262144-byte scratch and 32 KiB limb
+array are bounded stack allocations, and the crate tests exercise the maximum
+binary, octal, and decimal widths. C++ routing for the wider limit is guarded
+by the same `LLVM_RUST_APINT` option, so the option-off build is unchanged.
+
+The differential corpus is now 43,477 checks with zero mismatches on and off.
+Five pinned runs on this Zen 4 host; each width above 65536 uses one iteration
+because the C++ shift path is quadratic:
+
+| Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|-------|------------------------|-------------------------|---------|
+| 2 | 131072 | 230,087,248.00 (229,619,477.00-233,203,008.00) | 36,380.00 (35,450.00-38,540.00) | 6,311.70x (5,980.05-6,519.20) |
+| 8 | 131072 | 76,173,609.00 (76,067,309.00-77,859,149.00) | 51,710.00 (46,650.00-54,080.00) | 1,474.66x (1,406.57-1,632.12) |
+| 16 | 131072 | 57,271,859.00 (56,659,240.00-58,716,049.00) | 52,570.00 (50,800.00-54,970.00) | 1,082.75x (1,052.06-1,155.83) |
+| 2 | 262144 | 921,955,671.00 (914,181,001.00-939,884,300.00) | 64,710.00 (60,940.00-70,870.00) | 14,380.11x (12,922.09-15,001.33) |
+| 8 | 262144 | 307,047,367.00 (304,915,887.00-312,853,986.00) | 98,280.00 (91,920.00-140,060.00) | 3,124.21x (2,205.80-3,403.55) |
+| 16 | 262144 | 230,857,318.00 (227,720,408.00-237,184,048.00) | 88,110.00 (82,200.00-95,790.00) | 2,691.91x (2,385.24-2,808.48) |
+
+Runtime resources use the isolated wide mode with one round per radix,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`; the C++ row links
+option-off `LLVMSupport`, the Rust row links option-on `LLVMSupport`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 1,959.73 (1,951.15-1,985.09) | 1,956.28 (1,944.71-1,982.70) | 3.00 (2.00-6.00) | 100.0% | 4.32 (4.20-4.32) | 1,587,312 |
+| Rust | 4.20 (4.06-4.42) | 1.32 (0.99-2.57) | 2.63 (1.71-3.12) | 97.3% | 5.18 (5.05-5.31) | 1,866,728 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,521.81 (2,490.63-2,676.05) | 2,382.80 (2,334.94-2,513.84) | 152.16 (138.56-161.61) | 100.0% | 177.49 (177.17-177.80) | 158,600 |
+| C++ incremental | 2,645.18 (2,636.36-2,684.09) | 2,500.18 (2,487.38-2,521.34) | 144.25 (139.37-162.26) | 100.0% | 177.37 (177.29-177.53) | 158,600 |
+| Rust clean | 1,336.54 (1,306.74-1,350.59) | 1,227.63 (1,182.03-1,242.99) | 112.44 (102.21-120.27) | 99.8% | 141.17 (141.06-141.20) | 5,323,796 |
+| Rust incremental | 1,288.97 (1,278.05-1,331.69) | 1,198.97 (1,190.75-1,243.85) | 87.54 (83.03-91.01) | 99.9% | 141.18 (141.16-141.21) | 5,323,796 |
+
+The fully stripped test binary is 1,517,968 bytes; `.text` is 1,484,793 bytes,
 the stripped Rust archive is 276,806 bytes, and debug-symbol-stripped size is
 1,864,520 bytes. This remains inside the documented APInt size-gate exception.
 Option-off preprocessed `APInt.cpp` is unchanged.

@@ -2317,8 +2317,8 @@ void APInt::toString(SmallVectorImpl<char> &Str, unsigned Radix, bool Signed,
   }
 
 #if defined(LLVM_RUST_APINT)
-  if (((Radix == 10 || Radix == 36) && getBitWidth() <= 65536) ||
-      ((Radix == 2 || Radix == 8 || Radix == 16) && getBitWidth() <= 65536)) {
+  if (((Radix == 10 || Radix == 36) && getBitWidth() <= 262144) ||
+      ((Radix == 2 || Radix == 8 || Radix == 16) && getBitWidth() <= 262144)) {
     unsigned Start = Str.size();
     unsigned Cap = 2 * getBitWidth() + 2;
     Str.resize(Start + Cap);

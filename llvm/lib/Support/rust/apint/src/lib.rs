@@ -10,7 +10,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unsafe { abort() }
 }
 
-const MAX_WORDS: usize = 1024;
+const MAX_WORDS: usize = 4096;
 
 /// Parses leading radix-10 or radix-36 digits into little-endian APInt limbs.
 ///
@@ -132,7 +132,7 @@ unsafe fn format_octal(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    const SCRATCH_LEN: usize = 32768;
+    const SCRATCH_LEN: usize = 262144;
     let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
     let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
@@ -209,7 +209,7 @@ unsafe fn format_hex(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    const SCRATCH_LEN: usize = 32768;
+    const SCRATCH_LEN: usize = 262144;
     let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
     let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
@@ -283,7 +283,7 @@ unsafe fn format_binary(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    const SCRATCH_LEN: usize = 65536;
+    const SCRATCH_LEN: usize = 262144;
     let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
     let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
@@ -339,7 +339,7 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
     const LOWER: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     const UPPER: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let digits = if upper != 0 { UPPER } else { LOWER };
-    const SCRATCH_LEN: usize = 32768;
+    const SCRATCH_LEN: usize = 262144;
     let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
     let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
@@ -418,7 +418,7 @@ mod tests {
         let mut words = [0u64; MAX_WORDS];
         words[0] = 1;
         words[MAX_WORDS - 1] = 1u64 << 62;
-        let mut out = [0u8; 32768];
+        let mut out = [0u8; 262144];
         let n = unsafe {
             llvm_apint_to_string_radix(
                 words.as_ptr(),
@@ -430,7 +430,7 @@ mod tests {
                 out.len(),
             )
         };
-        assert!(n > 21000);
+        assert!(n > 87000);
         assert!(n <= out.len());
     }
 
@@ -439,7 +439,7 @@ mod tests {
         let mut words = [0u64; MAX_WORDS];
         words[0] = 1;
         words[MAX_WORDS - 1] = 1u64 << 62;
-        let mut out = [0u8; 65536];
+        let mut out = [0u8; 262144];
         let n = unsafe {
             llvm_apint_to_string_radix(
                 words.as_ptr(),
@@ -451,7 +451,7 @@ mod tests {
                 out.len(),
             )
         };
-        assert!(n > 65000);
+        assert!(n > 260000);
         assert!(n <= out.len());
     }
 
@@ -460,7 +460,7 @@ mod tests {
         let mut words = [0u64; MAX_WORDS];
         words[0] = 1;
         words[MAX_WORDS - 1] = 1u64 << 62;
-        let mut out = [0u8; 20000];
+        let mut out = [0u8; 131072];
         let n = unsafe {
             llvm_apint_to_string_radix(
                 words.as_ptr(),
@@ -472,7 +472,7 @@ mod tests {
                 out.len(),
             )
         };
-        assert!(n > 19000);
+        assert!(n > 78000);
         assert!(n < out.len());
     }
 }
