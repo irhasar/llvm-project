@@ -147,7 +147,8 @@ an M2 parity claim: the upstream `llvm/test` suite is still not vendored. Type
 attributes (`byval`, `sret`, `elementtype`), packed `allocsize` and
 `vscale_range` integer attributes with optional bounds and LLVM-style
 validation, aggregate/vector element extraction and insertion, vector integer and floating-point arithmetic,
-vector comparisons and `select`, `shufflevector`, `freeze`, `fence`, and
+vector comparisons and `select`, `shufflevector` with scalable operands and
+masks, `freeze`, `fence`, and
 atomic `load`/`store` with system and single-thread sync scopes, `atomicrmw`,
 `cmpxchg`, `va_arg`, `blockaddress` constants, `indirectbr`, inline asm
 constants, the `callbr` asm-goto terminator, and the exception-handling
