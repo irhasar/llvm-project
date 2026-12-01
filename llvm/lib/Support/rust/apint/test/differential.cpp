@@ -208,10 +208,84 @@ bool check(const APInt &V, bool Signed, bool Separators, size_t &Checks,
 
 } // namespace
 
-int main() {
+enum class BenchBackend { Both, Cpp, Rust };
+
+void runWideFormat(std::mt19937_64 &Rng, BenchBackend Backend,
+                   unsigned RoundsOverride) {
+  for (unsigned W : {8192u, 16384u, 32768u, 65536u}) {
+    unsigned N = APInt::getNumWords(W);
+    std::vector<uint64_t> Words(N);
+    for (auto &Word : Words)
+      Word = Rng();
+    APInt V(W, ArrayRef<uint64_t>(Words));
+    unsigned Iterations =
+        RoundsOverride ? RoundsOverride : (W >= 65536 ? 1 : (W >= 32768 ? 5 : 20));
+    auto Run = [&](bool Rust, unsigned Radix) {
+      volatile size_t Sink = 0;
+      auto Start = std::chrono::steady_clock::now();
+      for (unsigned R = 0; R != Iterations; ++R) {
+        SmallVector<char, 4096> Str;
+        if (Rust)
+          V.toString(Str, Radix, false, false, false, false);
+        else
+          refToStringShift(V, Str, false, false, Radix, false);
+        Sink += Str.size();
+      }
+      auto End = std::chrono::steady_clock::now();
+      return std::chrono::duration<double, std::nano>(End - Start).count() /
+             Iterations;
+    };
+    for (unsigned Radix : {2u, 16u}) {
+      double Cpp = 0;
+      double Rust = 0;
+      if (Backend != BenchBackend::Rust)
+        Cpp = Run(false, Radix);
+      if (Backend != BenchBackend::Cpp)
+        Rust = Run(true, Radix);
+      if (Backend == BenchBackend::Both)
+        std::printf("benchmark powfmt r=%u W=%u: c++ %.2f ns rust %.2f ns "
+                    "speedup %.2fx\n",
+                    Radix, W, Cpp, Rust, Cpp / Rust);
+      else if (Backend == BenchBackend::Cpp)
+        std::printf("benchmark powfmt r=%u W=%u: c++ %.2f ns\n", Radix, W,
+                    Cpp);
+      else
+        std::printf("benchmark powfmt r=%u W=%u: rust %.2f ns\n", Radix, W,
+                    Rust);
+    }
+  }
+}
+
+int main(int argc, char **argv) {
+  bool NoChecks = false;
+  bool WideOnly = false;
+  BenchBackend Backend = BenchBackend::Both;
+  unsigned WideRounds = 0;
+  for (int I = 1; I != argc; ++I) {
+    StringRef Arg(argv[I]);
+    if (Arg == "--no-checks") {
+      NoChecks = true;
+    } else if (Arg == "--bench=wide") {
+      WideOnly = true;
+    } else if (Arg == "--bench-backend=cpp") {
+      Backend = BenchBackend::Cpp;
+    } else if (Arg == "--bench-backend=rust") {
+      Backend = BenchBackend::Rust;
+    } else if (Arg.consume_front("--wide-rounds=")) {
+      if (Arg.getAsInteger(10, WideRounds)) {
+        std::fprintf(stderr, "invalid --wide-rounds\n");
+        return 2;
+      }
+    } else {
+      std::fprintf(stderr, "unknown option: %s\n", argv[I]);
+      return 2;
+    }
+  }
   std::mt19937_64 Rng(0xa91u);
   size_t Checks = 0;
   size_t Failures = 0;
+  const char *Base36Digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+  if (!NoChecks) {
   std::vector<unsigned> Widths = {65, 66, 96, 127, 128, 129, 191, 256,
                                   257, 384, 511, 512, 1024, 2048, 4096,
                                   8192, 16384, 32768, 65536};
@@ -263,7 +337,6 @@ int main() {
   }
   for (StringRef S : {"", "0", "0000", "123", "123abc", "abc", "-1", "+1"})
     checkParse(S, Checks, Failures);
-  const char *Base36Digits = "0123456789abcdefghijklmnopqrstuvwxyz";
   for (unsigned I = 0; I != 500; ++I) {
     unsigned Len = 1 + I % 300;
     std::string S;
@@ -312,6 +385,11 @@ int main() {
     }
   }
   std::printf("apint corpus: %zu checks, %zu mismatches\n", Checks, Failures);
+  }
+  if (WideOnly) {
+    runWideFormat(Rng, Backend, WideRounds);
+    return Failures ? 1 : 0;
+  }
 
   auto RunN = [](bool Rust, const APInt &V, bool Separators, unsigned Radix,
                  bool Upper, unsigned Iterations) {

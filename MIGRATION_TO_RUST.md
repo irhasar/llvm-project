@@ -2626,21 +2626,52 @@ each 16-bit group into four digits, so neither path shifts the APInt once per
 digit.
 
 The differential corpus is 36,647 checks with zero mismatches on and off. A
-focused benchmark, median of three pinned runs on this Zen 4 host; the wide
+focused benchmark, median of five pinned runs on this Zen 4 host; the wide
 iterations are 5 for 32768 bits and 1 for 65536 bits because the C++ shifts are
 quadratic:
 
 | Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
 |-------|-------|------------------------|-------------------------|---------|
-| 2 | 32768 | 14,992,925.80 (14,555,996.00-18,294,631.80) | 6,512.00 (6,204.00-6,796.00) | 2,416.65x (2,235.26-2,691.97) |
-| 16 | 32768 | 3,660,486.00 (3,653,263.80-3,740,012.00) | 5,838.00 (5,452.00-6,726.00) | 625.77x (556.05-671.40) |
-| 2 | 65536 | 57,886,089.00 (57,853,620.00-59,556,840.00) | 76,850.00 (72,860.00-83,960.00) | 753.23x (709.35-794.04) |
-| 16 | 65536 | 14,548,210.00 (14,496,299.00-14,777,890.00) | 65,980.00 (59,850.00-90,720.00) | 220.49x (162.90-242.21) |
+| 2 | 32768 | 14,553,477.80 (14,484,497.80-17,841,165.80) | 6,404.00 (6,288.00-9,330.00) | 2,302.05x (1,604.40-2,693.41) |
+| 16 | 32768 | 3,651,568.00 (3,636,006.00-3,943,007.80) | 5,752.00 (5,544.00-7,924.00) | 644.75x (497.60-655.85) |
+| 2 | 65536 | 58,841,980.00 (57,719,139.00-61,199,560.00) | 76,500.00 (49,450.00-78,300.00) | 772.23x (744.67-1,213.59) |
+| 16 | 65536 | 14,593,090.00 (14,331,609.00-15,210,120.00) | 74,180.00 (50,290.00-87,750.00) | 200.45x (173.33-284.98) |
 
-The fully stripped test binary remains 1,513,840 bytes; `.text` is 1,481,954
-bytes (340 more than phase 44), the stripped Rust archive remains 275,814
-bytes, and debug-symbol-stripped size is 1,858,880 bytes. This stays inside the
-documented APInt size-gate exception. Option-off preprocessed `APInt.cpp`
+The runtime resource rows use the differential's isolated wide mode, one child
+process per backend, under
+`taskset -c 0 ... --no-checks --bench=wide --bench-backend=cpp|rust --wide-rounds=50`,
+measured with `bench_metrics.py --repeat 5 --warmup 1`. The C++ row links the
+option-off `LLVMSupport`; the Rust row links the option-on library. The workload
+runs both radices 2 and 16, 50 rounds each, with the same deterministic
+65536-bit input in both backends:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 4,970.69 (4,887.03-4,996.66) | 4,965.78 (4,883.19-4,991.86) | 3.00 (2.00-4.00) | 100.0% | 4.12 (4.00-4.12) | 1,587,304 |
+| Rust | 6.35 (6.30-6.79) | 3.08 (2.06-4.35) | 3.01 (1.74-4.12) | 95.7% | 4.50 (4.50-4.75) | 1,862,616 |
+
+Compile measurements use the CMake Release compile command for `APInt.cpp`
+(`c++ -O3 -DNDEBUG -std=c++17 -fno-exceptions -funwind-tables -fno-rtti`,
+among the standard LLVM flags) and `cargo build --release --locked`
+(`opt-level = 3`, `codegen-units = 1`, fat LTO, `panic = "abort"`, edition
+2024), five pinned repetitions with `bench_metrics.py`. Clean means removing
+the object or running `cargo clean` before every run; incremental means an
+existing object/cache with the source touched. C++ has no incremental cache, so
+its incremental row is another full compile through the existing object path.
+Artifact bytes are the C++ object and the unstripped Rust archive; the staged
+stripped Rust archive is 275,814 bytes in the size paragraph below.
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,673.19 (2,570.82-2,712.47) | 2,522.12 (2,414.86-2,569.72) | 150.65 (142.16-155.24) | 100.0% | 177.52 (177.43-177.57) | 158,424 |
+| C++ incremental | 2,644.88 (2,601.36-2,693.86) | 2,486.25 (2,438.71-2,548.82) | 155.38 (144.16-171.34) | 100.0% | 177.43 (177.38-177.75) | 158,424 |
+| Rust clean | 1,305.08 (1,261.25-1,332.13) | 1,189.81 (1,151.93-1,226.04) | 107.20 (102.97-125.16) | 99.8% | 141.43 (141.40-141.54) | 5,322,812 |
+| Rust incremental | 1,279.09 (1,252.62-1,323.15) | 1,181.89 (1,170.18-1,235.40) | 86.83 (81.50-96.07) | 99.9% | 141.43 (141.39-141.55) | 5,322,812 |
+
+The fully stripped test binary is 1,513,872 bytes; `.text` is 1,483,321 bytes,
+the stripped Rust archive remains 275,814 bytes, and debug-symbol-stripped size
+is 1,860,416 bytes. This stays inside the documented APInt size-gate
+exception. Option-off preprocessed `APInt.cpp`
 remains identical to the phase-44 baseline. A 65536-bit crate test checks the
 binary scratch boundary.
 
