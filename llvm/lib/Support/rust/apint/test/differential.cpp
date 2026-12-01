@@ -301,7 +301,7 @@ void runWideFormat(std::mt19937_64 &Rng, BenchBackend Backend,
 
 void runWideDecimal(std::mt19937_64 &Rng, BenchBackend Backend,
                     unsigned RoundsOverride) {
-  for (unsigned W : {65536u, 131072u, 262144u}) {
+  for (unsigned W : {65536u, 131072u, 262144u, 1048576u}) {
     unsigned N = APInt::getNumWords(W);
     std::vector<uint64_t> Words(N);
     for (auto &Word : Words)

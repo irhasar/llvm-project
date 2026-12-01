@@ -247,9 +247,6 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
     const LOWER: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     const UPPER: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let digits = if upper != 0 { UPPER } else { LOWER };
-    const SCRATCH_LEN: usize = 262144;
-    let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
-    let reversed_ptr = storage.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
     loop {
         let mut rem = 0u64;
@@ -263,12 +260,12 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
                 nonzero = true;
             }
         }
-        if len + CHUNK > SCRATCH_LEN {
+        if len + CHUNK > cap {
             return 0;
         }
         let mut v = rem;
         for _ in 0..CHUNK {
-            *reversed_ptr.add(len) = digits[(v % RADIX as u64) as usize];
+            *out.add(len) = digits[(v % RADIX as u64) as usize];
             v /= RADIX as u64;
             len += 1;
         }
@@ -276,7 +273,7 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
             break;
         }
     }
-    let reversed = core::slice::from_raw_parts_mut(reversed_ptr, len);
+    let reversed = core::slice::from_raw_parts_mut(out, len);
     reversed.reverse();
     let mut first = 0usize;
     while first + 1 < len && reversed[first] == b'0' {
@@ -289,19 +286,23 @@ unsafe fn format_limbs<const RADIX: u32, const BASE: u64, const CHUNK: usize>(
     } else {
         0
     };
-    if digits_len + extra > cap {
+    let out_len = digits_len + extra;
+    if out_len > cap {
         return 0;
     }
-    let mut o = 0usize;
-    for i in 0..digits_len {
-        if grouping > 1 && i > 0 && (digits_len - i) % grouping == 0 {
-            *out.add(o) = b'\'';
-            o += 1;
+    core::ptr::copy(out.add(first), out, digits_len);
+    let mut src = digits_len;
+    let mut dst = out_len;
+    while src > 0 {
+        src -= 1;
+        dst -= 1;
+        *out.add(dst) = *out.add(src);
+        if grouping > 1 && src > 0 && (digits_len - src) % grouping == 0 {
+            dst -= 1;
+            *out.add(dst) = b'\'';
         }
-        *out.add(o) = reversed[first + i];
-        o += 1;
     }
-    o
+    out_len
 }
 
 #[cfg(test)]
@@ -386,12 +387,20 @@ mod tests {
     fn max_width_decimal_fits_scratch() {
         let mut words = [0u64; MAX_WORDS];
         words[0] = 1;
-        words[4095] = 1u64 << 62;
-        let mut out = [0u8; 131072];
+        words[MAX_WORDS - 1] = 1u64 << 62;
+        let mut out = [0u8; 1048576];
         let n = unsafe {
-            llvm_apint_to_string_radix(words.as_ptr(), 4096, 10, 1, 0, out.as_mut_ptr(), out.len())
+            llvm_apint_to_string_radix(
+                words.as_ptr(),
+                MAX_WORDS,
+                10,
+                1,
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+            )
         };
-        assert!(n > 78000);
+        assert!(n > 315000);
         assert!(n < out.len());
     }
 }
