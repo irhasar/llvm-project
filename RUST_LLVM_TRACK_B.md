@@ -131,10 +131,14 @@ bitcode reader/writer plus `llvm-as-rust` and `llvm-dis-rust`. The differential
 corpus in `llvm-rust/tests/corpus/` matches LLVM 19.1.7 in both directions, and
 the build/runtime/memory numbers are recorded in `llvm-rust/README.md`. On the
 1000-function parser/printer/bitcode corpus, the current Rust tools are about
-2.6x faster for assembly and 2.1x faster for disassembly than the LLVM 19 C++
-tools and use about 4.1x/3.0x less peak RSS. The parser streams tokens through
-a two-token window instead of retaining the whole file; that change alone cut
-assembly RSS from 26.0 MiB to 14.8 MiB on the same corpus.
+2.4x faster for assembly and 2.7x faster for disassembly than the LLVM 19 C++
+tools and use about 4.0x/3.9x less peak RSS. A separate in-process C API
+comparison, which removes loader startup, still puts Rust at 1.76x for parsing,
+1.89x for assembly, and 2.17x for bitcode reading, with 4.7-6.5x lower peak RSS.
+The parser streams tokens through a two-token window instead of retaining the
+whole file; that change alone cut assembly RSS from 26.0 MiB to 14.8 MiB on the
+same corpus. The bitcode writer now shares abbreviation plans through blockinfo
+and writes the mixed corpus 9.8% smaller than C++ LLVM.
 Those are throughput and memory measurements for the migrated M1 surface, not
 a generated-code claim. The bitcode layer now covers function, return,
 parameter, and call-site attributes, including `#N` groups, common
@@ -152,8 +156,10 @@ instructions `invoke`, `landingpad` (legacy `cleanup`/`catch`/`filter`), and
 instructions `catchswitch`, `catchpad`, `cleanuppad`, `catchret`, and
 `cleanupret`, plus `getelementptr` and cast constant expressions, are covered,
 including function-local aggregate constants, cross-function block addresses,
-and forward local element operands. The slice still does not cover metadata,
-other constant expressions, scalable-vector shuffles, or other sync scopes.
+and forward local element operands. Module-level metadata strings, values,
+nodes, distinct nodes, and named metadata round-trip through text and bitcode.
+The slice still does not cover metadata attachments or debug info, other
+constant expressions, or scalable-vector shuffles.
 
 ## Gates and kill criteria
 
