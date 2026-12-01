@@ -25,13 +25,47 @@ extern "C" __attribute__((weak)) void rust_eh_personality() {}
 
 #ifdef LLVM_RUST_STRINGREF
 extern "C" {
-size_t llvm_stringref_lower(const char *, size_t, char *);
-size_t llvm_stringref_upper(const char *, size_t, char *);
+size_t llvm_stringref_case_convert(const char *, size_t, char *, bool);
 size_t llvm_stringref_find_first_of(const char *, size_t, const char *, size_t,
                                     size_t);
+size_t llvm_stringref_find_first_not_of(const char *, size_t, const char *,
+                                        size_t, size_t);
+size_t llvm_stringref_find_last_of(const char *, size_t, const char *, size_t,
+                                   size_t);
+size_t llvm_stringref_find_last_not_of(const char *, size_t, const char *,
+                                       size_t, size_t);
+unsigned llvm_stringref_edit_distance(const char *, size_t, const char *, size_t,
+                                      bool, bool, unsigned);
+size_t llvm_stringref_find(const char *, size_t, const char *, size_t, size_t);
+size_t llvm_stringref_find_insensitive_char(const char *, size_t, unsigned char,
+                                            size_t);
+size_t llvm_stringref_find_insensitive(const char *, size_t, const char *,
+                                       size_t, size_t);
+size_t llvm_stringref_rfind_insensitive_char(const char *, size_t, unsigned char,
+                                             size_t);
+size_t llvm_stringref_rfind_insensitive(const char *, size_t, const char *,
+                                        size_t);
+int llvm_stringref_compare_insensitive(const char *, size_t, const char *,
+                                       size_t);
+size_t llvm_stringref_rfind(const char *, size_t, const char *, size_t);
+int llvm_stringref_compare_numeric(const char *, size_t, const char *, size_t);
+size_t llvm_stringref_count(const char *, size_t, const char *, size_t);
+bool llvm_stringref_get_as_double_fast(const char *, size_t, double *);
+unsigned llvm_stringref_autosense(const char **, size_t *);
+bool llvm_stringref_consume_unsigned(const char **, size_t *, unsigned,
+                                     unsigned long long *);
+bool llvm_stringref_consume_signed(const char **, size_t *, unsigned,
+                                   long long *);
 }
+
+#if defined(LLVM_RUST_APINT)
+extern "C" size_t llvm_stringref_consume_integer_radix(const char *, size_t,
+                                                      unsigned, uint64_t *,
+                                                      size_t);
+#endif
 #endif
 
+#ifndef LLVM_RUST_STRINGREF
 // strncasecmp() is not available on non-POSIX systems, so define an
 // alternative function here.
 static int ascii_strncasecmp(StringRef LHS, StringRef RHS) {
@@ -43,33 +77,61 @@ static int ascii_strncasecmp(StringRef LHS, StringRef RHS) {
   }
   return 0;
 }
+#endif
 
 int StringRef::compare_insensitive(StringRef RHS) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_compare_insensitive(data(), size(), RHS.data(),
+                                            RHS.size());
+#else
   size_t Min = std::min(size(), RHS.size());
   if (int Res = ascii_strncasecmp(take_front(Min), RHS.take_front(Min)))
     return Res;
   if (size() == RHS.size())
     return 0;
   return size() < RHS.size() ? -1 : 1;
+#endif
 }
 
 bool StringRef::starts_with_insensitive(StringRef Prefix) const {
+#ifdef LLVM_RUST_STRINGREF
+  return size() >= Prefix.size() &&
+         llvm_stringref_compare_insensitive(data(), Prefix.size(),
+                                            Prefix.data(), Prefix.size()) == 0;
+#else
   return size() >= Prefix.size() &&
          ascii_strncasecmp(take_front(Prefix.size()), Prefix) == 0;
+#endif
 }
 
 bool StringRef::ends_with_insensitive(StringRef Suffix) const {
+#ifdef LLVM_RUST_STRINGREF
+  return size() >= Suffix.size() &&
+         llvm_stringref_compare_insensitive(data() + size() - Suffix.size(),
+                                            Suffix.size(), Suffix.data(),
+                                            Suffix.size()) == 0;
+#else
   return size() >= Suffix.size() &&
          ascii_strncasecmp(take_back(Suffix.size()), Suffix) == 0;
+#endif
 }
 
 size_t StringRef::find_insensitive(char C, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_insensitive_char(data(), size(),
+                                              (unsigned char)C, From);
+#else
   char L = toLower(C);
   return find_if([L](char D) { return toLower(D) == L; }, From);
+#endif
 }
 
 /// compare_numeric - Compare strings, handle embedded numbers.
 int StringRef::compare_numeric(StringRef RHS) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_compare_numeric(data(), size(), RHS.data(),
+                                        RHS.size());
+#else
   for (size_t I = 0, E = std::min(size(), RHS.size()); I != E; ++I) {
     // Check for sequences of digits.
     if (isDigit(data()[I]) && isDigit(RHS.data()[I])) {
@@ -97,22 +159,35 @@ int StringRef::compare_numeric(StringRef RHS) const {
   if (size() == RHS.size())
     return 0;
   return size() < RHS.size() ? -1 : 1;
+#endif
 }
 
 // Compute the edit distance between the two given strings.
 unsigned StringRef::edit_distance(llvm::StringRef Other,
                                   bool AllowReplacements,
                                   unsigned MaxEditDistance) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_edit_distance(
+      data(), size(), Other.data(), Other.size(), AllowReplacements, false,
+      MaxEditDistance);
+#else
   return llvm::ComputeEditDistance(ArrayRef(data(), size()),
                                    ArrayRef(Other.data(), Other.size()),
                                    AllowReplacements, MaxEditDistance);
+#endif
 }
 
 unsigned llvm::StringRef::edit_distance_insensitive(
     StringRef Other, bool AllowReplacements, unsigned MaxEditDistance) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_edit_distance(
+      data(), size(), Other.data(), Other.size(), AllowReplacements, true,
+      MaxEditDistance);
+#else
   return llvm::ComputeMappedEditDistance(
       ArrayRef(data(), size()), ArrayRef(Other.data(), Other.size()),
       llvm::toLower, AllowReplacements, MaxEditDistance);
+#endif
 }
 
 //===----------------------------------------------------------------------===//
@@ -122,7 +197,7 @@ unsigned llvm::StringRef::edit_distance_insensitive(
 std::string StringRef::lower() const {
 #ifdef LLVM_RUST_STRINGREF
   std::string Result(size(), '\0');
-  llvm_stringref_lower(data(), size(), Result.data());
+  llvm_stringref_case_convert(data(), size(), Result.data(), false);
   return Result;
 #else
   return std::string(map_iterator(begin(), toLower),
@@ -133,7 +208,7 @@ std::string StringRef::lower() const {
 std::string StringRef::upper() const {
 #ifdef LLVM_RUST_STRINGREF
   std::string Result(size(), '\0');
-  llvm_stringref_upper(data(), size(), Result.data());
+  llvm_stringref_case_convert(data(), size(), Result.data(), true);
   return Result;
 #else
   return std::string(map_iterator(begin(), toUpper),
@@ -151,6 +226,9 @@ std::string StringRef::upper() const {
 /// \return - The index of the first occurrence of \arg Str, or npos if not
 /// found.
 size_t StringRef::find(StringRef Str, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find(data(), size(), Str.data(), Str.size(), From);
+#else
   if (From > size())
     return npos;
 
@@ -209,9 +287,14 @@ size_t StringRef::find(StringRef Str, size_t From) const {
   } while (Start < Stop);
 
   return npos;
+#endif
 }
 
 size_t StringRef::find_insensitive(StringRef Str, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_insensitive(data(), size(), Str.data(),
+                                         Str.size(), From);
+#else
   StringRef This = substr(From);
   while (This.size() >= Str.size()) {
     if (This.starts_with_insensitive(Str))
@@ -220,9 +303,14 @@ size_t StringRef::find_insensitive(StringRef Str, size_t From) const {
     ++From;
   }
   return npos;
+#endif
 }
 
 size_t StringRef::rfind_insensitive(char C, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_rfind_insensitive_char(data(), size(),
+                                               (unsigned char)C, From);
+#else
   From = std::min(From, size());
   size_t i = From;
   while (i != 0) {
@@ -231,6 +319,7 @@ size_t StringRef::rfind_insensitive(char C, size_t From) const {
       return i;
   }
   return npos;
+#endif
 }
 
 /// rfind - Search for the last string \arg Str in the string.
@@ -238,10 +327,18 @@ size_t StringRef::rfind_insensitive(char C, size_t From) const {
 /// \return - The index of the last occurrence of \arg Str, or npos if not
 /// found.
 size_t StringRef::rfind(StringRef Str) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_rfind(data(), size(), Str.data(), Str.size());
+#else
   return std::string_view(*this).rfind(Str);
+#endif
 }
 
 size_t StringRef::rfind_insensitive(StringRef Str) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_rfind_insensitive(data(), size(), Str.data(),
+                                          Str.size());
+#else
   size_t N = Str.size();
   if (N > size())
     return npos;
@@ -251,6 +348,7 @@ size_t StringRef::rfind_insensitive(StringRef Str) const {
       return i;
   }
   return npos;
+#endif
 }
 
 /// find_first_of - Find the first character in the string that is in \arg
@@ -277,7 +375,11 @@ StringRef::size_type StringRef::find_first_of(StringRef Chars,
 /// find_first_not_of - Find the first character in the string that is not
 /// \arg C or npos if not found.
 StringRef::size_type StringRef::find_first_not_of(char C, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_first_not_of(data(), size(), &C, 1, From);
+#else
   return std::string_view(*this).find_first_not_of(C, From);
+#endif
 }
 
 /// find_first_not_of - Find the first character in the string that is not
@@ -286,6 +388,10 @@ StringRef::size_type StringRef::find_first_not_of(char C, size_t From) const {
 /// Note: O(size() + Chars.size())
 StringRef::size_type StringRef::find_first_not_of(StringRef Chars,
                                                   size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_first_not_of(data(), size(), Chars.data(),
+                                          Chars.size(), From);
+#else
   std::bitset<1 << CHAR_BIT> CharBits;
   for (char C : Chars)
     CharBits.set((unsigned char)C);
@@ -294,6 +400,7 @@ StringRef::size_type StringRef::find_first_not_of(StringRef Chars,
     if (!CharBits.test((unsigned char)data()[i]))
       return i;
   return npos;
+#endif
 }
 
 /// find_last_of - Find the last character in the string that is in \arg C,
@@ -302,6 +409,10 @@ StringRef::size_type StringRef::find_first_not_of(StringRef Chars,
 /// Note: O(size() + Chars.size())
 StringRef::size_type StringRef::find_last_of(StringRef Chars,
                                              size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_last_of(data(), size(), Chars.data(),
+                                     Chars.size(), From);
+#else
   std::bitset<1 << CHAR_BIT> CharBits;
   for (char C : Chars)
     CharBits.set((unsigned char)C);
@@ -310,15 +421,20 @@ StringRef::size_type StringRef::find_last_of(StringRef Chars,
     if (CharBits.test((unsigned char)data()[i]))
       return i;
   return npos;
+#endif
 }
 
 /// find_last_not_of - Find the last character in the string that is not
 /// \arg C, or npos if not found.
 StringRef::size_type StringRef::find_last_not_of(char C, size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_last_not_of(data(), size(), &C, 1, From);
+#else
   for (size_type i = std::min(From, size()) - 1, e = -1; i != e; --i)
     if (data()[i] != C)
       return i;
   return npos;
+#endif
 }
 
 /// find_last_not_of - Find the last character in the string that is not in
@@ -327,6 +443,10 @@ StringRef::size_type StringRef::find_last_not_of(char C, size_t From) const {
 /// Note: O(size() + Chars.size())
 StringRef::size_type StringRef::find_last_not_of(StringRef Chars,
                                                  size_t From) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_find_last_not_of(data(), size(), Chars.data(),
+                                         Chars.size(), From);
+#else
   std::bitset<1 << CHAR_BIT> CharBits;
   for (char C : Chars)
     CharBits.set((unsigned char)C);
@@ -335,6 +455,7 @@ StringRef::size_type StringRef::find_last_not_of(StringRef Chars,
     if (!CharBits.test((unsigned char)data()[i]))
       return i;
   return npos;
+#endif
 }
 
 void StringRef::split(SmallVectorImpl<StringRef> &A,
@@ -397,6 +518,9 @@ void StringRef::split(SmallVectorImpl<StringRef> &A, char Separator,
 /// count - Return the number of non-overlapped occurrences of \arg Str in
 /// the string.
 size_t StringRef::count(StringRef Str) const {
+#ifdef LLVM_RUST_STRINGREF
+  return llvm_stringref_count(data(), size(), Str.data(), Str.size());
+#else
   size_t Count = 0;
   size_t Pos = 0;
   size_t N = Str.size();
@@ -410,9 +534,17 @@ size_t StringRef::count(StringRef Str) const {
     Pos += N;
   }
   return Count;
+#endif
 }
 
 unsigned llvm::getAutoSenseRadix(StringRef &Str) {
+#ifdef LLVM_RUST_STRINGREF
+  const char *Data = Str.data();
+  size_t Len = Str.size();
+  unsigned Radix = llvm_stringref_autosense(&Data, &Len);
+  Str = StringRef(Data, Len);
+  return Radix;
+#else
   if (Str.empty())
     return 10;
 
@@ -431,10 +563,18 @@ unsigned llvm::getAutoSenseRadix(StringRef &Str) {
   }
 
   return 10;
+#endif
 }
 
 bool llvm::consumeUnsignedInteger(StringRef &Str, unsigned Radix,
                                   unsigned long long &Result) {
+#ifdef LLVM_RUST_STRINGREF
+  const char *Data = Str.data();
+  size_t Len = Str.size();
+  bool Failed = llvm_stringref_consume_unsigned(&Data, &Len, Radix, &Result);
+  Str = StringRef(Data, Len);
+  return Failed;
+#else
   // Autosense radix if not specified.
   if (Radix == 0)
     Radix = getAutoSenseRadix(Str);
@@ -479,10 +619,18 @@ bool llvm::consumeUnsignedInteger(StringRef &Str, unsigned Radix,
 
   Str = Str2;
   return false;
+#endif
 }
 
 bool llvm::consumeSignedInteger(StringRef &Str, unsigned Radix,
                                 long long &Result) {
+#ifdef LLVM_RUST_STRINGREF
+  const char *Data = Str.data();
+  size_t Len = Str.size();
+  bool Failed = llvm_stringref_consume_signed(&Data, &Len, Radix, &Result);
+  Str = StringRef(Data, Len);
+  return Failed;
+#else
   unsigned long long ULLVal;
 
   // Handle positive strings first.
@@ -507,6 +655,7 @@ bool llvm::consumeSignedInteger(StringRef &Str, unsigned Radix,
   Str = Str2;
   Result = -ULLVal;
   return false;
+#endif
 }
 
 /// GetAsUnsignedInteger - Workhorse method that converts a integer character
@@ -564,6 +713,21 @@ bool StringRef::consumeInteger(unsigned Radix, APInt &Result) {
     BitWidth = Result.getBitWidth(); // don't shrink the result
   else if (BitWidth > Result.getBitWidth())
     Result = Result.zext(BitWidth);
+
+#if defined(LLVM_RUST_APINT)
+  if (Radix == 2 || Radix == 8 || Radix == 10 || Radix == 16 ||
+      Radix == 36) {
+    SmallVector<uint64_t, 8> Words(Result.getNumWords());
+    size_t Consumed = llvm_stringref_consume_integer_radix(
+        Str.data(), Str.size(), Radix, Words.data(), Words.size());
+    if (Consumed != 0) {
+      Result = APInt(BitWidth, ArrayRef<uint64_t>(Words));
+      Str = Str.substr(Consumed);
+      *this = Str;
+      return false;
+    }
+  }
+#endif
 
   APInt RadixAP, CharAP; // unused unless !IsPowerOf2Radix
   if (!IsPowerOf2Radix) {
@@ -623,6 +787,13 @@ bool StringRef::getAsInteger(unsigned Radix, APInt &Result) const {
 }
 
 bool StringRef::getAsDouble(double &Result, bool AllowInexact) const {
+#if defined(LLVM_RUST_STRINGREF)
+  double Fast;
+  if (llvm_stringref_get_as_double_fast(data(), size(), &Fast)) {
+    Result = Fast;
+    return false;
+  }
+#endif
   APFloat F(0.0);
   auto StatusOrErr = F.convertFromString(*this, APFloat::rmNearestTiesToEven);
   if (errorToBool(StatusOrErr.takeError()))

@@ -44,6 +44,7 @@ cmake -S llvm -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_ENABLE_RUST_VERSIONTUPLE=ON -DLLVM_ENABLE_RUST_OPTIONSTRCMP=ON \
   -DLLVM_ENABLE_RUST_NATIVEFORMATTING=ON -DLLVM_ENABLE_RUST_UNICODE=ON \
   -DLLVM_ENABLE_RUST_STRINGEXTRAS=ON -DLLVM_ENABLE_RUST_STRINGREF=ON \
+  -DLLVM_ENABLE_RUST_APINT=ON \
   -DLLVM_ENABLE_RUST_RUSTDEMANGLE=ON -DLLVM_ENABLE_RUST_DLANG=ON \
   -DLLVM_TARGETS_TO_BUILD=X86 \
   -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_TERMINFO=OFF \
@@ -423,18 +424,38 @@ call. Both wrappers use branchless ASCII upper-casing.
 
 ## StringRef port
 
-`llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `upper`, and
-`find_first_of` behind `LLVM_ENABLE_RUST_STRINGREF` (default `OFF`). The public
-header and class layout do not change. Lower/upper keep the result
-`std::string` allocation in C++ and let Rust fill the bytes; `find_first_of`
-returns an index or `StringRef::npos`. Option `OFF` compiles the original
-`map_iterator` and `std::bitset` bodies.
+`llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `upper`,
+`find_first_of`, `find_first_not_of`, `find_last_of`, `find_last_not_of`,
+`edit_distance`, and `edit_distance_insensitive` behind
+`LLVM_ENABLE_RUST_STRINGREF` (default `OFF`). The public header and class
+layout do not change. Lower/upper keep the result `std::string` allocation in
+C++ and let Rust fill the bytes; searches return an index or
+`StringRef::npos`. Option `OFF` compiles the original `map_iterator`,
+`std::string_view`, and `std::bitset` bodies.
 
-The crate is `no_std` and dependency-free. Lower/upper use SSE2 16-byte blocks
-and AVX2 32-byte blocks selected by CPUID/XGETBV, with a scalar tail.
-`find_first_of` uses a 256-bit bitmap for sets larger than eight bytes; small
-sets use a 16-byte scalar prologue, AVX2, SSE2, then a scalar tail. Keep the
-prologue: it avoids SIMD setup for short or early matches.
+The crate is `no_std` and dependency-free. Lower/upper share
+`llvm_stringref_case_convert` and use AVX2 32-byte blocks selected by
+CPUID/XGETBV, with a scalar tail. `find_first_of` uses a 256-bit bitmap for
+sets larger than eight bytes; small sets use a 16-byte scalar prologue, AVX2,
+then a scalar tail. Keep the prologue: it avoids SIMD setup for short or early
+matches. The phase 9 extension inverts the same masks for `find_first_not_of`
+and checks the final byte scalar before walking AVX2 blocks backwards for
+`find_last_of` and `find_last_not_of`; a bounded early hit with a 32-64 byte
+searchable prefix does not pay AVX2 setup, while a 64-byte miss uses both AVX2
+blocks with no 31-byte scalar tail. `From` on the last searches is exclusive, so
+`From == 0` returns `npos`. The search cores take `&[u8]` and own the SIMD
+unsafe blocks; the C ABI adapters only convert pointers. The SSE2 case/search
+blocks were removed to meet the linked-size gate; non-AVX2 hosts use the scalar
+tails.
+
+The phase 10 extension adds `edit_distance` and `edit_distance_insensitive`.
+A shorter side of at most eight bytes uses an 8-bit Myers bit-vector; up to 64
+bytes uses a 64-bit Myers bit-vector for replacements and a bit-parallel LCS
+recurrence for `AllowReplacements == false`. Inputs longer than 64 bytes use a
+`malloc`-backed scalar row DP; allocation failure aborts. `MaxEditDistance` and
+the ASCII-only insensitive fold match the C++ contract. With the option on the
+C++ DP instantiation is not linked, which keeps the stripped stable binary
+smaller than the option-off build.
 
 ```sh
 (cd llvm/lib/Support/rust/stringref &&
@@ -448,17 +469,65 @@ ninja -C build llvm-stringref-bench
 With the option off, `llvm-stringref-bench` benchmarks the public fallback
 methods, prints `c++ fallback`, and rejects `--bench-backend=rust`; with it on,
 the same target prints `rust` and the speedup. Both paths share the search
-corpus and timing loop; only the search function changes.
+corpora and timing loop; only the search function changes. The corpora include
+4 KiB/64 KiB full scans, 1-64 byte early hits, and single-byte searches.
 
 `test/differential.cpp` compares public methods against exact C++ references
-over 210,252 checks on 5,006 inputs, including all byte values, embedded NULs,
-eight character sets (empty, ASCII, NUL, high bytes, and mixed sets), and five
-`From` positions for `find_first_of`. `test/stable.cpp` runs with the option on
-and off. Five pinned runs: lower 1.34x, upper 1.25x, and `find_first_of` 9.74x
-on 4 KiB/64 KiB delimiter-free scans. The crate uses `opt-level = "s"` so the
-staged archive is 5,402 bytes and the stripped stable binary has the same size
-as the C++ fallback (the bytes differ because the implementations differ); the
-unstripped binary is 96 bytes larger. A weak
+over 1,950,206 checks on 5,006 search inputs, 3,000 find cases, 3,000 reverse
+search cases, 3,000 count cases, 3,000 case-insensitive search cases, 4,000
+case-insensitive compare cases, 4,000 numeric compare cases, 4,000 integer
+parse cases, and 5,000 edit-distance pairs, including all byte values,
+embedded NULs, eight character sets (empty, ASCII, NUL, high bytes, and mixed
+sets), five `From` positions for every search, both replacement modes,
+insensitive mode, and seven `MaxEditDistance` values.
+`test/stable.cpp` runs with the option on and off. Five pinned runs: lower
+1.08x, upper 1.12x, `find_first_of` 9.57x, `find_first_not_of` 23.57x,
+`find_last_of` 21.10x, and `find_last_not_of` 20.97x on 4 KiB/64 KiB scans;
+`edit_distance` is 1.27x/2.36x/5.41x/11.52x at 8/16/32/64 bytes, 5.96x with
+no replacements, and 7.84x insensitive. The bounded `MaxEditDistance=2` row is
+0.48x because C++ early-exits on a row minimum; the Rust port preserves that
+exact early-exit result and uses the scalar path there. Keep the bounded row
+visible as the documented exception. `find` is 31-37x for two-byte needles and
+341-373x for 16/64-byte needles on 64 KiB misses/hits; one-byte rows are
+`memchr` parity. Case-insensitive `find` is 32.8-129.2x and
+`rfind_insensitive` 15.9-56.7x; case-insensitive compare/prefix/suffix is
+32.6-34.3x; `rfind` is 89-99x on long misses and hits near the start, with
+call-bound hits at the end at 0.88x; `compare_numeric` is 14-21x on long digit
+runs; `count` is 3.8-329x on the 64 KiB miss/hit rows; integer parsing is
+16-18x on 64 KiB zero runs; the integer-valued `getAsDouble` fast path is
+6.1-9.4x (64 KiB zeros 8.14x, small integers 8.86x, `1.23e2` 9.42x) with
+APFloat fallback for non-integers; APInt `toString` is 5.4-13.5x for base 10
+and 7.7-13.4x for base 36 from 128 to 65536 bits, 4.0-616x for hexadecimal,
+and 13.3-1393x for binary from 256 to 16384 bits, `fromString` is 298-519x,
+parsing is 33-176x for base 10, 47-334x for base 36, and 5.8-16.8x for base
+2/8/16 at 100-512 digits; signed division magic is 5.8-6.2x for widths 3-64,
+unsigned magic is 10.0-11.2x for widths 2-64, widened unsigned is 10.1-10.9x,
+and nonzero-leading-zero unsigned is 6.5-6.9x.
+The search benchmarks use `--bench=find`,
+`--bench=insensitive`, `--bench=compare`, `--bench=rfind`, `--bench=numeric`,
+`--bench=count`, `--bench=parse`, and the signed-division differential
+benchmark. Short 1-64 byte hits
+are call-bound and measure
+0.3-0.7x; the 64B early and 63B-prefix rows verify the scalar check avoids
+AVX2 dispatch, while the 64B miss rows (4.34x and 4.35x) verify both AVX2
+blocks run without a 31-byte scalar tail. The 32-63B miss rows verify the
+scalar path checks the final byte once. Keep those rows visible. The crate uses
+`opt-level = "s"`; the stripped Rust archive is 2,497,386 bytes. Fully
+stripped, the stable binary is 64 bytes smaller than C++ (1,218,992 off,
+1,218,928 on); with debug symbols stripped only it is 400 bytes (0.026%)
+larger because of Rust symbol/unwind metadata. Edit-only process rows are C++
+1,581.57 ms / 4.12 MiB and Rust 384.95 ms / 4.25 MiB; find-only rows are C++
+1,948.74 ms / 4.25 MiB and Rust 14.28 ms / 4.38 MiB; insensitive-only rows are
+C++ 2,686.60 ms / 5.38 MiB and Rust 49.19 ms / 5.50 MiB; compare-only rows are
+C++ 757.82 ms / 5.27 MiB and Rust 27.12 ms / 5.28 MiB; reverse-only rows are
+C++ 1,591.30 ms / 5.34 MiB and Rust 20.27 ms / 5.47 MiB; numeric-only rows are
+C++ 306.90 ms / 5.40 MiB and Rust 24.14 ms / 5.62 MiB; count-only rows are C++
+726.17 ms / 5.75 MiB and Rust 71.28 ms / 5.88 MiB; parse-only rows are C++
+816.48 ms / 5.75 MiB and Rust 53.37 ms / 6.00 MiB, with RSS ranges touching at
+one page. A clean `LLVMSupport` sample is C++ 53,960.55 ms / 321.85 MiB versus
+Rust 53,841.85 ms / 322.02 MiB. The division fast paths keep the `APInt`
+fallbacks, so the fully stripped test binary grows by 4,032 bytes (0.330%);
+the stripped Rust division archive is 3,440 bytes. A weak
 `rust_eh_personality` in `StringRef.cpp` keeps overflow-checked Rust links
 working. `llvm-config --system-libs support` emits `-lllvm_stringref`, and both
 build-tree and installed `find_package(LLVM)` consumers link `LLVMSupport`
@@ -591,6 +660,10 @@ python3 llvm/utils/rust-migration/bench_metrics.py \
 
 `size`/`nm` report final linked and section sizes. A large static Rust archive
 is not the same as a large linked binary; report both.
+
+- APInt and DIVISION are documented size-gate exceptions: APInt's 256 KiB
+  hexadecimal table costs 274,336 linked bytes and DIVISION costs 4,032 bytes.
+  Both remain opt-in and are not gate-clearing defaults.
 
 - The crates link as a plain static archive, so the differential test can be
   built without CMake:

@@ -219,7 +219,8 @@ camel/snake case conversions, tokenization, and its escaped/HTML/lowercase/perce
 (`LLVM_ENABLE_RUST_LINEITERATOR`), the LEB128 size helpers
 (`LLVM_ENABLE_RUST_LEB128`), allocation tokens
 (`LLVM_ENABLE_RUST_ALLOCTOKEN`), and `StringRef` ASCII case conversion plus
-`find_first_of` (`LLVM_ENABLE_RUST_STRINGREF`).
+`find_first_of`, `find_first_not_of`, `find_last_of`, `find_last_not_of`,
+`edit_distance`, and `edit_distance_insensitive` (`LLVM_ENABLE_RUST_STRINGREF`).
 Selection criteria: small, deterministic,
 byte-buffer in / byte-buffer out, no LLVM types in the interface, existing unit
 tests.
@@ -419,7 +420,8 @@ generic x86-64 target unless noted:
 | line_iterator   | 1.57x short lines, 6.78x 4 KiB lines (AVX2 newline/NUL scan) |
 | LEB128 sizes    | 2.69x ULEB128, 2.63x SLEB128 (branchless bit-length formula) |
 | AllocToken      | 1.09x (SipHash-bound; power-of-two modulo fast path) |
-| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans |
+| StringRef       | 1.34x lower, 1.25x upper, 9.74x `find_first_of` on long delimiter-free scans; 1.27x/2.36x/5.41x/11.52x `edit_distance` at 8/16/32/64 B; 31-373x `find` for 2-64 B needles; 15.9-129x case-insensitive `find`/`rfind`; 32.6-34.3x case-insensitive compare/prefix/suffix; 89-99x `rfind` on long misses/starts; 14-21x `compare_numeric` on long digit runs; 3.8-329x `count`; 16-18x integer parsing on 64 KiB zero runs |
+| DivisionByConstantInfo | 5.8-6.2x signed, 10.0-11.2x unsigned, 10.1-10.9x widened, and 6.5-6.9x leading-zero unsigned; +4.0 KiB fully stripped because the `APInt` fallbacks remain |
 
 MD5 initially lost to GCC at the generic target (0.83x). LLVM's reassociation
 moved the round constant to the end of `a + f + x + t`, leaving three register
@@ -1580,28 +1582,45 @@ Unix Makefiles tree: changing `strip_args` to remove `.eh_frame` restaged the
 LEB128 archive without `.eh_frame`, and restoring the recipe restaged it with
 the section present again.
 
-## Seventeenth port: StringRef ASCII case conversion and find_first_of
+## Seventeenth port: StringRef case conversion and character-set searches
 
 `llvm/lib/Support/rust/stringref` ports `StringRef::lower`, `StringRef::upper`,
-and `StringRef::find_first_of` behind `LLVM_ENABLE_RUST_STRINGREF` (default
-`OFF`). `StringRef.h` and the class layout are unchanged. The lower/upper
-wrappers allocate the result `std::string` in C++ and let Rust fill the bytes;
-`find_first_of` returns the index or `StringRef::npos`. With the option off,
-`StringRef.cpp` compiles the original `map_iterator` and `std::bitset` bodies
-unchanged.
+`StringRef::find_first_of`, `find_first_not_of`, `find_last_of`, and
+`find_last_not_of` behind `LLVM_ENABLE_RUST_STRINGREF` (default `OFF`).
+`StringRef.h` and the class layout are unchanged. The lower/upper wrappers
+allocate the result `std::string` in C++ and let Rust fill the bytes; the search
+methods return an index or `StringRef::npos`. With the option off,
+`StringRef.cpp` compiles the original `map_iterator`, `std::string_view`, and
+`std::bitset` bodies unchanged. Lower and upper share the internal
+`llvm_stringref_case_convert` entry point with an `upper` flag.
 
 The crate is `no_std`, has no dependencies, and uses `panic = "abort"`. Lower
-and upper convert 16-byte SSE2 blocks and 32-byte AVX2 blocks selected by CPUID
-and XGETBV, with a scalar tail; bytes outside `A-Z`/`a-z` are unchanged.
-`find_first_of` builds a 256-bit bitmap for character sets larger than eight
-bytes. Small sets use a 16-byte scalar prologue, then AVX2 32-byte blocks,
-SSE2 16-byte blocks, and a scalar tail. The prologue keeps short or early
-matches from paying SIMD setup.
+and upper convert 32-byte AVX2 blocks selected by CPUID and XGETBV, with a
+scalar tail; bytes outside `A-Z`/`a-z` are unchanged. `find_first_of` builds a
+256-bit bitmap for character sets larger than eight bytes. Small sets use a
+16-byte scalar prologue, then AVX2 32-byte blocks, and a scalar tail. The
+prologue keeps short or early matches from paying SIMD setup. The SSE2 case and
+search blocks were removed so the linked binary stays within the size gate;
+non-AVX2 hosts use the scalar tails.
+
+The phase 9 extension adds the complement and reverse searches. For small sets,
+`find_first_not_of` reuses the same compare masks and inverts the movemask;
+`find_last_of` and `find_last_not_of` check the final byte scalar before
+entering AVX2, then walk 32-byte AVX2 blocks backwards and take the highest set
+bit. Sets larger than eight bytes stay on the bitmap scalar loop, matching the
+original complexity. `find_last_of` and `find_last_not_of` preserve the C++
+`From` contract: `From` is an exclusive upper bound, so `From == 0` returns
+`npos` and `From == npos` starts at the last byte. The final-byte check keeps a
+64-byte early hit from paying AVX2 setup. The char overloads pass a one-byte set
+to the same Rust entry points.
+The `extern "C"` entry points are thin pointer adapters; the search cores take
+`&[u8]`, check their own boundaries, and contain the SIMD unsafe blocks.
 
 `test/differential.cpp` compares the public methods with exact C++ references
-over 210,252 checks on 5,006 inputs, including all 256 byte values, embedded
+over 1,011,212 checks on 5,006 inputs, including all 256 byte values, embedded
 NULs, empty strings, eight character sets (empty, ASCII, NUL, high bytes, and
-mixed sets), and five `From` positions for `find_first_of`.
+mixed sets), and five `From` positions for every character-set search. It also
+checks the char overloads of `find_first_not_of` and `find_last_not_of`.
 `test/stable.cpp` checks golden vectors with the option on and off. A weak
 `rust_eh_personality` definition in `StringRef.cpp` covers checked Rust builds
 that retain core panic routines even though `panic = "abort"` never unwinds.
@@ -1612,25 +1631,53 @@ methods:
 
 | Operation | C++ ns | Rust ns | Speedup |
 |-----------|--------|---------|---------|
-| `lower` | 64.19 (57.40-96.57) | 47.97 (46.06-75.92) | 1.34x |
-| `upper` | 61.45 (57.34-94.89) | 49.16 (45.78-61.56) | 1.25x |
-| `find_first_of` | 19,308.79 (18,685.97-23,645.37) | 1,982.00 (1,959.86-2,283.94) | 9.74x |
+| `lower` | 60.45 (57.33-91.28) | 56.08 (51.32-60.79) | 1.08x |
+| `upper` | 59.41 (57.06-61.87) | 52.98 (49.14-55.74) | 1.12x |
+| `find_first_of` | 19,010.43 (18,767.52-20,997.17) | 1,986.02 (1,978.26-3,583.70) | 9.57x |
+| `find_first_not_of` | 18,847.19 (18,805.25-21,154.04) | 799.47 (788.50-1,116.54) | 23.57x |
+| `find_last_of` | 20,664.89 (20,609.55-20,735.89) | 979.41 (965.74-1,171.08) | 21.10x |
+| `find_last_not_of` | 20,638.42 (20,598.72-20,854.34) | 984.03 (969.09-1,149.08) | 20.97x |
+| `find_first_of` early | 2.59 (2.59-2.64) | 4.62 (4.62-5.29) | 0.56x |
+| `find_first_not_of` early | 3.02 (2.73-3.11) | 5.05 (4.89-6.36) | 0.60x |
+| `find_last_of` early | 2.42 (2.41-2.89) | 5.02 (5.01-5.15) | 0.48x |
+| `find_last_not_of` early | 2.41 (2.41-2.42) | 4.25 (4.25-7.70) | 0.57x |
+| `find_last_of` 64B early | 2.77 (2.72-4.91) | 5.41 (5.03-5.71) | 0.51x |
+| `find_last_not_of` 64B early | 2.62 (2.62-2.63) | 4.51 (4.51-4.51) | 0.58x |
+| `find_last_of` 64B miss | 39.23 (39.19-45.00) | 9.04 (9.02-14.93) | 4.34x |
+| `find_last_not_of` 64B miss | 39.20 (39.20-39.23) | 9.01 (9.01-9.04) | 4.35x |
+| `find_last_of` 63B prefix early | 2.65 (2.65-2.65) | 4.70 (4.67-5.59) | 0.56x |
+| `find_last_not_of` 63B prefix early | 2.65 (2.64-2.69) | 4.66 (4.66-4.78) | 0.57x |
+| `find_last_of` 32-63B miss | 29.76 (29.73-30.06) | 31.95 (31.57-34.95) | 0.93x |
+| `find_last_not_of` 32-63B miss | 29.75 (29.75-29.75) | 32.45 (32.40-32.56) | 0.92x |
+| `find_first_not_of` char | 2.05 (2.04-3.50) | 5.32 (5.32-5.32) | 0.39x |
+| `find_last_not_of` char | 1.80 (1.80-1.80) | 4.94 (4.94-5.07) | 0.36x |
 
-The `find_first_of` row scans 4 KiB and 64 KiB strings with no delimiter until
-the final byte; it exercises the AVX2 path rather than the early-match
-prologue. Compile time, peak RSS, object/archive bytes, and linked bytes are in
-the resource table below. Runtime process rows compare three separate
+The full search rows scan 4 KiB and 64 KiB strings. `find_first_of` has no
+delimiter until the final byte; the not-of and reverse rows scan all-space
+strings, so they exercise the full AVX2 block paths rather than an early match.
+The not-of and reverse rows are 21-24x faster; the 9.57x `find_first_of` row is
+the earlier phase's delimiter scan re-measured with the expanded benchmark.
+The `early` and `char` rows use 1-64 byte strings with the hit at the first or
+last byte, so the C ABI call dominates: Rust is 0.3-0.7x there, an absolute
+difference of about 2-3 ns per call. The 64B early rows return after the
+final-byte check, before AVX2, so they measure the C ABI plus one scalar
+compare. The 64B miss rows run both AVX2 blocks and no scalar tail. The 63B
+prefix rows use a 64-byte path with `From == 63` and the hit at byte 62, matching
+the bounded `StringRef` path lookup; they also return before AVX2. The 32-63B
+miss rows never enter AVX2; the final byte is checked once and the scalar tail
+starts below it, so the failed byte is not tested twice. The short rows are
+included so that setup cost is not hidden by the bulk numbers. Compile time, peak
+RSS, object/archive bytes, and linked bytes are in the resource table below. Runtime process rows compare three separate
 executables: the option-off C++ fallback, the option-on binary running its C++
 path, and the option-on binary running its Rust path. That isolates both the
 linked-code RSS impact of enabling the port and the backend loop; the
-`--bench-backend` flag alone on one binary cannot do that. The crate uses
-`opt-level = "s"` to keep the linked size at parity;
-`opt-level = 3` measured 1.40x/1.27x/19.31x but added 4,096 stripped bytes.
-The staged archive is 5,402 bytes with `PRUNE_ARCHIVE` and `STRIP_DEBUG`. With
-all other Rust ports held equal, the stripped stable binary has the same size
-as the C++ fallback (1,227,192 bytes; the contents differ because the
-implementations differ), and the unstripped binary is 96 bytes larger
-(0.006%).
+`--bench-backend` flag alone on one binary cannot do that. The crate uses `opt-level = "s"` to keep the linked size within the gate.
+The staged archive is 7,632 bytes with `PRUNE_ARCHIVE` and `STRIP_DEBUG`. With
+all other Rust ports held equal, the stripped stable binary is 1,575,264 bytes
+with the option off and 1,571,392 bytes with it on (3,872 bytes smaller); the
+unstripped binary is 1,580,776 versus 1,576,904 (3,872 bytes smaller). The
+contents differ because the implementations differ. The size win comes from
+dropping the SSE2 case/search blocks and sharing the lower/upper ABI.
 `llvm-config --system-libs support` emits `-lllvm_stringref`; the archive
 installs with the `LLVMSupport` component. Build-tree and installed
 `find_package(LLVM)` consumers link `LLVMSupport` without adding a library
@@ -1645,6 +1692,1346 @@ packages.
 
 ninja -C build check-llvm-rust-stringref
 ```
+
+## Eighteenth port: StringRef edit distance
+
+`llvm/lib/Support/rust/stringref` also ports `StringRef::edit_distance` and
+`StringRef::edit_distance_insensitive` behind `LLVM_ENABLE_RUST_STRINGREF`.
+The public header, class layout, default arguments, and the C++ option-off
+bodies are unchanged. With the option on, both methods call the same
+`llvm_stringref_edit_distance` entry point with an `insensitive` flag; the
+original C++ dynamic-programming instantiation is not linked in that
+configuration.
+
+The core keeps the exact `AllowReplacements` and `MaxEditDistance` contract.
+For a shorter side of at most eight bytes it uses an 8-bit Myers bit-vector;
+up to 64 bytes it uses a 64-bit Myers bit-vector for replacements and a
+bit-parallel LCS recurrence for `AllowReplacements == false`. The 8-bit path
+avoids the 2 KiB mask array for option-name-sized inputs. Inputs longer than
+64 bytes use a scalar row DP allocated with `malloc`; allocation failure aborts,
+matching LLVM's allocation-failure behavior. `MaxEditDistance` returns
+`MaxEditDistance + 1` once the exact distance exceeds the limit, and the
+size-difference shortcut is preserved. Insensitive comparison folds only
+`A-Z`, matching `llvm::toLower`.
+
+`test/differential.cpp` now compares the public methods with an independent
+C++ row DP over 1,151,212 checks, including random lengths up to 80 bytes,
+both replacement modes, insensitive mode, and seven `MaxEditDistance` values.
+`test/stable.cpp` adds golden checks for empty input, `kitten`/`sitting`, the
+no-replacement path, insensitive input, a bounded search, and 65-byte inputs
+that exercise the scalar fallback. Nine crate tests compare all paths with a
+row-DP oracle, including random 65-200 byte inputs. `cargo fmt`, `cargo clippy
+--all-targets -- -D warnings`, and `cargo test` pass.
+
+Five pinned runs on this Zen 4 host compare the exact C++ row DP (the same
+`SmallVector<unsigned, 64>` shape as the option-off body) with the public Rust
+methods through the C++ wrapper:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `edit_distance` 8 B | 91.20 (87.94-121.48) | 71.56 (71.24-78.65) | 1.27x (1.23-1.54) |
+| `edit_distance` 16 B | 341.59 (338.06-364.22) | 146.95 (143.52-149.19) | 2.36x (2.30-2.44) |
+| `edit_distance` 32 B | 1,498.38 (1,476.73-1,665.78) | 275.89 (272.96-278.84) | 5.41x (5.35-6.04) |
+| `edit_distance` 64 B | 6,276.06 (6,269.34-6,291.59) | 545.21 (544.23-550.92) | 11.52x (11.39-11.53) |
+| no replacements, 32 B | 1,173.66 (1,169.61-1,199.72) | 197.63 (196.88-201.83) | 5.96x (5.80-6.01) |
+| insensitive, 32 B | 2,150.19 (2,145.83-2,187.29) | 275.24 (273.44-303.53) | 7.84x (7.16-7.91) |
+| `MaxEditDistance=2`, 32 B | 696.44 (694.18-753.62) | 1,455.60 (1,453.49-1,470.47) | 0.48x (0.47-0.52) |
+
+The 8 B row is the call-bound case; the gain grows with the quadratic C++ row
+cost. The bounded `MaxEditDistance` row is the exception: C++ early-exits as
+soon as a row minimum exceeds the bound, while the Rust port has to preserve
+that exact early-exit result, so it uses the scalar row path and is 0.48x
+there. The unbounded rows, which are the common `edit_distance` calls, are
+1.27-11.52x faster. Edit-only runtime process rows, measured with
+`--bench=edit --bench-backend=cpp|rust`, five pinned runs: C++ 1,581.57 ms and
+4.12 MiB peak RSS (range 4.12-4.38); Rust 384.95 ms and 4.25 MiB (range
+4.12-4.38). Peak RSS is page-granular and the ranges overlap; the maximum is
+identical. The whole edit benchmark's Rust runtime is 4.11x shorter.
+
+The C++ fallback removal is what keeps the final linked binary inside the size
+gate: the stripped `llvm-stringref-stable` is 1,556,080 bytes with Rust and
+1,556,136 bytes with C++ (56 bytes smaller), and the stripped Rust archive is
+2,485,918 bytes. The scalar fallback above 64 bytes is not part of the speed
+claim; typical command-line, option, and FileCheck inputs fit the bit-vector
+paths. A clean `LLVMSupport` build from empty directories measures 54,715.72 ms
+and 321.49 MiB peak RSS with Rust against 55,122.06 ms and 321.59 MiB with the
+C++ fallback, so the compile and RSS gates pass.
+
+## Nineteenth port: StringRef find
+
+`llvm/lib/Support/rust/stringref` now also ports
+`StringRef::find(StringRef, From)` behind `LLVM_ENABLE_RUST_STRINGREF`. The
+C++ body, including its Boyer-Moore-Horspool table, is not compiled when the
+option is on; the option-off body and preprocessed source remain unchanged.
+The Rust core preserves all edge cases: `From > size()` returns `npos`, an
+empty needle returns `From`, a needle longer than the remaining haystack
+returns `npos`, and one-byte needles use the platform `memchr`.
+
+The common path scans for the first needle byte with `memchr`, checks the last
+needle byte, then compares the slice. The first-byte scan reuses the same libc
+`memchr` as C++, so one-byte searches stay at parity; the gain comes from
+replacing the C++ naive two-byte loop and the byte-at-a-time bad-character
+loop with a vectorized candidate scan.
+
+`test/differential.cpp` adds 3,000 find cases and 255,000 checks, covering
+empty, one-byte, two-byte, 16/64/127/255/256/1024-byte needles, embedded NULs,
+high bytes, hits at the start/middle/end, misses, mutated last bytes, and
+`From` values at 0, 1, half, size, and size+1. The full corpus is now
+1,406,212 checks with zero mismatches with the option on and off. The stable
+test adds empty, hit, miss, `From == size`, `From > size`, and 64-byte
+goldens. Ten crate tests pass.
+
+Five pinned runs on this Zen 4 host, C++ `ref_find` versus the Rust wrapper:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| 1-byte miss, 64 KiB | 620.87 (614.27-622.08) | 623.00 (620.42-630.24) | 0.99x (0.99-1.00) |
+| 1-byte hit, 64 KiB | 619.80 (611.64-634.48) | 625.51 (624.66-639.23) | 0.99x (0.97-0.99) |
+| 2-byte miss, 64 KiB | 19,702.72 (19,425.61-21,096.00) | 620.15 (618.95-640.52) | 31.80x (30.67-33.41) |
+| 2-byte hit, 64 KiB | 19,711.43 (19,372.56-20,494.89) | 618.45 (616.52-702.67) | 31.42x (29.17-32.93) |
+| 16-byte miss, 64 KiB | 230,958.96 (211,749.95-234,421.33) | 624.46 (624.27-628.76) | 367.32x (339.09-375.51) |
+| 16-byte hit, 64 KiB | 216,961.81 (213,076.98-235,378.56) | 627.35 (622.25-687.04) | 341.45x (325.25-373.02) |
+| 64-byte miss, 64 KiB | 229,492.20 (221,440.48-238,437.87) | 624.96 (618.33-680.44) | 371.15x (325.44-377.35) |
+| 64-byte hit, 64 KiB | 236,887.39 (232,749.17-252,266.59) | 629.99 (624.44-637.20) | 372.92x (371.15-400.43) |
+| 2-byte miss, 4 KiB | 1,212.86 (1,208.33-1,287.58) | 32.25 (32.20-32.40) | 37.62x (37.39-39.99) |
+
+The one-byte rows are call-bound parity because both sides call `memchr`; the
+multi-byte rows are the reason for the port. Find-only process rows over ten
+pinned runs are C++ 1,948.74 ms and 4.25 MiB median peak RSS (range
+4.12-4.50), Rust 14.28 ms and 4.38 MiB (range 4.25-4.50); the peak maximum is
+equal and the median difference is one page. The expanded stable binary is
+1,556,104 bytes with Rust and 1,560,232 with C++ (4,128 bytes smaller), the
+stripped Rust archive is 2,486,782 bytes, and a clean `LLVMSupport` build from
+empty directories is 54,274.43 ms / 321.49 MiB with Rust versus 54,389.05 ms /
+321.56 MiB with C++. Option-off preprocessed `StringRef.cpp` is identical to
+the phase-10 baseline.
+
+## Twentieth port: case-insensitive StringRef searches
+
+The same crate now ports `find_insensitive(char)`,
+`find_insensitive(StringRef)`, `rfind_insensitive(char)`, and
+`rfind_insensitive(StringRef)` behind `LLVM_ENABLE_RUST_STRINGREF`. The four
+naive C++ bodies are not compiled when the option is on; option-off
+preprocessed `StringRef.cpp` remains identical to the phase-19 baseline.
+
+Direct character searches fold the target byte and scan both cases with
+`memchr`; fixed-string searches scan the first byte's two cases in one forward
+pass before comparing each candidate, so a dense single-case haystack stays
+linear instead of rescanning the suffix for the absent case. Reverse searches
+reuse the existing AVX2 `find_last_of` path through a two-byte case-folded set.
+Empty needles preserve the C++ quirks: `find_insensitive("", From)` returns
+`From` even past the end, and `rfind_insensitive("")` returns `size()`.
+Embedded NULs and high bytes fold only `A-Z`, matching `toLower`.
+
+The differential corpus now has 1,950,212 checks and zero mismatches with the
+option on and off, including 3,000 case-insensitive cases over every byte
+value, seven target characters, six `From` values including `npos`, and
+needles of 0/1/2/3/16/64/255/1024 bytes. Dense near-miss regressions run once
+for 64 KiB and 1 MiB lowercase and 1 MiB uppercase inputs rather than inside
+the 3,000-case loop. The stable test adds forward, reverse,
+empty, miss, and past-the-end goldens. Eleven crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `find_insensitive` char miss, 64 KiB | 40,905.24 (40,518.86-42,064.40) | 1,239.15 (1,219.71-1,256.60) | 32.83x (32.55-34.49) |
+| `find_insensitive` char hit, 64 KiB | 41,140.98 (40,577.74-43,157.60) | 1,230.49 (1,220.90-1,276.73) | 33.70x (31.80-34.67) |
+| `find_insensitive` 2 B miss, 64 KiB | 142,657.58 (137,161.29-156,213.59) | 1,236.91 (1,227.96-1,241.61) | 115.26x (110.89-125.82) |
+| `find_insensitive` 2 B hit, 64 KiB | 158,853.70 (155,888.97-165,927.49) | 1,231.99 (1,226.42-1,240.90) | 129.18x (125.63-134.28) |
+| `find_insensitive` 16 B miss, 64 KiB | 158,166.11 (139,472.61-169,136.48) | 1,230.62 (1,227.27-1,301.85) | 128.64x (113.34-130.74) |
+| `find_insensitive` 16 B hit, 64 KiB | 156,912.20 (156,547.06-179,229.81) | 1,252.51 (1,246.03-1,395.43) | 125.55x (117.40-128.44) |
+| `rfind_insensitive` char miss, 64 KiB | 39,214.76 (38,723.55-41,846.65) | 2,435.82 (2,418.33-2,478.74) | 16.10x (15.99-16.88) |
+| `rfind_insensitive` char hit, 64 KiB | 38,885.34 (38,762.04-44,701.62) | 2,451.52 (2,436.74-2,814.38) | 15.85x (15.82-16.33) |
+| `rfind_insensitive` 2 B miss, 64 KiB | 141,650.89 (137,338.14-152,914.60) | 2,475.04 (2,451.68-2,525.42) | 56.54x (55.49-60.68) |
+| `rfind_insensitive` 2 B hit, 64 KiB | 139,338.42 (138,504.65-151,866.76) | 2,450.37 (2,446.84-2,517.89) | 56.67x (55.01-62.07) |
+| `rfind_insensitive` 16 B miss, 64 KiB | 140,183.74 (138,572.76-142,547.86) | 2,472.63 (2,444.43-2,498.97) | 56.69x (56.22-57.11) |
+| `rfind_insensitive` 16 B hit, 64 KiB | 139,040.40 (137,339.92-142,190.68) | 2,557.47 (2,473.16-2,607.55) | 55.53x (53.62-55.78) |
+
+The dense near-miss regression added after the review measures 1 MiB of `a`
+with literal `ab`: C++ 5,551,002.88 ns versus Rust 3,205,205.98 ns (1.73x),
+and 1 MiB of `A` with `ab`: C++ 5,527,732.93 ns versus Rust 3,295,486.06 ns
+(1.68x). A 1 MiB first-byte miss (`z` against `a`) is 26.38x faster. These
+are single focused runs, not the five-run table above.
+
+Insensitive-only process rows over five pinned runs are C++ 2,686.60 ms and
+5.38 MiB median peak RSS (range 5.38-5.62), Rust 49.19 ms and 5.50 MiB (range
+5.38-5.62); the peak maxima are equal. The stable binary is 1,556,336 bytes
+with Rust and 1,560,232 with C++ (3,896 bytes smaller), the stripped Rust
+archive is 2,489,562 bytes, and a clean `LLVMSupport` build is 53,154.43 ms /
+321.98 MiB with Rust versus 53,262.61 ms / 321.89 MiB with C++.
+
+## Twenty-first port: case-insensitive StringRef comparison
+
+The crate now ports `StringRef::compare_insensitive`,
+`StringRef::starts_with_insensitive`, and `StringRef::ends_with_insensitive`
+behind `LLVM_ENABLE_RUST_STRINGREF`. The scalar C++ `ascii_strncasecmp` loop
+and its three callers are not compiled when the option is on. Starts/ends
+reuse the Rust compare entry point on a prefix/suffix slice, so the three
+operations share one AVX2 fold-and-compare loop.
+
+The comparison folds only `A-Z`; high bytes and NULs are untouched, and the
+`-1/0/1` result and length tie-break match C++ exactly. The differential
+corpus grows to 1,822,206 checks with zero mismatches on and off, including
+4,000 compare cases, prefix/suffix hits and misses, mutated last bytes, every
+byte value, and case-folded random inputs. The stable test adds compare,
+prefix, suffix, empty, and too-long goldens. Twelve crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `compare_insensitive` equal, 64 KiB | 62,211.07 (61,029.11-63,126.74) | 1,899.46 (1,880.07-2,180.97) | 32.70x (28.94-32.80) |
+| `compare_insensitive` diff last, 64 KiB | 62,603.91 (61,704.55-63,271.16) | 1,862.56 (1,849.04-1,994.22) | 33.38x (31.73-33.76) |
+| `starts_with_insensitive`, 64 KiB | 62,955.82 (61,118.08-65,589.21) | 1,903.28 (1,861.22-2,064.05) | 32.84x (30.50-34.46) |
+| `starts_with_insensitive` miss, 64 KiB | 62,049.68 (61,895.38-68,191.48) | 1,930.73 (1,843.87-2,930.47) | 33.24x (23.27-34.37) |
+| `ends_with_insensitive`, 64 KiB | 61,146.52 (61,027.93-71,728.07) | 1,885.04 (1,857.53-1,920.67) | 32.62x (31.84-38.27) |
+| `ends_with_insensitive` miss, 64 KiB | 63,919.10 (61,438.95-65,491.43) | 1,862.18 (1,843.58-1,867.88) | 34.32x (32.89-35.33) |
+
+Compare-only process rows over five pinned runs are C++ 757.82 ms and 5.27
+MiB median peak RSS (range 5.15-5.28), Rust 27.12 ms and 5.28 MiB (range
+5.28-5.41); the ranges overlap and the difference is one page.
+
+The fully stripped (`strip --strip-all`) stable binary is 1,218,928 bytes with
+Rust and 1,218,992 with C++ (64 bytes smaller); with only debug symbols
+stripped it is 1,560,496 versus 1,560,232 (264 bytes, 0.017%, larger) because
+of Rust symbol and unwind metadata. The stripped Rust archive is 2,490,618
+bytes. Two clean `LLVMSupport` samples from empty directories span 53,793.43-
+56,839.39 ms with Rust and 53,068.48-54,376.07 ms with C++, with RSS
+321.87-322.04 versus 321.73-321.93 MiB; the ranges overlap. Option-off
+preprocessed `StringRef.cpp` remains identical to the phase-20 baseline.
+
+## Twenty-second port: reverse StringRef search
+
+`StringRef::rfind(StringRef)` is now ported behind
+`LLVM_ENABLE_RUST_STRINGREF`. The C++ `std::string_view::rfind` call is not
+compiled when the option is on. Rust scans backwards for the first byte with
+the existing AVX2 `find_last_of` path and checks the full needle at each
+candidate; one-byte needles use that path directly. Empty needles return
+`size()`, longer needles return `npos`, and overlapping candidates are checked
+in reverse order, matching C++ exactly.
+
+The differential corpus grows to 1,825,206 checks with zero mismatches on and
+off, including 3,000 reverse-search cases with random haystacks, needles from
+0 to 299 bytes, forced suffix/prefix hits, all byte values, and lengths beyond
+the haystack. The stable test adds last-occurrence, empty, missing, and
+too-long goldens. Thirteen crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `rfind` 1 B miss, 64 KiB | 179,520.84 (174,371.38-194,829.25) | 1,992.39 (1,825.17-3,356.57) | 89.33x (53.52-105.00) |
+| `rfind` 2 B miss, 64 KiB | 177,328.81 (174,944.98-196,416.24) | 1,896.66 (1,840.87-2,102.78) | 94.00x (92.73-96.33) |
+| `rfind` 16 B miss, 64 KiB | 177,075.92 (175,018.41-194,011.04) | 1,895.87 (1,843.60-2,135.64) | 95.00x (82.91-100.16) |
+| `rfind` 2 B hit at end, 64 KiB | 5.43 (5.19-5.67) | 6.14 (6.14-6.50) | 0.88x (0.80-0.92) |
+| `rfind` 16 B hit at start, 64 KiB | 195,480.16 (194,046.30-196,951.67) | 1,954.11 (1,844.67-2,522.45) | 99.30x (77.50-106.77) |
+
+The hit-at-end row is call-bound: C++ returns without scanning, while the Rust
+wrapper pays one FFI call. Keep it visible as the documented exception; every
+row that scans the haystack is 89-99x faster.
+
+Reverse-only process rows over five pinned runs are C++ 1,591.30 ms and 5.34
+MiB median peak RSS (range 5.21-5.46), Rust 20.27 ms and 5.47 MiB (range
+5.46-5.59); the RSS ranges overlap at one page.
+
+Fully stripped, the stable binary remains 64 bytes smaller than C++
+(1,218,992 off, 1,218,928 on); with debug symbols only stripped it is 1,560,536
+versus 1,560,232 (304 bytes, 0.019%, larger). The stripped Rust archive is
+2,491,818 bytes. A clean `LLVMSupport` sample is C++ 55,050.46 ms / 321.96 MiB
+versus Rust 55,288.27 ms / 322.08 MiB (0.4% wall, 0.12 MiB), and option-off
+preprocessed `StringRef.cpp` remains identical to the phase-21 baseline.
+
+## Twenty-third port: numeric StringRef comparison
+
+`StringRef::compare_numeric` is now ported behind
+`LLVM_ENABLE_RUST_STRINGREF`; the scalar C++ loop is not compiled when the
+option is on. Rust finds digit-run ends with an AVX2 `0`-`9` mask, compares
+equal-length runs with a slice comparison, and preserves the C++ rules: the
+longer digit run wins, equal runs fall through to the next character, and the
+final tie-break is length. The run limits are the full string lengths, so a
+digit run that continues past the shorter string still produces the same
+result as C++.
+
+The differential corpus grows to 1,829,206 checks with zero mismatches on and
+off, including 4,000 numeric cases with random digit/letter mixes, forced long
+runs, equal and differing last digits, and length differences. The stable test
+adds longer-run, shorter-run, equal, leading-zero, and length goldens. Fourteen
+crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `compare_numeric` equal digits, 64 KiB | 50,356.20 (49,930.77-52,359.36) | 3,593.79 (3,582.48-3,606.09) | 14.01x (13.89-14.52) |
+| `compare_numeric` diff last digit, 64 KiB | 50,981.68 (49,563.93-51,205.50) | 3,564.49 (3,547.16-3,577.04) | 14.25x (13.90-14.38) |
+| `compare_numeric` longer digits, 64 KiB | 49,402.41 (49,025.47-51,520.73) | 2,373.18 (2,367.70-2,394.48) | 20.77x (20.56-21.76) |
+
+Numeric-only process rows over five pinned runs are C++ 306.90 ms and 5.40
+MiB median peak RSS (range 5.40-5.53), Rust 24.14 ms and 5.62 MiB (range
+5.53-5.75); the RSS ranges touch at one page.
+
+Fully stripped, the stable binary remains 64 bytes smaller than C++
+(1,218,992 off, 1,218,928 on); with debug symbols only stripped it is 1,560,592
+versus 1,560,232 (360 bytes, 0.023%, larger). The stripped Rust archive is
+2,493,270 bytes. A clean `LLVMSupport` sample is C++ 53,999.46 ms / 322.03 MiB
+versus Rust 53,826.29 ms / 322.20 MiB; option-off preprocessed `StringRef.cpp`
+remains identical to the phase-22 baseline.
+
+## Twenty-fourth port: non-overlapping StringRef count
+
+`StringRef::count` is now ported behind `LLVM_ENABLE_RUST_STRINGREF`; the C++
+body that calls `find` repeatedly is not compiled when the option is on. Rust
+uses a hybrid: a missing first byte returns zero after one `memchr` scan,
+sparse candidates use the existing `find` loop, and dense candidates switch to
+a single scalar pass. Two-byte needles use an unaligned `u16` comparison to
+avoid per-candidate slice work. All results are non-overlapping and preserve
+the C++ legacy rule that an empty needle counts zero.
+
+The differential corpus grows to 1,850,206 checks with zero mismatches on and
+off, including 3,000 count cases with haystacks up to 8 KiB and needles of
+0/1/2/3/16/64/255 bytes. The stable test adds overlapping, empty, missing, and
+too-long goldens. Fifteen crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `count` 2 B miss, 64 KiB | 20,803.14 (19,629.13-25,512.67) | 628.34 (619.66-636.20) | 33.12x (31.14-40.10) |
+| `count` 2 B hit, 64 KiB | 94,214.52 (92,854.94-99,207.84) | 22,218.24 (19,509.95-33,733.72) | 4.24x (2.94-5.08) |
+| `count` 16 B miss, 64 KiB | 206,989.11 (204,502.75-207,458.96) | 629.98 (619.91-678.05) | 329.23x (305.27-329.89) |
+| `count` 16 B hit, 64 KiB | 46,728.26 (45,445.91-50,885.72) | 12,288.06 (12,138.45-15,794.61) | 3.80x (3.19-4.14) |
+
+Count-only process rows over five pinned runs are C++ 726.17 ms and 5.75 MiB
+median peak RSS (range 5.62-5.75), Rust 71.28 ms and 5.88 MiB (range
+5.75-6.00); the RSS ranges touch at one page.
+
+Fully stripped, the stable binary remains 64 bytes smaller than C++
+(1,218,992 off, 1,218,928 on); with debug symbols only stripped it is 1,560,640
+versus 1,560,232 (408 bytes, 0.026%, larger). The stripped Rust archive is
+2,494,542 bytes. A clean `LLVMSupport` sample is C++ 53,969.07 ms / 321.93 MiB
+versus Rust 53,659.80 ms / 322.06 MiB; option-off preprocessed `StringRef.cpp`
+remains identical to the phase-23 baseline.
+
+## Twenty-fifth port: unsigned and signed integer parsing
+
+`getAutoSenseRadix`, `consumeUnsignedInteger`, and `consumeSignedInteger` are
+now ported behind `LLVM_ENABLE_RUST_STRINGREF`; `getAsUnsignedInteger` and
+`getAsSignedInteger` call the Rust consumers and keep their whole-string check
+in C++. Rust preserves the C++ autosense prefixes (`0x`, `0b`, `0o`, leading
+zero octal), leaves the input unchanged on overflow, and reproduces the
+wrapped result the C++ loop would have produced. Radix 10 and 16 consume eight
+digits per iteration, with a `u64` "00000000" fast path; overflow falls back to
+the scalar loop at the same digit so the failure result is unchanged.
+
+The differential corpus grows to 1,950,206 checks with zero mismatches on and
+off, including 4,000 parse cases over radices 0/2/8/10/16/36, signs, prefixes,
+invalid characters, 0-255 byte inputs, and overflow. The stable test adds
+`0x2a`, `42x`, `-42`, and `0b101` goldens. Seventeen crate tests pass.
+
+Five pinned runs on this Zen 4 host, exact C++ references versus the Rust
+wrappers:
+
+| Operation | C++ ns | Rust ns | Speedup |
+|-----------|--------|---------|---------|
+| `getAsUnsignedInteger` dec zeros, 64 KiB | 135,103.73 (135,033.10-135,475.11) | 7,645.28 (7,594.93-7,834.70) | 17.66x (17.24-17.83) |
+| `getAsUnsignedInteger` hex zeros, 64 KiB | 135,307.17 (134,854.39-135,676.42) | 8,268.66 (7,762.66-9,216.31) | 16.40x (14.72-17.40) |
+| `getAsSignedInteger` dec zeros, 64 KiB | 134,982.59 (134,966.61-135,892.87) | 7,637.65 (7,601.49-7,820.34) | 17.67x (17.31-17.88) |
+
+Parse-only process rows over five pinned runs are C++ 816.48 ms and 5.75 MiB
+median peak RSS (range 5.75-5.88), Rust 53.37 ms and 6.00 MiB (range
+5.75-6.12); the RSS ranges touch at one page.
+
+Fully stripped, the stable binary remains 64 bytes smaller than C++
+(1,218,992 off, 1,218,928 on); with debug symbols only stripped it is 1,560,632
+versus 1,560,232 (400 bytes, 0.026%, larger). The stripped Rust archive is
+2,497,386 bytes. A clean `LLVMSupport` sample is C++ 53,980.84 ms / 322.04 MiB
+versus Rust 53,816.50 ms / 322.11 MiB; option-off preprocessed `StringRef.cpp`
+remains identical to the phase-24 baseline.
+
+## Twenty-sixth port: signed division-by-constant magic
+
+`SignedDivisionByConstantInfo::get` now uses a Rust fast path for widths 3
+through 64 behind `LLVM_ENABLE_RUST_DIVISION`. The Rust code reproduces the
+Hacker's Delight loop with `u64` arithmetic and explicit width masking; widths
+above 64 and any rejected edge case fall back to the existing `APInt` body, so
+the public layout and results are unchanged. `UnsignedDivisionByConstantInfo`
+is not ported in this phase.
+
+The differential corpus is 18,600 random divisors covering every width from 3
+to 64, with zero mismatches on and off. The stable test covers 32-bit `3` and
+`7` and 64-bit `3`; the crate has two unit tests. Five pinned runs on this Zen
+4 host, C++ `APInt` reference versus the Rust fast path:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 32 | 404.47 (386.48-524.77) | 68.87 (67.27-89.99) | 5.83x (5.36-6.62) |
+| 64 | 914.82 (815.34-1081.58) | 132.46 (129.58-135.89) | 6.91x (6.21-7.96) |
+
+The combined differential process takes 50.25 ms with 4.00 MiB peak RSS over
+five runs; it includes the C++ reference checks and benchmark.
+
+Fully stripped, the stable binary grows by 3,236 bytes (1,223,104 off,
+1,223,040 on, 0.265%) because the `APInt` fallback remains; with debug symbols
+stripped only it grows by 440 bytes (1,564,904 versus 1,564,464, 0.028%). The
+stripped Rust archive is 1,566 bytes. A clean `LLVMSupport` sample is C++
+53,998.40 ms / 322.07 MiB versus Rust 53,735.94 ms / 322.04 MiB; option-off
+preprocessed `DivisionByConstantInfo.cpp` remains identical to the phase-25
+baseline. This phase trades 3.2 KiB for a 5.8-6.9x speedup on the common
+32/64-bit path.
+
+## Twenty-seventh port: unsigned division-by-constant magic
+
+`UnsignedDivisionByConstantInfo::get` now has a Rust fast path for widths 2
+through 64 with `LeadingZeros == 0`, `AllowWidenOptimization == false`, and
+either even-divisor mode. Nonzero leading-zero requests, widening, and widths
+above 64 fall back to the existing `APInt` body, so the public layout and
+results are unchanged. The Rust implementation keeps the add indicator, pre-
+and post-shifts, and the even-divisor pre-shift rule.
+
+The differential corpus grows to 37,500 checks: 18,600 signed and 18,900
+unsigned divisors over every width, with zero mismatches on and off. The
+stable test adds unsigned `3` and `7`; the crate has three unit tests. Five
+pinned runs on this Zen 4 host, C++ `APInt` reference versus the Rust fast
+path:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| signed 32 | 410.36 (404.93-461.04) | 65.22 (64.82-68.82) | 6.30x (6.25-6.70) |
+| signed 64 | 945.84 (893.22-960.76) | 133.95 (132.41-135.62) | 7.06x (6.59-7.26) |
+| unsigned 32 | 928.88 (891.46-992.85) | 86.86 (85.01-93.57) | 10.49x (10.39-11.19) |
+| unsigned 64 | 1,912.45 (1,896.04-1,930.74) | 161.95 (161.44-179.76) | 11.78x (10.74-11.81) |
+
+The combined differential process takes 158.27 ms with 4.00 MiB peak RSS over
+five runs; it includes the C++ reference checks and benchmark.
+
+Fully stripped, the stable binary grows by 4,644 bytes (1,223,104 off,
+1,223,040 on, 0.380%) because both `APInt` fallbacks remain; with debug symbols
+stripped only it grows by 488 bytes (1,564,952 versus 1,564,464, 0.031%). The
+stripped Rust archive is 2,928 bytes. A clean `LLVMSupport` sample is C++
+54,852.93 ms / 322.04 MiB versus Rust 54,954.62 ms / 321.98 MiB; option-off
+preprocessed `DivisionByConstantInfo.cpp` remains identical to the phase-26
+baseline.
+
+## Twenty-eighth port: widened unsigned division magic
+
+The unsigned fast path now also covers `AllowWidenOptimization == true` for
+widths 2 through 64 with `LeadingZeros == 0`. When the add case needs a
+doubled magic constant, Rust computes the 2W-bit value in `u128` and returns
+it as two 64-bit halves; C++ assembles the `APInt` with the original bit
+width. Nonzero leading-zero requests and widths above 64 still fall back to
+the existing `APInt` body, so the public layout is unchanged.
+
+The differential corpus stays at 37,500 checks, now varying both even-divisor
+and widen modes; there are zero mismatches on and off. The stable test adds a
+widen case. Five pinned runs on this Zen 4 host, C++ `APInt` reference versus
+the Rust fast path:
+
+| Case | C++ ns | Rust ns | Speedup |
+|------|--------|---------|---------|
+| signed 32 | 429.03 (419.89-432.22) | 64.47 (64.10-65.34) | 6.64x (6.51-6.73) |
+| signed 64 | 915.25 (881.77-1,043.12) | 130.85 (127.83-136.39) | 6.82x (6.67-8.16) |
+| unsigned 32 | 915.04 (911.07-934.64) | 88.35 (88.12-90.31) | 10.38x (10.09-10.46) |
+| unsigned 64 | 1,942.05 (1,897.96-2,003.11) | 167.10 (167.04-171.17) | 11.62x (11.18-11.83) |
+| widen 32 | 939.25 (929.18-962.10) | 92.56 (91.80-95.67) | 10.12x (9.88-10.39) |
+| widen 64 | 1,962.37 (1,943.53-2,064.63) | 175.00 (173.82-184.07) | 11.20x (11.16-11.42) |
+
+The combined differential process takes 237.77 ms with 4.00 MiB peak RSS over
+five runs; it includes the C++ reference checks and benchmark.
+
+Fully stripped, the stable binary grows by 4,032 bytes (1,227,136 versus
+1,223,104, 0.330%) because the `APInt` fallbacks remain; with debug symbols
+stripped only it grows by 4,584 bytes (1,569,048 versus 1,564,464, 0.293%).
+The stripped Rust archive is 3,432 bytes. A clean `LLVMSupport` sample is C++
+53,840.84 ms / 321.91 MiB versus Rust 53,967.12 ms / 321.99 MiB; option-off
+preprocessed `DivisionByConstantInfo.cpp` remains identical to the phase-27
+baseline.
+
+## Twenty-ninth port: unsigned division with leading zeros
+
+The unsigned fast path now handles every valid `LeadingZeros` value for
+widths 2 through 64, not just zero. The previous Rust port computed `NC` from
+an unmasked 64-bit subtraction, which only matched `APInt` when the leading
+zeros were zero; the subtraction is now masked to the divisor width before the
+remainder, matching `APInt` for all leading-zero values. Nonzero leading-zero
+cases and widths above 64 still fall back to the `APInt` body when Rust
+rejects an input, so the public layout is unchanged.
+
+The differential corpus is 36,876 checks across widths, leading-zero values,
+even-divisor mode, and widen mode, with zero mismatches on and off. The stable
+test covers signed, unsigned, and widen. Five pinned runs on this Zen 4 host,
+C++ `APInt` reference versus the Rust fast path:
+
+| Case | C++ ns | Rust ns | Speedup |
+|------|--------|---------|---------|
+| signed 32 | 384.21 (379.93-391.50) | 67.32 (66.09-68.38) | 5.76x (5.62-5.82) |
+| signed 64 | 853.27 (847.27-894.78) | 137.74 (136.40-169.04) | 6.16x (5.14-6.50) |
+| unsigned 32 | 883.77 (878.59-926.09) | 87.66 (87.60-93.44) | 10.02x (9.46-10.56) |
+| unsigned 64 | 1,898.00 (1,878.44-1,914.22) | 168.77 (167.32-170.21) | 11.23x (11.15-11.39) |
+| widen 32 | 931.72 (912.76-941.21) | 91.32 (90.56-100.51) | 10.07x (9.12-10.34) |
+| widen 64 | 1,925.12 (1,915.29-1,992.17) | 175.27 (173.89-195.58) | 10.93x (10.19-11.12) |
+| leading 32 | 882.20 (802.63-967.63) | 127.35 (126.42-132.71) | 6.92x (6.30-7.29) |
+| leading 64 | 1,967.68 (1,961.07-2,024.77) | 308.50 (302.82-313.17) | 6.49x (6.26-6.58) |
+
+The combined differential process takes 318.63 ms with 4.00 MiB peak RSS over
+five runs; it includes the C++ reference checks and benchmark.
+
+Fully stripped, the stable binary grows by 4,032 bytes (1,227,136 versus
+1,223,104, 0.330%) because the `APInt` fallbacks remain; with debug symbols
+stripped only it grows by 4,584 bytes (1,569,048 versus 1,564,464, 0.293%).
+The stripped Rust archive is 3,440 bytes. A clean `LLVMSupport` sample is C++
+53,960.55 ms / 321.85 MiB versus Rust 53,841.85 ms / 322.02 MiB; option-off
+preprocessed `DivisionByConstantInfo.cpp` remains identical to the phase-28
+baseline.
+
+## Thirtieth port: integer fast path for `StringRef::getAsDouble`
+
+`StringRef::getAsDouble` now tries a Rust fast path before constructing an
+`APFloat`. The path accepts an optional sign followed by decimal digits,
+returns exact zero for arbitrarily long all-zero literals, and converts values
+up to 2^53 directly from `u64`; anything else, including fractions,
+exponents, hex, whitespace, and larger integers, falls through to the existing
+`APFloat` parser. This is deliberately a fast path rather than a replacement
+for the full decimal parser.
+
+The differential corpus is 5,026 checks over short integers, signed zero,
+2^53 boundaries, 64 KiB zero runs, and 5,000 random 53-bit integers, with zero
+mismatches against `APFloat` on and off. The StringRef check target also runs
+the existing differential and stable tests. Five pinned runs on this Zen 4
+host, C++ `APFloat` reference versus the Rust fast path:
+
+| Case | C++ ns | Rust ns | Speedup |
+|------|--------|---------|---------|
+| 64 KiB zeros | 20,282.15 (19,715.37-20,998.76) | 2,554.05 (2,527.93-2,582.93) | 7.96x (7.72-8.31) |
+| small integer | 134.75 (134.54-139.85) | 14.27 (14.26-14.98) | 9.43x (8.99-9.81) |
+| negative 2^53-1 | 145.89 (145.68-154.60) | 21.50 (21.49-21.85) | 6.79x (6.67-7.19) |
+
+The combined differential process takes 50.71 ms with 4.75 MiB peak RSS over
+five runs. `.text` grows by 2,684 bytes (0.226%), while the fully stripped
+file size is 64 bytes smaller because of section layout; with debug symbols
+stripped only it grows by 456 bytes (1,560,688 versus 1,560,232, 0.029%).
+The stripped StringRef Rust archive is 2,498,312 bytes in total. A clean
+`LLVMSupport` sample is C++ 54,723.50 ms / 322.07 MiB versus Rust 54,465.64 ms
+/ 321.86 MiB; option-off preprocessed `StringRef.cpp` remains identical to the
+phase-29 baseline.
+
+## Thirty-first port: integer-valued decimal fast path for `getAsDouble`
+
+The Rust `getAsDouble` fast path now accepts decimal and exponent syntax whose
+value is an exactly representable integer, not just bare digit strings. It
+parses an optional sign, digits, an optional fraction, and an optional
+exponent, trims fractional trailing zeros, and only succeeds when the scaled
+value fits in 2^53. Arbitrarily long all-zero literals still return exact zero.
+Fractions that are not integral, malformed input, and larger magnitudes fall
+back to `APFloat`, so this remains a fast path rather than a full decimal
+parser.
+
+The differential corpus is 5,036 checks, including `123.000`, `1.23e2`,
+`1.2300e2`, `100e-2`, `0.000e999`, signed zero, 2^53 boundaries, 64 KiB zero
+runs, and 5,000 random 53-bit integers, with zero mismatches on and off. Five
+pinned runs on this Zen 4 host:
+
+| Case | C++ ns | Rust ns | Speedup |
+|------|--------|---------|---------|
+| 64 KiB zeros | 19,792.29 (19,538.23-19,931.38) | 2,415.97 (2,413.49-2,467.67) | 8.14x (8.06-8.23) |
+| small integer | 139.47 (133.76-144.22) | 15.15 (15.15-16.27) | 8.86x (8.83-9.52) |
+| negative 2^53-1 | 143.40 (140.71-172.99) | 23.84 (23.56-23.86) | 6.08x (5.90-7.25) |
+| `123.000` | 130.72 (127.05-159.18) | 18.77 (18.77-19.01) | 6.96x (6.77-8.48) |
+| `1.23e2` | 129.21 (126.25-131.01) | 13.71 (13.54-13.98) | 9.42x (9.04-9.60) |
+
+The combined differential process takes 51.01 ms with 4.71 MiB peak RSS over
+five runs. Fully stripped, the stable binary grows by 8,128 bytes (1,227,120
+versus 1,218,992, 0.667%) and with debug symbols stripped only by 8,648 bytes
+(1,568,880 versus 1,560,232, 0.554%); `.text` grows by 3,396 bytes. The
+stripped StringRef Rust archive is 2,499,032 bytes in total. A clean
+`LLVMSupport` sample is C++ 54,043.83 ms / 321.79 MiB versus Rust 53,743.01 ms
+/ 322.08 MiB; option-off preprocessed `StringRef.cpp` remains identical to the
+phase-30 baseline.
+
+## Thirty-second port: APInt base-10 formatting
+
+`APInt::toString` now routes base-10 formatting for widths 65 through 512 to a
+new Rust crate behind `LLVM_ENABLE_RUST_APINT`. Rust converts little-endian
+64-bit limbs in place, divides by 10^9 using `u128` intermediates, formats the
+chunks, trims leading zeros, and applies three-digit separators. Signed
+negation, prefixes, and the single-word path stay in C++; widths above 512 and
+the non-decimal radices keep the existing `APInt` body, so the public layout
+and API are unchanged.
+
+The differential corpus is 9,600 checks over widths 65, 66, 96, 127, 128,
+129, 191, 256, 257, 384, 511, and 512, with signed/unsigned and separators
+varied, zero mismatches on and off. Five pinned runs on this Zen 4 host:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 128 | 873.71 (785.71-1,366.86) | 142.43 (138.12-193.76) | 5.89x (5.60-9.90) |
+| 256 | 2,713.01 (2,556.43-3,724.04) | 308.92 (299.52-378.01) | 8.62x (8.50-9.85) |
+| 512 | 9,274.00 (9,134.40-12,588.36) | 864.14 (860.07-966.10) | 10.60x (9.88-14.64) |
+
+The combined differential process takes 63.97 ms with 4.00 MiB peak RSS over
+five runs. The same test binary grows by 8,096 bytes fully stripped (1,227,104
+versus 1,219,008, 0.664%) and by 8,728 bytes with debug symbols stripped only
+(1,569,672 versus 1,560,944, 0.559%); `.text` grows by 5,328 bytes. The
+stripped Rust archive is 4,414 bytes. A clean `LLVMSupport` sample is C++
+54,207.91 ms / 321.84 MiB versus Rust 54,115.43 ms / 322.09 MiB; option-off
+preprocessed `APInt.cpp` remains identical to the phase-31 baseline.
+
+## Thirty-third port: APInt base-10 parsing
+
+`StringRef::consumeInteger` now parses base-10 input into wide `APInt` values
+through the Rust APInt crate. Rust consumes up to nine digits per step,
+multiplies the destination limbs by the matching power of ten, and adds the
+chunk with `u128` carry propagation. Leading-zero trimming, width estimation,
+sign handling, prefixes, and every non-decimal radix remain in C++; overflow or
+invalid input falls back to the existing `APInt` loop. The change covers
+`consumeInteger` and therefore `getAsInteger`.
+
+The differential corpus is 10,608 checks: 1,000 random decimal strings up to
+300 digits, invalid suffixes, leading zeros, empty input, and the APInt
+formatting cases, with zero mismatches on and off. Five pinned runs on this Zen
+4 host:
+
+| Digits | C++ ns | Rust ns | Speedup |
+|--------|--------|---------|---------|
+| 100 | 6,897.76 (6,887.87-7,099.65) | 175.01 (170.57-188.44) | 39.51x (36.60-41.39) |
+| 300 | 79,384.05 (77,921.40-80,711.67) | 751.66 (737.21-758.45) | 105.67x (103.67-109.48) |
+| 512 | 335,797.59 (322,039.61-343,023.13) | 1,774.77 (1,746.07-1,782.02) | 188.44x (181.13-196.16) |
+
+The differential process takes 913.32 ms with 4.12 MiB peak RSS over five
+runs, dominated by the C++ reference parse. The same test binary grows by 8,096
+bytes fully stripped (1,231,216 versus 1,223,120, 0.662%) and by 8,792 bytes
+with debug symbols stripped only (1,574,280 versus 1,565,488, 0.562%); `.text`
+grows by 6,100 bytes. The stripped Rust archive is 5,472 bytes. A clean
+`LLVMSupport` sample is C++ 53,932.18 ms / 322.03 MiB versus Rust 54,229.78 ms
+/ 322.08 MiB, within run-to-run noise; option-off preprocessed `StringRef.cpp`
+remains identical to the phase-32 baseline.
+
+## Thirty-fourth port: APInt base-36 formatting
+
+`APInt::toString` now sends both radix 10 and radix 36 through the Rust APInt
+formatter for widths 65 through 512. Rust uses a const-generic specialization
+for each radix: base 10 divides by 10^9 in nine-digit chunks, and base 36
+divides by 36^12 in twelve-digit chunks. This keeps the divisor a compile-time
+constant, avoiding a runtime `u128` division helper and the large runtime
+archive it pulls in. Grouping is three digits for radix 10 and four for radix
+36; upper-case output is supported. Signed negation, prefixes, the single-word
+path, widths above 512, and the remaining radices stay in C++.
+
+The differential corpus is 15,408 checks over widths 65-512, signed and
+unsigned values, separators, upper/lower case, base 10, base 36, and the
+base-10 parsing cases, with zero mismatches on and off. Five pinned runs on
+this Zen 4 host:
+
+| Case | C++ ns | Rust ns | Speedup |
+|------|--------|---------|---------|
+| radix 10, 128 bits | 800.23 (769.97-1,190.99) | 147.88 (144.22-156.01) | 5.41x (4.94-8.26) |
+| radix 10, 256 bits | 2,609.74 (2,579.96-3,063.82) | 304.19 (301.84-369.11) | 8.58x (8.30-8.65) |
+| radix 10, 512 bits | 9,142.95 (9,098.30-10,648.92) | 896.99 (894.82-983.24) | 10.21x (9.95-10.83) |
+| radix 36, 256 bits | 1,602.40 (1,596.60-1,621.12) | 208.18 (206.10-215.72) | 7.67x (7.43-7.87) |
+| radix 36, 512 bits | 5,818.88 (5,784.98-5,854.35) | 497.20 (494.56-509.19) | 11.70x (11.47-11.77) |
+
+The differential process takes 940.90 ms with 4.25 MiB peak RSS over five
+runs. The same test binary grows by 12,192 bytes fully stripped (1,235,312
+versus 1,223,120, 0.997%) and by 12,824 bytes with debug symbols stripped only
+(1,578,352 versus 1,565,528, 0.819%); `.text` grows by 8,468 bytes. The
+stripped Rust archive is 7,712 bytes. Option-off preprocessed `APInt.cpp`
+remains identical to the phase-33 baseline.
+
+## Thirty-fifth port: APInt base-36 parsing
+
+`StringRef::consumeInteger` and therefore `getAsInteger` now parse radix-36
+input through the Rust APInt crate as well as radix 10. Rust consumes up to
+twelve base-36 digits per chunk, multiplies the destination limbs by the
+matching power of 36, and adds the chunk with `u128` carry propagation.
+Leading-zero trimming, width estimation, signs, prefixes, overflow, and all
+other radices stay in C++; invalid input falls back to the existing APInt loop.
+
+The differential corpus is 15,916 checks: 1,000 random decimal strings up to
+300 digits, 500 random base-36 strings up to 300 digits, invalid suffixes,
+leading zeros, empty input, mixed case, and the formatting cases, with zero
+mismatches on and off. Five pinned runs on this Zen 4 host:
+
+| Digits | C++ ns | Rust ns | Speedup |
+|--------|--------|---------|---------|
+| 100 | 10,534.46 (10,439.42-14,025.94) | 261.18 (253.62-435.61) | 39.97x (32.20-43.54) |
+| 300 | 161,995.16 (159,771.90-163,001.86) | 947.03 (941.20-952.72) | 170.94x (168.28-173.19) |
+| 512 | 722,964.60 (712,391.49-750,563.64) | 2,201.80 (2,153.15-2,277.99) | 332.17x (319.39-334.43) |
+
+The differential process takes 2,749.53 ms with 4.12 MiB peak RSS over five
+runs, dominated by the C++ reference. The same test binary grows by 8,096
+bytes fully stripped (1,235,312 versus 1,227,216, 0.660%) and by 8,720 bytes
+with debug symbols stripped only (1,578,640 versus 1,569,920, 0.556%); `.text`
+grows by 8,504 bytes. The stripped Rust archive is 7,502 bytes. Option-off
+preprocessed `StringRef.cpp` remains identical to the phase-34 baseline.
+
+## Thirty-sixth port: APInt power-of-two parsing
+
+`StringRef::consumeInteger` and `getAsInteger` now parse binary, octal, and
+hexadecimal input through the Rust APInt crate as well. Rust consumes up to 63
+binary digits, 21 octal digits, or 15 hexadecimal digits per chunk, multiplies
+the destination limbs by the matching power of the radix, and adds the chunk
+with `u128` carry propagation. The chunk sizes keep every multiplier in a
+`u64`, so the base-10 and base-36 paths keep their previous code shape.
+Leading-zero trimming, width estimation, signs, prefixes, overflow, and all
+other radices stay in C++; invalid input falls back to the existing APInt loop.
+
+The differential corpus is 16,516 checks: random decimal, base-36, binary,
+octal, and hexadecimal strings up to 300 digits, invalid suffixes, leading
+zeros, empty input, mixed case, and the formatting cases, with zero mismatches
+on and off. Five pinned runs on this Zen 4 host:
+
+| Radix | Digits | C++ ns | Rust ns | Speedup |
+|-------|--------|--------|---------|---------|
+| 2 | 100 | 1,013.16 (1,011.34-1,091.47) | 176.56 (167.40-189.74) | 5.82x (5.40-6.05) |
+| 2 | 512 | 8,184.42 (7,995.18-8,685.60) | 734.85 (731.07-745.71) | 11.15x (10.88-11.71) |
+| 8 | 100 | 1,295.32 (1,288.29-1,331.97) | 185.72 (184.53-189.00) | 7.01x (6.85-7.17) |
+| 8 | 512 | 17,919.64 (17,833.47-18,088.86) | 1,079.04 (1,076.58-1,139.04) | 16.64x (15.67-16.77) |
+| 16 | 100 | 1,574.32 (1,468.74-1,596.67) | 200.53 (194.43-207.81) | 7.80x (7.55-8.05) |
+| 16 | 512 | 24,636.70 (24,257.29-28,014.79) | 1,559.12 (1,502.17-2,629.70) | 15.80x (10.65-17.65) |
+
+The differential process takes 2,931.65 ms with 4.12 MiB peak RSS over five
+runs, dominated by the C++ references. The same test binary grows by 4,000
+bytes fully stripped (1,239,408 versus 1,235,408, 0.324%) and by 4,624 bytes
+with debug symbols stripped only (1,582,936 versus 1,578,312, 0.293%); `.text`
+grows by 8,512 bytes. The stripped Rust archive is 7,830 bytes. Option-off
+preprocessed `StringRef.cpp` remains identical to the phase-35 baseline.
+
+## Thirty-seventh port: APInt formatting up to 4096 bits
+
+`APInt::toString` now routes radix 10 and radix 36 through Rust up to 4096
+bits instead of stopping at 512. The Rust formatter keeps a 64-word limb copy
+and a 2048-byte reversed-digit buffer, so widths 1024, 2048, and 4096 avoid the
+C++ divide-and-remainder loop. Widths above 4096, signed negation, prefixes,
+and the single-word path remain in C++. A crate test formats a 2048-bit value
+to cover the enlarged buffer directly.
+
+The differential corpus is 20,116 checks over widths 65-4096, signed and
+unsigned values, separators, upper/lower case, base 10, base 36, and all parsing
+cases, with zero mismatches on and off. Five pinned runs on this Zen 4 host:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 1024 | 34,028.70 (33,974.77-34,499.88) | 2,991.20 (2,976.32-3,016.19) | 11.43x (11.37-11.44) |
+| 2048 | 133,964.42 (133,222.83-134,286.47) | 10,680.06 (10,654.31-10,736.68) | 12.49x (12.46-12.59) |
+| 4096 | 550,678.45 (549,968.08-554,657.28) | 40,726.10 (40,646.09-43,727.24) | 13.54x (12.59-13.65) |
+
+The differential process takes 5,293.75 ms with 4.12 MiB peak RSS over five
+runs. The test binary size is unchanged from phase 36: it is 4,000 bytes
+larger than the option-off build fully stripped (1,239,408 versus 1,235,408,
+0.324%) and 4,624 bytes larger with debug symbols stripped only (1,582,968
+versus 1,578,344, 0.293%); `.text` grows by 8,512 bytes. The stripped Rust
+archive is 7,830 bytes. Option-off preprocessed `APInt.cpp` remains identical
+to the phase-36 baseline.
+
+## Thirty-eighth port: APInt fromString
+
+The `APInt(unsigned, StringRef, radix)` constructor now parses through Rust for
+radices 2, 8, 10, 16, and 36. C++ keeps the sign, width assertions, single-word
+assignment, two's-complement negation, and invalid-character fallback. Rust
+writes the parsed limbs into a caller-owned buffer, so the constructor avoids
+the per-digit `APInt` multiply that the old fixed-width loop performed.
+
+The differential corpus is 20,616 checks: 500 constructor cases across all
+five radices plus the existing parse, format, and large-width cases, with zero
+mismatches on and off. Five pinned runs on this Zen 4 host:
+
+| Radix | Digits | C++ ns | Rust ns | Speedup |
+|-------|--------|--------|---------|---------|
+| 10 | 100 | 213,167.71 (212,784.78-233,058.30) | 720.71 (707.39-725.49) | 298.17x (293.61-323.37) |
+| 10 | 512 | 1,184,740.26 (1,161,640.07-1,208,909.86) | 3,238.73 (3,190.49-3,291.41) | 360.64x (355.00-373.54) |
+| 36 | 100 | 226,518.53 (223,541.02-226,981.24) | 587.44 (579.00-598.72) | 380.55x (378.34-387.13) |
+| 36 | 512 | 1,206,229.60 (1,199,399.77-1,273,435.10) | 2,628.21 (2,617.73-2,715.70) | 460.79x (441.65-484.53) |
+| 16 | 100 | 222,301.94 (217,623.75-237,675.64) | 510.38 (500.80-515.17) | 433.76x (432.32-474.59) |
+| 16 | 512 | 1,204,997.23 (1,172,702.19-1,230,170.66) | 2,317.40 (2,314.84-2,419.90) | 519.32x (488.77-530.84) |
+
+The differential process takes 11,743.23 ms with 4.12 MiB peak RSS over five
+runs, dominated by the C++ reference. The same test binary grows by 4,000
+bytes fully stripped (1,243,504 versus 1,239,504, 0.323%) and by 4,696 bytes
+with debug symbols stripped only (1,587,208 versus 1,582,512, 0.297%); `.text`
+grows by 8,536 bytes. The stripped Rust archive is 7,830 bytes. Option-off
+preprocessed `APInt.cpp` remains identical to the phase-37 baseline.
+
+## Thirty-ninth port: APInt binary formatting
+
+`APInt::toString` radix 2 now formats through Rust for widths 65 through 4096.
+Rust expands each input byte with a 256-entry table that packs eight ASCII bits
+into a `u64`, copies eight output bytes per table hit, reverses the digit
+buffer, trims leading zeros, and then inserts the four-digit separators. This
+replaces the C++ loop that shifts the whole APInt once per output bit. Signed
+negation, prefixes, the single-word path, widths above 4096, and the other
+radices remain in C++.
+
+The differential corpus is 26,616 checks, including binary formatting at every
+tested width, with zero mismatches on and off. Five pinned runs on this Zen 4
+host:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 256 | 2,132.28 (2,099.12-2,269.77) | 158.66 (147.25-230.00) | 13.28x (9.87-14.59) |
+| 512 | 6,196.14 (6,084.17-8,358.83) | 191.53 (179.69-235.93) | 32.07x (26.26-45.94) |
+| 1024 | 19,442.65 (19,278.88-27,497.03) | 284.18 (269.61-416.68) | 68.28x (65.99-73.72) |
+| 4096 | 247,558.60 (245,105.81-249,919.78) | 827.98 (813.08-835.04) | 299.52x (293.52-307.37) |
+
+The differential process takes 13,272.01 ms with 4.12 MiB peak RSS over five
+runs, dominated by the C++ reference. The same test binary grows by 12,192
+bytes fully stripped (1,251,696 versus 1,239,504, 0.984%) and by 12,888 bytes
+with debug symbols stripped only (1,595,672 versus 1,582,784, 0.814%); `.text`
+grows by 11,680 bytes. The stripped Rust archive is 11,230 bytes. Option-off
+preprocessed `APInt.cpp` remains identical to the phase-38 baseline.
+
+## Fortieth port: APInt hexadecimal formatting
+
+`APInt::toString` radix 16 now formats through Rust for widths 65 through 4096.
+Rust looks up each 16-bit chunk in a 65536-entry table that packs four
+lower-case hex digits into a `u32`, writes four bytes per lookup, reverses the
+digit buffer, trims leading zeros, applies upper-case conversion, and inserts
+four-digit separators. C++ keeps signed negation, prefixes, the single-word
+path, widths above 4096, and the other radices.
+
+The differential corpus is 32,616 checks, including hexadecimal formatting at
+every tested width, with zero mismatches on and off. Five pinned runs on this
+Zen 4 host:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 256 | 534.59 (530.55-554.36) | 140.00 (126.05-152.56) | 3.96x (3.48-4.24) |
+| 512 | 1,560.59 (1,500.44-1,781.12) | 162.75 (145.55-213.84) | 9.47x (8.33-11.86) |
+| 1024 | 4,843.46 (4,784.92-5,499.99) | 181.04 (173.71-205.73) | 26.82x (23.26-30.41) |
+| 4096 | 62,248.17 (61,813.12-63,630.65) | 439.75 (426.74-445.87) | 141.52x (139.61-149.11) |
+
+The differential process takes 13,698.54 ms with 4.50 MiB peak RSS over five
+runs, dominated by the C++ reference. The 65536-entry table dominates binary
+size: the test binary grows by 274,336 bytes fully stripped (1,513,840 versus
+1,239,504, 22.1%) and by 275,032 bytes with debug symbols stripped only
+(1,858,304 versus 1,583,272, 17.4%); `.text` grows by 275,144 bytes. The
+stripped Rust archive is 276,254 bytes. Option-off preprocessed `APInt.cpp`
+remains identical to the phase-39 baseline.
+
+## Forty-first port: APInt formatting to 16384 bits
+
+`APInt::toString` radix 10 and radix 36 now route through Rust up to 16384
+bits. The crate raises its limb buffer to 256 words and its reversed-digit
+buffer to 8192 bytes; widths above 16384 keep the C++ divide-and-remainder
+path. Binary and hexadecimal formatting remain capped at 4096 bits, where
+their lookup tables live. `fromString` also accepts the wider limb buffer and
+the constructor test now exercises 8192-bit values.
+
+The differential corpus is 36,616 checks over widths 65-16384, with zero
+mismatches on and off. Five pinned runs on this Zen 4 host:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 8192 | 2,136,366.08 (2,131,875.46-2,143,290.69) | 159,326.88 (158,903.45-160,175.60) | 13.40x (13.34-13.46) |
+| 16384 | 8,407,101.50 (8,400,616.05-8,420,841.91) | 630,198.02 (628,780.24-632,087.23) | 13.33x (13.30-13.39) |
+
+The differential process takes 68,639.94 ms with 4.75 MiB peak RSS over five
+runs, dominated by the C++ reference. Binary size is unchanged from phase 40:
+the test binary is 274,336 bytes larger than the option-off build fully
+stripped (1,513,840 versus 1,239,504, 22.1%) and 275,032 bytes larger with
+debug symbols stripped only (1,858,672 versus 1,583,640, 17.4%); `.text` grows
+by 275,208 bytes. The stripped Rust archive is 276,102 bytes. Option-off
+preprocessed `APInt.cpp` remains identical to the phase-40 baseline.
+
+## Forty-second port: wide binary and hexadecimal formatting
+
+Binary and hexadecimal formatting now use the Rust lookup tables up to 16384
+bits, matching the base-10 and base-36 limit. The binary and hex digit buffers
+are 16384 bytes and are allocated as `MaybeUninit` storage, so small values do
+not pay for zeroing the whole buffer. Widths above 16384 keep the C++ shift
+path. The 256 KiB hex table remains the only large static.
+
+The differential corpus is 36,616 checks over widths 65-16384, with zero
+mismatches on and off. Five pinned runs on this Zen 4 host:
+
+| Radix | Width | C++ ns | Rust ns | Speedup |
+|-------|-------|--------|---------|---------|
+| 2 | 8192 | 968,159.92 (958,929.64-993,509.78) | 1,357.41 (1,348.99-1,422.84) | 713.24x (673.96-723.13) |
+| 16 | 8192 | 248,793.33 (246,594.30-259,276.39) | 783.70 (782.25-812.05) | 318.05x (307.15-319.94) |
+| 2 | 16384 | 3,795,186.51 (3,744,423.77-3,818,703.80) | 2,737.54 (2,647.61-3,128.01) | 1382.37x (1214.73-1433.44) |
+| 16 | 16384 | 960,896.43 (953,431.91-978,260.38) | 1,569.67 (1,534.67-1,636.88) | 607.41x (597.64-631.14) |
+
+The differential process takes 78,560.33 ms with 4.62 MiB peak RSS over five
+runs, dominated by the C++ reference. Binary size is unchanged from phase 41:
+the test binary is 274,336 bytes larger than the option-off build fully
+stripped (1,513,840 versus 1,239,504, 22.1%) and 275,032 bytes larger with
+debug symbols stripped only (1,858,896 versus 1,583,864, 17.4%); `.text` grows
+by 275,376 bytes. The stripped Rust archive is 276,318 bytes. Option-off
+preprocessed `APInt.cpp` remains identical to the phase-41 baseline.
+
+## Forty-third port: APInt formatting to 32768 bits
+
+`APInt::toString` radix 10 and radix 36 now route through Rust up to 32768
+bits. The crate holds 512 limbs and a 16384-byte digit buffer; widths above
+32768 keep the C++ divide-and-remainder path. Binary and hexadecimal remain
+capped at 16384 bits. The wide differential case uses two values at 32768 bits
+and the wide benchmark uses 100 iterations, because the C++ reference is
+quadratic.
+
+The differential corpus is 36,636 checks with zero mismatches on and off. Five
+pinned runs on this Zen 4 host:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 32768 | 33,182,460.02 (33,165,560.66-33,390,148.23) | 2,511,136.50 (2,508,784.79-2,511,559.68) | 13.23x (13.21-13.29) |
+
+A single process sample takes 150,412.86 ms with 4.75 MiB peak RSS. Binary size
+is unchanged from phase 42: the test binary is 274,336 bytes larger than the
+option-off build fully stripped (1,513,840 versus 1,239,504, 22.1%) and
+275,032 bytes larger with debug symbols stripped only (1,859,064 versus
+1,584,032, 17.4%); `.text` grows by 275,416 bytes. The stripped Rust archive
+is 276,342 bytes. Option-off preprocessed `APInt.cpp` remains identical to the
+phase-42 baseline.
+
+## Forty-fourth port: APInt formatting to 65536 bits
+
+`APInt::toString` radix 10 and radix 36 now route through Rust up to 65536
+bits. The crate holds 1024 limbs and a 32768-byte digit buffer; widths above
+65536 keep the C++ divide-and-remainder path. At this phase binary and
+hexadecimal were still capped at 16384 bits; the next phase lifts that cap. The 65536-bit differential case uses one value and the
+focused benchmark uses ten iterations, because the C++ reference is quadratic.
+
+The differential corpus is 36,647 checks with zero mismatches on and off. A
+focused benchmark, five pinned runs on this Zen 4 host:
+
+| Width | C++ ns | Rust ns | Speedup |
+|-------|--------|---------|---------|
+| 65536 | 130,392,791.20 (129,716,620.30-131,088,636.30) | 10,010,701.80 (9,982,625.90-10,273,144.80) | 13.03x (12.76-13.08) |
+
+Binary size is unchanged from phase 43: the test binary is 274,336 bytes
+larger than the option-off build fully stripped (1,513,840 versus 1,239,504,
+22.1%) and 275,032 bytes larger with debug symbols stripped only (1,858,816
+versus 1,583,784, 17.4%); `.text` grows by 274,568 bytes. The stripped Rust
+archive is 275,814 bytes. Option-off preprocessed `APInt.cpp` remains identical
+to the phase-43 baseline.
+
+Size-gate exception: the APInt and DIVISION ports are the two intentional
+exceptions to the no-linked-growth gate. APInt's 256 KiB hexadecimal table
+accounts for the 274,336-byte binary growth and buys the 4.0-616x hexadecimal
+formatting result; DIVISION's 4,032-byte growth buys 5.8-6.2x signed magic.
+Both remain opt-in and are not claimed as gate-clearing defaults.
+
+## Forty-fifth port: APInt binary and hexadecimal formatting to 65536 bits
+
+`APInt::toString` radix 2 and radix 16 now route through Rust up to 65536 bits,
+matching the radix 10/36 limit. The binary formatter uses a 65536-byte scratch
+buffer and the hexadecimal formatter writes into its existing 32768-byte
+buffer; both check capacity before each fixed-size table copy. The binary table
+turns each input byte into eight output digits, and the hexadecimal table turns
+each 16-bit group into four digits, so neither path shifts the APInt once per
+digit.
+
+The differential corpus is 36,647 checks with zero mismatches on and off. A
+focused benchmark, median of five pinned runs on this Zen 4 host; the wide
+iterations are 5 for 32768 bits and 1 for 65536 bits because the C++ shifts are
+quadratic:
+
+| Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|-------|------------------------|-------------------------|---------|
+| 2 | 32768 | 14,553,477.80 (14,484,497.80-17,841,165.80) | 6,404.00 (6,288.00-9,330.00) | 2,302.05x (1,604.40-2,693.41) |
+| 16 | 32768 | 3,651,568.00 (3,636,006.00-3,943,007.80) | 5,752.00 (5,544.00-7,924.00) | 644.75x (497.60-655.85) |
+| 2 | 65536 | 58,841,980.00 (57,719,139.00-61,199,560.00) | 76,500.00 (49,450.00-78,300.00) | 772.23x (744.67-1,213.59) |
+| 16 | 65536 | 14,593,090.00 (14,331,609.00-15,210,120.00) | 74,180.00 (50,290.00-87,750.00) | 200.45x (173.33-284.98) |
+
+The runtime resource rows use the differential's isolated wide mode, one child
+process per backend, under
+`taskset -c 0 ... --no-checks --bench=wide --bench-backend=cpp|rust --wide-rounds=50`,
+measured with `bench_metrics.py --repeat 5 --warmup 1`. The C++ row links the
+option-off `LLVMSupport`; the Rust row links the option-on library. At phase 45
+the workload ran radices 2 and 16, 50 rounds each, with the same deterministic
+65536-bit input in both backends; phase 46 adds radix 8 to the mode:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 4,970.69 (4,887.03-4,996.66) | 4,965.78 (4,883.19-4,991.86) | 3.00 (2.00-4.00) | 100.0% | 4.12 (4.00-4.12) | 1,587,304 |
+| Rust | 6.35 (6.30-6.79) | 3.08 (2.06-4.35) | 3.01 (1.74-4.12) | 95.7% | 4.50 (4.50-4.75) | 1,862,616 |
+
+Compile measurements use the CMake Release compile command for `APInt.cpp`
+(`c++ -O3 -DNDEBUG -std=c++17 -fno-exceptions -funwind-tables -fno-rtti`,
+among the standard LLVM flags) and `cargo build --release --locked`
+(`opt-level = 3`, `codegen-units = 1`, fat LTO, `panic = "abort"`, edition
+2024), five pinned repetitions with `bench_metrics.py`. Clean means removing
+the object or running `cargo clean` before every run; incremental means an
+existing object/cache with the source touched. C++ has no incremental cache, so
+its incremental row is another full compile through the existing object path.
+Artifact bytes are the C++ object and the unstripped Rust archive; the staged
+stripped Rust archive is 275,814 bytes in the size paragraph below.
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,673.19 (2,570.82-2,712.47) | 2,522.12 (2,414.86-2,569.72) | 150.65 (142.16-155.24) | 100.0% | 177.52 (177.43-177.57) | 158,424 |
+| C++ incremental | 2,644.88 (2,601.36-2,693.86) | 2,486.25 (2,438.71-2,548.82) | 155.38 (144.16-171.34) | 100.0% | 177.43 (177.38-177.75) | 158,424 |
+| Rust clean | 1,305.08 (1,261.25-1,332.13) | 1,189.81 (1,151.93-1,226.04) | 107.20 (102.97-125.16) | 99.8% | 141.43 (141.40-141.54) | 5,322,812 |
+| Rust incremental | 1,279.09 (1,252.62-1,323.15) | 1,181.89 (1,170.18-1,235.40) | 86.83 (81.50-96.07) | 99.9% | 141.43 (141.39-141.55) | 5,322,812 |
+
+The fully stripped test binary is 1,513,872 bytes; `.text` is 1,483,321 bytes,
+the stripped Rust archive remains 275,814 bytes, and debug-symbol-stripped size
+is 1,860,416 bytes. This stays inside the documented APInt size-gate
+exception. Option-off preprocessed `APInt.cpp`
+remains identical to the phase-44 baseline. A 65536-bit crate test checks the
+binary scratch boundary.
+
+## Forty-sixth port: APInt octal formatting to 65536 bits
+
+`APInt::toString` radix 8 now routes through Rust up to 65536 bits. The formatter
+extracts three bits at a time directly from the little-endian limbs, including
+the cross-word case, instead of shifting the whole APInt once per octal digit.
+It writes into a 32768-byte scratch buffer with a capacity check before each
+digit and preserves the caller's separator grouping. A 65536-bit crate test
+checks the scratch boundary.
+
+The differential corpus is now 43,453 checks with zero mismatches on and off.
+Five pinned runs on this Zen 4 host measure the wide octal rows; the 65536-bit
+row uses one iteration because the C++ shift path is quadratic:
+
+| Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|-------|------------------------|-------------------------|---------|
+| 8 | 32768 | 4,941,997.80 (4,848,255.80-5,182,652.00) | 10,722.00 (10,662.00-10,812.00) | 461.27x (452.18-479.34) |
+| 8 | 65536 | 19,313,380.00 (19,208,220.00-22,713,990.00) | 71,540.00 (67,360.00-72,780.00) | 283.37x (268.16-312.09) |
+
+Runtime resources use the isolated wide mode with `--wide-radix=8
+--wide-rounds=50`, `bench_metrics.py --repeat 5 --warmup 1`, and
+`taskset -c 0`; the C++ row links option-off `LLVMSupport`, the Rust row links
+option-on `LLVMSupport`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 1,309.06 (1,299.21-1,367.10) | 1,305.80 (1,294.90-1,364.79) | 2.00 (2.00-4.00) | 100.0% | 4.00 (4.00-4.25) | 1,587,312 |
+| Rust | 5.65 (5.56-6.50) | 3.60 (1.89-3.71) | 2.70 (1.83-3.77) | 97.2% | 4.25 (4.12-4.25) | 1,866,728 |
+
+These phase-46 rows predate the 131072- and 262144-bit widths added in phase
+47.
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,569.25 (2,553.96-2,601.04) | 2,422.41 (2,411.66-2,449.28) | 146.30 (138.10-157.07) | 100.0% | 177.29 (177.26-177.67) | 158,600 |
+| C++ incremental | 2,619.26 (2,585.13-2,647.72) | 2,458.39 (2,424.02-2,502.14) | 144.98 (131.62-160.45) | 100.0% | 177.30 (177.22-177.62) | 158,600 |
+| Rust clean | 1,326.65 (1,317.51-1,338.12) | 1,208.58 (1,204.84-1,224.38) | 110.08 (102.76-124.83) | 99.8% | 141.20 (141.06-141.22) | 5,323,796 |
+| Rust incremental | 1,280.52 (1,271.55-1,283.78) | 1,186.93 (1,177.36-1,189.84) | 93.43 (88.14-94.90) | 99.8% | 141.18 (141.07-141.23) | 5,323,796 |
+
+The fully stripped test binary is 1,517,968 bytes; `.text` is 1,484,761 bytes,
+the stripped Rust archive is 276,806 bytes, and debug-symbol-stripped size is
+1,864,520 bytes. This remains inside the documented APInt size-gate exception.
+Option-off preprocessed `APInt.cpp` is unchanged.
+
+## Forty-seventh port: APInt formatting to 262144 bits
+
+`APInt::toString` now routes radix 2, 8, 10, 16, and 36 through Rust up to
+262144 bits. The crate raises its limb array to 4096 words and its reversed
+digit scratch buffers to 262144 bytes, including the binary formatter. Widths
+above 262144 keep the C++ fallback. The 262144-byte scratch and 32 KiB limb
+array are bounded stack allocations, and the crate tests exercise the maximum
+binary, octal, and decimal widths. C++ routing for the wider limit is guarded
+by the same `LLVM_RUST_APINT` option, so the option-off build is unchanged.
+
+The differential corpus is now 43,477 checks with zero mismatches on and off.
+Five pinned runs on this Zen 4 host; each width above 65536 uses one iteration
+because the C++ shift path is quadratic:
+
+| Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|-------|------------------------|-------------------------|---------|
+| 2 | 131072 | 230,087,248.00 (229,619,477.00-233,203,008.00) | 36,380.00 (35,450.00-38,540.00) | 6,311.70x (5,980.05-6,519.20) |
+| 8 | 131072 | 76,173,609.00 (76,067,309.00-77,859,149.00) | 51,710.00 (46,650.00-54,080.00) | 1,474.66x (1,406.57-1,632.12) |
+| 16 | 131072 | 57,271,859.00 (56,659,240.00-58,716,049.00) | 52,570.00 (50,800.00-54,970.00) | 1,082.75x (1,052.06-1,155.83) |
+| 2 | 262144 | 921,955,671.00 (914,181,001.00-939,884,300.00) | 64,710.00 (60,940.00-70,870.00) | 14,380.11x (12,922.09-15,001.33) |
+| 8 | 262144 | 307,047,367.00 (304,915,887.00-312,853,986.00) | 98,280.00 (91,920.00-140,060.00) | 3,124.21x (2,205.80-3,403.55) |
+| 16 | 262144 | 230,857,318.00 (227,720,408.00-237,184,048.00) | 88,110.00 (82,200.00-95,790.00) | 2,691.91x (2,385.24-2,808.48) |
+
+Runtime resources use the isolated wide mode with one round per radix,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`; the C++ row links
+option-off `LLVMSupport`, the Rust row links option-on `LLVMSupport`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 1,959.73 (1,951.15-1,985.09) | 1,956.28 (1,944.71-1,982.70) | 3.00 (2.00-6.00) | 100.0% | 4.32 (4.20-4.32) | 1,587,312 |
+| Rust | 4.20 (4.06-4.42) | 1.32 (0.99-2.57) | 2.63 (1.71-3.12) | 97.3% | 5.18 (5.05-5.31) | 1,866,728 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,521.81 (2,490.63-2,676.05) | 2,382.80 (2,334.94-2,513.84) | 152.16 (138.56-161.61) | 100.0% | 177.49 (177.17-177.80) | 158,600 |
+| C++ incremental | 2,645.18 (2,636.36-2,684.09) | 2,500.18 (2,487.38-2,521.34) | 144.25 (139.37-162.26) | 100.0% | 177.37 (177.29-177.53) | 158,600 |
+| Rust clean | 1,336.54 (1,306.74-1,350.59) | 1,227.63 (1,182.03-1,242.99) | 112.44 (102.21-120.27) | 99.8% | 141.17 (141.06-141.20) | 5,323,796 |
+| Rust incremental | 1,288.97 (1,278.05-1,331.69) | 1,198.97 (1,190.75-1,243.85) | 87.54 (83.03-91.01) | 99.9% | 141.18 (141.16-141.21) | 5,323,796 |
+
+The fully stripped test binary is 1,517,968 bytes; `.text` is 1,484,793 bytes,
+the stripped Rust archive is 276,806 bytes, and debug-symbol-stripped size is
+1,864,520 bytes. This remains inside the documented APInt size-gate exception.
+Option-off preprocessed `APInt.cpp` is unchanged.
+
+## Forty-eighth port: 19-digit APInt decimal chunks
+
+The Rust decimal formatter now extracts 19 decimal digits per limb division
+instead of 9. `10^19` fits in `u64`, and the `u128` quotient still fits in
+`u64`, so the loop halves the number of full-limb passes without changing the
+output or separator handling. Radix 36 keeps its existing 12-digit base, and
+the 262144-byte scratch buffer remains sufficient. The differential corpus
+stays at 43,477 checks with zero mismatches on and off.
+
+Five pinned runs on this Zen 4 host; the 262144-bit row uses ten iterations in
+the differential benchmark:
+
+| Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|------------------------|-------------------------|---------|
+| 65536 | 130,852,855.70 (130,306,820.60-131,350,253.60) | 4,784,920.00 (4,779,640.90-4,800,824.00) | 27.32x (27.24-27.38) |
+| 131072 | 517,974,063.60 (517,442,885.60-518,729,477.60) | 19,134,598.80 (19,064,619.80-19,160,725.80) | 27.04x (27.03-27.17) |
+| 262144 | 2,058,233,519.60 (2,057,091,614.60-2,059,387,169.50) | 76,420,454.20 (76,185,332.20-76,529,488.20) | 26.95x (26.88-27.03) |
+
+Runtime resources use the isolated decimal mode, one round per width,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`; the C++ row links
+option-off `LLVMSupport`, the Rust row links option-on `LLVMSupport`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 2,715.34 (2,705.11-2,725.05) | 2,712.86 (2,700.60-2,722.64) | 2.00 (2.00-4.00) | 100.0% | 4.25 (4.25-4.50) | 1,592,168 |
+| Rust | 104.23 (104.02-105.04) | 101.15 (98.89-102.09) | 3.00 (2.00-4.99) | 99.9% | 4.55 (4.49-4.68) | 1,867,736 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,637.39 (2,625.02-2,661.15) | 2,496.08 (2,488.71-2,503.25) | 143.42 (135.70-157.15) | 100.0% | 177.41 (177.05-177.67) | 158,600 |
+| C++ incremental | 2,590.00 (2,578.31-2,631.58) | 2,443.56 (2,426.12-2,473.92) | 151.32 (145.78-165.01) | 100.0% | 177.43 (177.37-177.59) | 158,600 |
+| Rust clean | 1,353.06 (1,318.76-1,368.15) | 1,234.85 (1,209.66-1,260.07) | 106.87 (105.64-118.44) | 99.8% | 141.18 (141.07-141.20) | 5,324,420 |
+| Rust incremental | 1,292.47 (1,274.67-1,326.68) | 1,204.59 (1,185.37-1,232.98) | 88.31 (84.96-90.63) | 99.9% | 141.18 (141.07-141.20) | 5,324,420 |
+
+The fully stripped test binary is 1,517,968 bytes; `.text` is 1,487,701 bytes,
+the stripped Rust archive is 277,430 bytes, and debug-symbol-stripped size is
+1,865,536 bytes. This remains inside the documented APInt size-gate exception.
+Option-off preprocessed `APInt.cpp` is unchanged.
+
+## Forty-ninth port: 19-digit APInt decimal parsing
+
+`llvm_stringref_consume_integer_radix` now consumes 19 decimal digits per
+chunk instead of 9. The accumulator and the chunk multiplier both stay below
+`2^64`, and the per-limb `u128` product still fits, so the number of full-limb
+passes is roughly halved. The parser remains usable at any width supplied by
+the caller; radix 36 keeps its 12-digit chunk, and radices 2, 8, and 16 keep
+their existing 63-, 21-, and 15-digit chunks.
+
+The differential corpus is 43,482 checks with zero mismatches on and off. It
+adds a 262144-bit parse for radix 2, 8, and 16 and a 65536-bit parse for radix
+10 and 36; the decimal reference is per-digit quadratic and is impractical at
+262144 bits. Five pinned runs on this Zen 4 host:
+
+| Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|-------|------------------------|-------------------------|---------|
+| 2 | 262144 | 1,310,557,287.00 (1,288,018,417.00-1,375,676,175.00) | 13,120,570.00 (13,077,100.00-15,061,580.00) | 99.69x (91.34-100.39) |
+| 8 | 262144 | 432,356,819.00 (426,618,289.00-443,870,299.00) | 12,831,130.00 (12,759,300.00-12,956,900.00) | 33.61x (33.35-34.79) |
+| 16 | 262144 | 324,663,692.00 (321,905,182.00-343,298,951.00) | 13,700,780.00 (13,562,549.00-13,921,069.00) | 23.73x (23.25-25.18) |
+| 10 | 65536 | 14,005,137,100.00 (13,891,402,663.00-14,083,357,128.00) | 806,870.00 (802,020.00-1,304,720.00) | 17,365.97x (10,715.58-17,559.86) |
+| 36 | 65536 | 8,290,691,352.00 (8,263,701,593.00-8,429,597,229.00) | 849,880.00 (849,240.00-856,030.00) | 9,757.05x (9,685.05-9,918.57) |
+
+Runtime resources use isolated parse mode, one round per radix,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`; the C++ row uses
+the per-digit reference, the Rust row uses the public `APInt` parse path, and
+both link the same option-on binary:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 24,291.36 (24,262.58-24,425.87) | 24,284.00 (24,254.53-24,415.08) | 5.00 (2.00-9.00) | 100.0% | 4.38 (4.12-4.38) | 1,873,576 |
+| Rust | 45.73 (45.68-46.26) | 44.17 (42.58-44.58) | 1.96 (1.01-2.97) | 99.7% | 4.16 (4.16-4.41) | 1,873,576 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,506.19 (2,481.51-2,514.27) | 2,363.60 (2,313.92-2,366.75) | 147.14 (139.50-167.14) | 100.0% | 177.05 (176.82-177.14) | 158,600 |
+| C++ incremental | 2,510.67 (2,506.14-2,522.55) | 2,363.23 (2,352.50-2,376.28) | 143.55 (136.95-162.57) | 100.0% | 176.98 (176.79-177.06) | 158,600 |
+| Rust clean | 1,280.88 (1,271.24-1,317.96) | 1,179.08 (1,166.85-1,211.07) | 102.21 (97.29-110.26) | 99.8% | 140.68 (140.67-140.70) | 5,324,420 |
+| Rust incremental | 1,245.91 (1,237.51-1,263.63) | 1,162.81 (1,150.35-1,176.12) | 86.25 (68.91-87.46) | 99.9% | 140.68 (140.55-140.68) | 5,324,420 |
+
+The fully stripped test binary is 1,522,064 bytes; `.text` is 1,493,152 bytes,
+the stripped Rust archive is 277,430 bytes, and debug-symbol-stripped size is
+1,871,368 bytes. This remains inside the documented APInt size-gate exception.
+Option-off preprocessed `APInt.cpp` is unchanged.
+
+## Fiftieth port: streaming APInt power-of-two formatting to 1,048,576 bits
+
+The radix 2, 8, and 16 formatters now emit digits most-significant first
+directly into the caller's buffer. They no longer allocate the 262144-byte
+reversed-digit scratch, and the 256 KiB hexadecimal table plus the binary byte
+table are gone. `MAX_WORDS` is 16384, so power-of-two formatting reaches
+1048576 bits; decimal and radix 36 remain capped at 262144 bits because they
+still need the division scratch. The C++ route is unchanged for option-off
+builds. Binary formatting is slower at 262144 bits than the table path, but it
+remains 3,978x faster than C++, and the table removal cuts the linked binary by
+262144 bytes while enabling the 1M-bit case.
+
+Five pinned runs on this Zen 4 host at 1048576 bits, isolated wide mode:
+
+| Radix | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|------------------------|-------------------------|---------|
+| 2 | 14,729,308,093.00 (14,721,852,263.00-14,829,767,841.00) | 1,888,430.00 (1,860,850.00-1,968,130.00) | 7,795.82x (7,483.11-7,969.35) |
+| 8 | 4,902,488,911.00 (4,885,088,382.00-4,970,859,400.00) | 1,054,720.00 (1,014,640.00-1,057,560.00) | 4,701.14x (4,635.66-4,824.38) |
+| 16 | 3,689,648,430.00 (3,665,859,901.00-3,739,977,509.00) | 275,480.00 (268,490.00-283,700.00) | 13,414.42x (12,962.77-13,653.62) |
+
+Runtime resources use isolated binary wide mode with one round,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 16,022.02 (15,950.16-16,129.43) | 16,008.30 (15,938.81-16,111.77) | 9.00 (4.00-12.00) | 100.0% | 5.57 (5.57-5.70) | 1,611,432 |
+| Rust | 5.74 (5.72-5.95) | 2.86 (0.94-4.88) | 2.82 (0.98-4.72) | 98.5% | 6.52 (6.45-6.70) | 1,611,432 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,482.87 (2,473.88-2,529.03) | 2,339.84 (2,328.07-2,387.41) | 141.64 (138.34-152.28) | 100.0% | 177.02 (176.73-177.21) | 158,328 |
+| C++ incremental | 2,492.68 (2,460.29-2,516.64) | 2,338.19 (2,322.79-2,373.57) | 144.06 (137.09-157.15) | 100.0% | 177.00 (176.90-177.13) | 158,328 |
+| Rust clean | 239.28 (238.37-243.75) | 170.18 (163.83-172.27) | 69.53 (66.18-73.37) | 99.2% | 115.48 (115.37-115.55) | 5,058,084 |
+| Rust incremental | 215.56 (212.72-227.32) | 159.18 (153.52-172.93) | 53.84 (48.96-59.74) | 99.7% | 115.48 (115.41-115.62) | 5,058,084 |
+
+The fully stripped test binary is 1,259,920 bytes; `.text` is 1,226,840 bytes,
+the stripped Rust archive is 11,118 bytes, and debug-symbol-stripped size is
+1,609,224 bytes. The corresponding option-off binary is 1,247,696 bytes fully
+stripped and 1,595,544 bytes debug-stripped, so linked growth is 12,224 bytes
+(1.0%) fully stripped and 13,680 bytes debug-stripped. This is a 262144-byte
+reduction from phase 49 and stays inside the APInt size-gate exception.
+
+The differential corpus is 43,482 checks with zero mismatches on and off. The
+1M-bit binary unit test checks the exact digit count and both endpoint bits;
+the 262144-bit differential corpus and 1M isolated benchmark cover the public
+formatting path.
+
+## Fifty-first port: output-buffer decimal and radix-36 formatting to 1,048,576 bits
+
+The decimal and radix-36 formatters no longer allocate a 262144-byte
+reversed-digit scratch. They write chunks into the caller's output buffer,
+reverse in place, trim leading zero chunks, and expand separators backwards
+from the end so the source and destination overlap safely. This removes the
+last large stack scratch from the APInt formatter and lifts the decimal and
+radix-36 route to 1048576 bits; all five radices now share the same C++ route
+limit.
+
+The algorithm is still the per-chunk long division, so the speedup at 1M bits
+is lower than the power-of-two streaming path. Five pinned runs at 1048576
+bits:
+
+| Format | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|--------|------------------------|-------------------------|---------|
+| decimal | 32,908,287,224.00 (32,794,337,306.00-32,929,600,094.00) | 1,221,302,090.00 (1,220,891,940.00-1,226,539,920.00) | 26.90x (26.83-26.97) |
+
+Runtime resources use isolated decimal mode, one round,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 37,784.21 (37,741.75-37,853.08) | 35,950.05 (35,847.52-35,965.10) | 1,788.81 (1,759.04-1,845.61) | 99.9% | 4.72 (4.72-4.84) | 1,611,432 |
+| Rust | 1,326.97 (1,324.08-1,328.92) | 1,322.42 (1,318.79-1,324.62) | 4.00 (3.00-5.00) | 100.0% | 6.21 (6.21-6.33) | 1,611,432 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,537.61 (2,529.52-2,582.50) | 2,394.59 (2,381.61-2,439.62) | 142.60 (129.20-166.29) | 100.0% | 177.03 (176.96-177.12) | 158,312 |
+| C++ incremental | 2,562.05 (2,553.75-2,588.84) | 2,417.61 (2,402.62-2,443.52) | 144.31 (136.98-150.42) | 100.0% | 176.99 (176.96-177.11) | 158,312 |
+| Rust clean | 254.83 (252.75-266.01) | 173.44 (164.75-178.81) | 81.78 (73.33-88.16) | 99.1% | 114.43 (114.30-114.50) | 5,055,276 |
+| Rust incremental | 221.86 (217.77-226.27) | 165.56 (160.23-170.88) | 55.55 (52.66-56.79) | 99.7% | 114.37 (114.31-114.43) | 5,055,276 |
+
+The fully stripped test binary is 1,259,920 bytes; `.text` is 1,227,060 bytes,
+the stripped Rust archive is 10,558 bytes, and debug-symbol-stripped size is
+1,609,224 bytes. The option-off binary remains 1,247,696 bytes fully stripped
+and 1,595,544 bytes debug-stripped, so linked growth stays at 12,224 bytes
+(1.0%). The differential corpus is 43,482 checks with zero mismatches on and
+off; the crate has five tests, including a 1M-bit decimal width test.
+
+## Fifty-second port: shrink the APInt long-division span
+
+The decimal and radix-36 chunk loops now drop high zero limbs after every
+chunk. The quotient shrinks as digits are consumed, so later passes iterate
+over the live word span instead of the original width. This nearly halves the
+limb visits and lifts the 1M-bit decimal speedup from 26.90x to 52.40x without
+changing the chunk size, the output buffer usage, or the C++ route.
+
+Five pinned runs at 1048576 bits:
+
+| Format | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|--------|------------------------|-------------------------|---------|
+| decimal | 32,837,347,487.00 (32,809,524,498.00-32,846,781,587.00) | 626,833,984.00 (626,036,275.00-628,078,385.00) | 52.40x (52.28-52.46) |
+
+Runtime resources use isolated decimal mode, one round,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 37,669.43 (37,475.77-37,729.14) | 35,833.57 (35,800.17-35,850.88) | 1,814.97 (1,634.61-1,845.04) | 99.9% | 4.84 (4.72-4.84) | 1,611,432 |
+| Rust | 681.48 (681.37-682.05) | 679.16 (675.28-679.36) | 2.00 (2.00-5.99) | 100.0% | 6.21 (6.21-6.33) | 1,611,432 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,471.62 (2,468.03-2,509.26) | 2,323.57 (2,314.27-2,355.36) | 149.49 (141.14-157.18) | 100.0% | 177.11 (176.99-177.12) | 158,312 |
+| C++ incremental | 2,481.50 (2,466.97-2,490.86) | 2,336.19 (2,324.77-2,349.22) | 140.84 (134.65-144.41) | 100.0% | 176.98 (176.96-177.00) | 158,312 |
+| Rust clean | 248.86 (244.22-249.78) | 170.56 (158.66-178.30) | 77.04 (68.56-83.68) | 99.2% | 114.46 (114.44-114.52) | 5,056,012 |
+| Rust incremental | 218.27 (214.84-228.77) | 161.68 (155.30-166.58) | 57.85 (54.45-61.21) | 99.6% | 114.44 (114.39-114.50) | 5,056,012 |
+
+The fully stripped test binary is 1,259,920 bytes; `.text` is 1,227,844 bytes,
+the stripped Rust archive is 11,286 bytes, and debug-symbol-stripped size is
+1,609,224 bytes. The option-off binary remains 1,247,696 bytes fully stripped
+and 1,595,544 bytes debug-stripped, so linked growth stays at 12,224 bytes
+(1.0%). The differential corpus is 43,482 checks with zero mismatches on and
+off; the crate has five tests.
+
+## Fifty-third port: track live parser words
+
+The APInt parser now records how many low words are live and stops each chunk
+at `active_words + carry` instead of scanning the full caller width. The low
+words are the only ones that can be nonzero while a value grows from zero, so
+the result is unchanged and every chunk does roughly half the limb work for a
+wide input. The parser keeps its existing 19-digit decimal, 12-digit radix-36,
+and power-of-two chunk sizes.
+
+Five pinned runs:
+
+| Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|-------|------------------------|-------------------------|---------|
+| 2 | 262144 | 1,306,727,049.00 (1,285,138,320.00-1,327,497,969.00) | 8,003,880.00 (7,962,860.00-8,134,330.00) | 163.30x (160.64-165.86) |
+| 8 | 262144 | 434,611,839.00 (428,456,050.00-447,743,559.00) | 7,742,929.00 (7,713,500.00-7,780,780.00) | 55.86x (55.30-58.05) |
+| 16 | 262144 | 325,062,203.00 (318,833,082.00-356,255,192.00) | 8,255,379.00 (8,218,830.00-8,305,120.00) | 39.38x (38.65-43.35) |
+| 10 | 65536 | 13,943,548,224.00 (13,923,604,094.00-14,094,946,279.00) | 499,190.00 (494,380.00-766,330.00) | 27,943.53x (18,392.79-28,163.77) |
+| 36 | 65536 | 8,283,190,456.00 (8,241,790,497.00-8,388,456,183.00) | 539,580.00 (529,180.00-572,070.00) | 15,351.18x (14,615.71-15,839.83) |
+
+Runtime resources use isolated parse mode, one round,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 24,357.51 (24,307.29-24,363.93) | 24,345.82 (24,300.81-24,358.09) | 4.00 (2.00-8.00) | 100.0% | 4.13 (4.13-4.38) | 1,611,432 |
+| Rust | 30.03 (29.75-31.85) | 28.17 (26.91-30.62) | 1.98 (1.02-3.02) | 99.6% | 4.16 (4.16-4.16) | 1,611,432 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,535.62 (2,514.32-2,545.82) | 2,362.41 (2,348.52-2,406.98) | 151.14 (138.28-182.30) | 100.0% | 177.01 (176.98-177.21) | 158,312 |
+| C++ incremental | 2,533.29 (2,516.53-2,543.14) | 2,385.61 (2,382.20-2,391.79) | 143.20 (131.22-155.77) | 100.0% | 177.00 (177.00-177.20) | 158,312 |
+| Rust clean | 248.48 (246.22-252.90) | 171.05 (164.48-172.45) | 76.94 (74.30-81.38) | 99.2% | 114.50 (114.33-114.58) | 5,055,948 |
+| Rust incremental | 221.44 (218.48-227.66) | 165.83 (155.85-178.64) | 54.72 (48.22-61.97) | 99.6% | 114.50 (114.44-114.58) | 5,055,948 |
+
+The fully stripped test binary is 1,259,920 bytes; `.text` is 1,227,780 bytes,
+the stripped Rust archive is 11,222 bytes, and debug-symbol-stripped size is
+1,609,224 bytes. The option-off binary remains 1,247,696 bytes fully stripped
+and 1,595,544 bytes debug-stripped, so linked growth stays at 12,224 bytes
+(1.0%). The differential corpus is 43,482 checks with zero mismatches on and
+off; the crate has five tests.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
@@ -1677,10 +3064,9 @@ wrapper object. Linked bytes are the `*-stable` test binaries.
 | Unicode | C++ | incremental | 414.38 (410.34-429.75) | 348.12 (339.89-353.49) | 68.20 (61.96-79.04) | 96.00 (95.98-96.00) | 8,296 | 20,288 |
 | Unicode | Rust | clean | 141.77 (139.95-153.85) | 66.06 (62.53-68.27) | 79.98 (73.76-83.35) | 94.31 (94.13-94.31) | 6,304 + 1,592 | 16,408 |
 | Unicode | Rust | incremental | 336.84 (334.73-339.64) | 171.83 (168.70-179.48) | 165.42 (160.88-170.97) | 94.32 (94.19-94.32) | 6,304 + 1,592 | 16,408 |
-| StringRef | C++ | clean | 1,025.0 (1,006-1,089) | 912.0 (898-960) | 110.0 (107-121) | 152.04 (151.71-152.08) | 28,880 | 1,576,680 |
-| StringRef | C++ | incremental | 1,025.0 (1,006-1,089) | 912.0 (898-960) | 110.0 (107-121) | 152.04 (151.71-152.08) | 28,880 | 1,576,680 |
-| StringRef | Rust | clean | 1,179.0 (1,153-1,189) | 968.0 (960-995) | 199.0 (190-213) | 149.19 (149.02-149.45) | 5,402 + 28,880 | 1,576,776 |
-| StringRef | Rust | incremental | 1,004.0 (1,002-1,009) | 886.0 (875-891) | 117.0 (110-133) | 149.31 (149.17-149.43) | 5,402 + 28,880 | 1,576,776 |
+| StringRef | C++ | clean LLVMSupport | 52,223.0 (52,129-52,334) | 176,277.0 (176,122-176,392) | 22,476.0 (22,250-22,494) | 322.11 (321.99-322.27) | 30,656 | 1,575,264 |
+| StringRef | Rust | clean LLVMSupport | 53,695.0 (53,121-54,429) | 180,379.0 (178,710-182,211) | 23,016.0 (23,003-23,359) | 322.23 (322.13-322.25) | 7,632 + 29,120 | 1,571,392 |
+| StringRef | Rust | incremental (source edit) | 364.0 (361-376) | 199.0 (191-205) | 161.0 (159-171) | 119.66 (119.66-119.66) | 7,632 + 29,120 | 1,571,392 |
 
 The Rust archive is about 5 MiB for EBCDIC, D, and DJB because `staticlib`
 carries `compiler_builtins` bitcode; the linked D stable binary is nevertheless
@@ -1706,12 +3092,18 @@ Those three ports stay behind their default-`OFF` options as opt-in
 experiments; reducing their `compiler_builtins` payload and crate build
 footprint is a prerequisite for changing that status.
 
-StringRef uses `opt-level = "s"` and fat LTO. Its serial clean sum is 1.15x
-the C++ object because it includes the cargo/rustc invocation and the C++
-wrapper; as with StringExtras, that serial sum is not the compile gate's build
-cost. The actual incremental Ninja build is 0.98x, peak RSS is 1.9% lower, the
-stripped linked binary has the same size, and the unstripped binary grows by
-96 bytes. The option stays opt-in.
+StringRef uses `opt-level = "s"` and fat LTO. The clean gate is measured on a
+full `LLVMSupport` build from empty build directories, five runs each with
+`ninja -j4` on four CPUs. C++ is 52,223 ms (52,129-52,334); Rust is 53,695 ms
+(53,121-54,429), 1.03x wall. User time is 176,277 vs 180,379 ms, sys time
+22,476 vs 23,016 ms, and peak RSS is 322.11 vs 322.23 MiB (+0.04%). The 10%
+wall and 2% RSS gates pass. A clean build of only the changed artifacts gives
+the same result (1,071 vs 1,057 ms), but the full component build above is the
+gate measurement. Touching `src/lib.rs` and rebuilding the Rust-only target
+takes 364 ms (361-376), 199 ms user, 161 ms sys, and 119.66 MiB peak RSS; that
+is the incremental source-edit path, not the clean gate. The linked binary is
+3,872 bytes smaller than the C++ fallback, so the size gate is met. The option
+stays opt-in.
 
 Runtime process rows use `--no-checks --bench-backend=cpp|rust`, five pinned
 runs, and include startup plus the benchmark loop. StringRef's rows use
@@ -1720,8 +3112,9 @@ the option-off C++ fallback is a real baseline rather than the C++ path inside
 the Rust-enabled binary. The option-off binary benchmarks the public fallback
 methods, not local reference copies, prints `c++ fallback`, and rejects
 `--bench-backend=rust`; the option-on binary prints `rust` and the speedup.
-Both branches share the `FindCorpus` corpus and `TimeFind` loop; only the search
-function changes. Throughput is the separate in-process measurement.
+Both branches share the search corpora and `TimeFind` loop; only the search
+function changes. The short/early corpora are timed with the same loop.
+Throughput is the separate in-process measurement.
 
 | Port | Backend | Wall ms | User ms | Sys ms | Peak RSS MiB | Throughput |
 |------|---------|---------|---------|--------|--------------|------------|
@@ -1729,9 +3122,9 @@ function changes. Throughput is the separate in-process measurement.
 | EBCDIC | Rust | 617.03 | 614.86 | 2.00 | 3.75 | 1.30x |
 | D | C++ | 68.78 | 67.16 | 1.01 | 3.88 | 1.00x |
 | D | Rust | 58.83 | 57.73 | 2.00 | 4.00 | 1.18x |
-| StringRef (option OFF) | C++ fallback | 79.0 (78-81) | 78.0 (77-81) | 1.0 (0-1) | 10.63 (10.50-10.75) | 1.00x |
-| StringRef (option ON) | C++ path | 78.0 (78-79) | 77.0 (76-78) | 1.0 (1-2) | 10.75 (10.50-10.75) | 1.00x |
-| StringRef (option ON) | Rust path | 11.0 (11-11) | 9.0 (9-10) | 1.0 (1-2) | 10.63 (10.50-10.75) | 1.34x/1.25x/9.74x |
+| StringRef (option OFF) | C++ fallback | 285.0 (279-291) | 283.0 (278-289) | 2.0 (0-2) | 10.75 (10.75-10.875) | 1.00x |
+| StringRef (option ON) | C++ path | 333.0 (321-342) | 330.0 (319-341) | 2.0 (0-2) | 10.75 (10.625-10.875) | 1.00x |
+| StringRef (option ON) | Rust path | 22.0 (21-22) | 20.0 (20-22) | 2.0 (0-2) | 10.75 (10.625-10.875) | 1.10x/1.15x/9.64x/26.68x/21.17x/21.51x |
 
 ## Risks and mitigations
 

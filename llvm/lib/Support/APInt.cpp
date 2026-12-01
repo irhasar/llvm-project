@@ -28,6 +28,15 @@
 #include <cmath>
 #include <optional>
 
+#if defined(LLVM_RUST_APINT)
+extern "C" size_t llvm_apint_to_string_radix(const uint64_t *, size_t, unsigned,
+                                             unsigned, unsigned, char *,
+                                             size_t);
+extern "C" size_t llvm_stringref_consume_integer_radix(const char *, size_t,
+                                                      unsigned, uint64_t *,
+                                                      size_t);
+#endif
+
 using namespace llvm;
 
 #define DEBUG_TYPE "apint"
@@ -2172,6 +2181,23 @@ void APInt::fromString(unsigned numbits, StringRef str, uint8_t radix) {
   else
     U.pVal = getClearedMemory(getNumWords());
 
+#if defined(LLVM_RUST_APINT)
+  if (radix == 2 || radix == 8 || radix == 10 || radix == 16 || radix == 36) {
+    SmallVector<uint64_t, 8> Words(getNumWords());
+    size_t Consumed = llvm_stringref_consume_integer_radix(
+        p, slen, radix, Words.data(), Words.size());
+    if (Consumed == slen) {
+      if (isSingleWord())
+        U.VAL = Words[0];
+      else
+        std::copy(Words.begin(), Words.end(), U.pVal);
+      if (isNeg)
+        negate();
+      return;
+    }
+  }
+#endif
+
   // Figure out if we can shift instead of multiply
   unsigned shift = (radix == 16 ? 4 : radix == 8 ? 3 : radix == 2 ? 1 : 0);
 
@@ -2289,6 +2315,25 @@ void APInt::toString(SmallVectorImpl<char> &Str, unsigned Radix, bool Signed,
     Str.push_back(*Prefix);
     ++Prefix;
   }
+
+#if defined(LLVM_RUST_APINT)
+  if ((Radix == 10 || Radix == 36 || Radix == 2 || Radix == 8 ||
+       Radix == 16) &&
+      getBitWidth() <= 1048576) {
+    unsigned Start = Str.size();
+    unsigned Cap = 2 * getBitWidth() + 2;
+    Str.resize(Start + Cap);
+    unsigned Len = llvm_apint_to_string_radix(
+        Tmp.getRawData(), Tmp.getNumWords(), Radix,
+        InsertSeparators ? Grouping : 1u, UpperCase ? 1u : 0u,
+        Str.data() + Start, Cap);
+    if (Len != 0) {
+      Str.resize(Start + Len);
+      return;
+    }
+    Str.resize(Start);
+  }
+#endif
 
   // We insert the digits backward, then reverse them to get the right order.
   unsigned StartDig = Str.size();

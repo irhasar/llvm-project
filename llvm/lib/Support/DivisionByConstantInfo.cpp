@@ -11,8 +11,34 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Support/DivisionByConstantInfo.h"
+#include <cstdint>
 
 using namespace llvm;
+
+#ifdef LLVM_RUST_DIVISION
+extern "C" {
+struct LLVMRustSignedDivisionInfo {
+  uint64_t Magic;
+  uint32_t Shift;
+  uint32_t Ok;
+};
+struct LLVMRustUnsignedDivisionInfo {
+  uint64_t Magic;
+  uint64_t MagicHi;
+  uint32_t IsAdd;
+  uint32_t PostShift;
+  uint32_t PreShift;
+  uint32_t Widen;
+  uint32_t Ok;
+};
+void llvm_division_signed(uint64_t D, uint32_t Width,
+                          LLVMRustSignedDivisionInfo *Out);
+void llvm_division_unsigned(uint64_t D, uint32_t Width,
+                            uint32_t LeadingZeros, uint32_t AllowEven,
+                            uint32_t AllowWiden,
+                            LLVMRustUnsignedDivisionInfo *Out);
+}
+#endif
 
 /// Calculate the magic numbers required to implement a signed integer division
 /// by a constant as a sequence of multiplies, adds and shifts.  Requires that
@@ -23,6 +49,19 @@ SignedDivisionByConstantInfo SignedDivisionByConstantInfo::get(const APInt &D) {
 
   // We'd be endlessly stuck in the loop.
   assert(D.getBitWidth() >= 3 && "Does not work at smaller bitwidths.");
+
+#ifdef LLVM_RUST_DIVISION
+  if (D.getBitWidth() <= 64) {
+    LLVMRustSignedDivisionInfo Out;
+    llvm_division_signed(D.getZExtValue(), D.getBitWidth(), &Out);
+    if (Out.Ok) {
+      SignedDivisionByConstantInfo Retval;
+      Retval.Magic = APInt(D.getBitWidth(), Out.Magic);
+      Retval.ShiftAmount = Out.Shift;
+      return Retval;
+    }
+  }
+#endif
 
   APInt Delta;
   APInt SignedMin = APInt::getSignedMinValue(D.getBitWidth());
@@ -76,6 +115,27 @@ UnsignedDivisionByConstantInfo::get(const APInt &D, unsigned LeadingZeros,
                                     bool AllowWidenOptimization) {
   assert(!D.isZero() && !D.isOne() && "Precondition violation.");
   assert(D.getBitWidth() > 1 && "Does not work at smaller bitwidths.");
+
+#ifdef LLVM_RUST_DIVISION
+  if (D.getBitWidth() <= 64 && LeadingZeros < D.getBitWidth()) {
+    LLVMRustUnsignedDivisionInfo Out;
+    llvm_division_unsigned(D.getZExtValue(), D.getBitWidth(), LeadingZeros,
+                           AllowEvenDivisorOptimization, AllowWidenOptimization,
+                           &Out);
+    if (Out.Ok) {
+      UnsignedDivisionByConstantInfo Retval;
+      unsigned MagicBits = Out.Widen ? D.getBitWidth() * 2 : D.getBitWidth();
+      Retval.Magic = APInt(MagicBits, Out.Magic);
+      if (Out.MagicHi)
+        Retval.Magic |= APInt(MagicBits, Out.MagicHi).shl(64);
+      Retval.IsAdd = Out.IsAdd;
+      Retval.PostShift = Out.PostShift;
+      Retval.PreShift = Out.PreShift;
+      Retval.Widen = Out.Widen;
+      return Retval;
+    }
+  }
+#endif
 
   APInt Delta;
   struct UnsignedDivisionByConstantInfo Retval;
