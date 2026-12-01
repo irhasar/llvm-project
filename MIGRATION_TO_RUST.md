@@ -2641,9 +2641,9 @@ The runtime resource rows use the differential's isolated wide mode, one child
 process per backend, under
 `taskset -c 0 ... --no-checks --bench=wide --bench-backend=cpp|rust --wide-rounds=50`,
 measured with `bench_metrics.py --repeat 5 --warmup 1`. The C++ row links the
-option-off `LLVMSupport`; the Rust row links the option-on library. The workload
-runs both radices 2 and 16, 50 rounds each, with the same deterministic
-65536-bit input in both backends:
+option-off `LLVMSupport`; the Rust row links the option-on library. At phase 45
+the workload ran radices 2 and 16, 50 rounds each, with the same deterministic
+65536-bit input in both backends; phase 46 adds radix 8 to the mode:
 
 | Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
 |---------|---------|---------|--------|-----|--------------|---------------------|
@@ -2674,6 +2674,49 @@ is 1,860,416 bytes. This stays inside the documented APInt size-gate
 exception. Option-off preprocessed `APInt.cpp`
 remains identical to the phase-44 baseline. A 65536-bit crate test checks the
 binary scratch boundary.
+
+## Forty-sixth port: APInt octal formatting to 65536 bits
+
+`APInt::toString` radix 8 now routes through Rust up to 65536 bits. The formatter
+extracts three bits at a time directly from the little-endian limbs, including
+the cross-word case, instead of shifting the whole APInt once per octal digit.
+It writes into a 32768-byte scratch buffer with a capacity check before each
+digit and preserves the caller's separator grouping. A 65536-bit crate test
+checks the scratch boundary.
+
+The differential corpus is now 43,453 checks with zero mismatches on and off.
+Five pinned runs on this Zen 4 host measure the wide octal rows; the 65536-bit
+row uses one iteration because the C++ shift path is quadratic:
+
+| Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|-------|------------------------|-------------------------|---------|
+| 8 | 32768 | 4,941,997.80 (4,848,255.80-5,182,652.00) | 10,722.00 (10,662.00-10,812.00) | 461.27x (452.18-479.34) |
+| 8 | 65536 | 19,313,380.00 (19,208,220.00-22,713,990.00) | 71,540.00 (67,360.00-72,780.00) | 283.37x (268.16-312.09) |
+
+Runtime resources use the isolated wide mode with `--wide-radix=8
+--wide-rounds=50`, `bench_metrics.py --repeat 5 --warmup 1`, and
+`taskset -c 0`; the C++ row links option-off `LLVMSupport`, the Rust row links
+option-on `LLVMSupport`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 1,309.06 (1,299.21-1,367.10) | 1,305.80 (1,294.90-1,364.79) | 2.00 (2.00-4.00) | 100.0% | 4.00 (4.00-4.25) | 1,587,312 |
+| Rust | 5.65 (5.56-6.50) | 3.60 (1.89-3.71) | 2.70 (1.83-3.77) | 97.2% | 4.25 (4.12-4.25) | 1,866,728 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,569.25 (2,553.96-2,601.04) | 2,422.41 (2,411.66-2,449.28) | 146.30 (138.10-157.07) | 100.0% | 177.29 (177.26-177.67) | 158,600 |
+| C++ incremental | 2,619.26 (2,585.13-2,647.72) | 2,458.39 (2,424.02-2,502.14) | 144.98 (131.62-160.45) | 100.0% | 177.30 (177.22-177.62) | 158,600 |
+| Rust clean | 1,326.65 (1,317.51-1,338.12) | 1,208.58 (1,204.84-1,224.38) | 110.08 (102.76-124.83) | 99.8% | 141.20 (141.06-141.22) | 5,323,796 |
+| Rust incremental | 1,280.52 (1,271.55-1,283.78) | 1,186.93 (1,177.36-1,189.84) | 93.43 (88.14-94.90) | 99.8% | 141.18 (141.07-141.23) | 5,323,796 |
+
+The fully stripped test binary is 1,517,968 bytes; `.text` is 1,484,761 bytes,
+the stripped Rust archive is 276,806 bytes, and debug-symbol-stripped size is
+1,864,520 bytes. This remains inside the documented APInt size-gate exception.
+Option-off preprocessed `APInt.cpp` is unchanged.
 
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 

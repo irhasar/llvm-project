@@ -211,7 +211,7 @@ bool check(const APInt &V, bool Signed, bool Separators, size_t &Checks,
 enum class BenchBackend { Both, Cpp, Rust };
 
 void runWideFormat(std::mt19937_64 &Rng, BenchBackend Backend,
-                   unsigned RoundsOverride) {
+                   unsigned RoundsOverride, unsigned OnlyRadix) {
   for (unsigned W : {8192u, 16384u, 32768u, 65536u}) {
     unsigned N = APInt::getNumWords(W);
     std::vector<uint64_t> Words(N);
@@ -235,7 +235,9 @@ void runWideFormat(std::mt19937_64 &Rng, BenchBackend Backend,
       return std::chrono::duration<double, std::nano>(End - Start).count() /
              Iterations;
     };
-    for (unsigned Radix : {2u, 16u}) {
+    for (unsigned Radix : {2u, 8u, 16u}) {
+      if (OnlyRadix != 0 && Radix != OnlyRadix)
+        continue;
       double Cpp = 0;
       double Rust = 0;
       if (Backend != BenchBackend::Rust)
@@ -261,6 +263,7 @@ int main(int argc, char **argv) {
   bool WideOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   unsigned WideRounds = 0;
+  unsigned WideRadix = 0;
   for (int I = 1; I != argc; ++I) {
     StringRef Arg(argv[I]);
     if (Arg == "--no-checks") {
@@ -274,6 +277,12 @@ int main(int argc, char **argv) {
     } else if (Arg.consume_front("--wide-rounds=")) {
       if (Arg.getAsInteger(10, WideRounds)) {
         std::fprintf(stderr, "invalid --wide-rounds\n");
+        return 2;
+      }
+    } else if (Arg.consume_front("--wide-radix=")) {
+      if (Arg.getAsInteger(10, WideRadix) ||
+          (WideRadix != 0 && WideRadix != 2 && WideRadix != 8 && WideRadix != 16)) {
+        std::fprintf(stderr, "invalid --wide-radix\n");
         return 2;
       }
     } else {
@@ -305,6 +314,8 @@ int main(int argc, char **argv) {
       check(V, true, true, Checks, Failures, 36, true);
       check(V, false, false, Checks, Failures, 2, false);
       check(V, false, true, Checks, Failures, 2, false);
+      check(V, false, false, Checks, Failures, 8, false);
+      check(V, false, true, Checks, Failures, 8, false);
       check(V, true, false, Checks, Failures, 16, false);
       check(V, false, true, Checks, Failures, 16, true);
     }
@@ -387,7 +398,7 @@ int main(int argc, char **argv) {
   std::printf("apint corpus: %zu checks, %zu mismatches\n", Checks, Failures);
   }
   if (WideOnly) {
-    runWideFormat(Rng, Backend, WideRounds);
+    runWideFormat(Rng, Backend, WideRounds, WideRadix);
     return Failures ? 1 : 0;
   }
 
@@ -636,7 +647,7 @@ int main(int argc, char **argv) {
       Word = Rng();
     APInt V(W, ArrayRef<uint64_t>(Words));
     unsigned Iterations = W >= 65536 ? 1 : (W >= 32768 ? 5 : 20);
-    for (unsigned Radix : {2u, 16u}) {
+    for (unsigned Radix : {2u, 8u, 16u}) {
       double Cpp = RunPowFormatN(false, V, Radix, false, Iterations);
       double Rust = RunPowFormatN(true, V, Radix, false, Iterations);
       std::printf("benchmark powfmt r=%u W=%u: c++ %.2f ns rust %.2f ns "

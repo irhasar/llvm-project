@@ -111,6 +111,7 @@ pub unsafe extern "C" fn llvm_apint_to_string_radix(
     }
     match radix {
         2 => unsafe { format_binary(&limbs, words_len, grouping, out, cap) },
+        8 => unsafe { format_octal(&limbs, words_len, grouping, out, cap) },
         10 => unsafe {
             format_limbs::<10, 1_000_000_000, 9>(&mut limbs, words_len, grouping, upper, out, cap)
         },
@@ -122,6 +123,61 @@ pub unsafe extern "C" fn llvm_apint_to_string_radix(
         },
         _ => 0,
     }
+}
+
+unsafe fn format_octal(
+    limbs: &[u64; MAX_WORDS],
+    words_len: usize,
+    grouping: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    const SCRATCH_LEN: usize = 32768;
+    let mut storage = core::mem::MaybeUninit::<[u8; SCRATCH_LEN]>::uninit();
+    let reversed_ptr = storage.as_mut_ptr() as *mut u8;
+    let mut len = 0usize;
+    let total_bits = words_len * 64;
+    let mut bit = 0usize;
+    while bit < total_bits {
+        let word = bit / 64;
+        let shift = bit % 64;
+        let mut value = limbs[word] >> shift;
+        if shift > 61 && word + 1 < words_len {
+            value |= limbs[word + 1] << (64 - shift);
+        }
+        if len + 1 > SCRATCH_LEN {
+            return 0;
+        }
+        *reversed_ptr.add(len) = b'0' + (value & 7) as u8;
+        len += 1;
+        bit += 3;
+    }
+    let reversed = core::slice::from_raw_parts_mut(reversed_ptr, len);
+    reversed.reverse();
+    let mut first = 0usize;
+    while first + 1 < len && reversed[first] == b'0' {
+        first += 1;
+    }
+    let digits_len = len - first;
+    let grouping = grouping.max(1) as usize;
+    let extra = if grouping > 1 {
+        (digits_len - 1) / grouping
+    } else {
+        0
+    };
+    if digits_len + extra > cap {
+        return 0;
+    }
+    let mut o = 0usize;
+    for i in 0..digits_len {
+        if grouping > 1 && i > 0 && (digits_len - i) % grouping == 0 {
+            *out.add(o) = b'\'';
+            o += 1;
+        }
+        *out.add(o) = reversed[first + i];
+        o += 1;
+    }
+    o
 }
 
 const fn make_hex_table() -> [u32; 65536] {
@@ -355,6 +411,27 @@ mod tests {
             llvm_apint_to_string_radix(words.as_ptr(), 32, 10, 1, 0, out.as_mut_ptr(), out.len())
         };
         assert!(n > 0);
+    }
+
+    #[test]
+    fn max_width_octal_fits_scratch() {
+        let mut words = [0u64; MAX_WORDS];
+        words[0] = 1;
+        words[MAX_WORDS - 1] = 1u64 << 62;
+        let mut out = [0u8; 32768];
+        let n = unsafe {
+            llvm_apint_to_string_radix(
+                words.as_ptr(),
+                MAX_WORDS,
+                8,
+                1,
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n > 21000);
+        assert!(n <= out.len());
     }
 
     #[test]
