@@ -2989,6 +2989,50 @@ and 1,595,544 bytes debug-stripped, so linked growth stays at 12,224 bytes
 (1.0%). The differential corpus is 43,482 checks with zero mismatches on and
 off; the crate has five tests.
 
+## Fifty-third port: track live parser words
+
+The APInt parser now records how many low words are live and stops each chunk
+at `active_words + carry` instead of scanning the full caller width. The low
+words are the only ones that can be nonzero while a value grows from zero, so
+the result is unchanged and every chunk does roughly half the limb work for a
+wide input. The parser keeps its existing 19-digit decimal, 12-digit radix-36,
+and power-of-two chunk sizes.
+
+Five pinned runs:
+
+| Radix | Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|-------|------------------------|-------------------------|---------|
+| 2 | 262144 | 1,306,727,049.00 (1,285,138,320.00-1,327,497,969.00) | 8,003,880.00 (7,962,860.00-8,134,330.00) | 163.30x (160.64-165.86) |
+| 8 | 262144 | 434,611,839.00 (428,456,050.00-447,743,559.00) | 7,742,929.00 (7,713,500.00-7,780,780.00) | 55.86x (55.30-58.05) |
+| 16 | 262144 | 325,062,203.00 (318,833,082.00-356,255,192.00) | 8,255,379.00 (8,218,830.00-8,305,120.00) | 39.38x (38.65-43.35) |
+| 10 | 65536 | 13,943,548,224.00 (13,923,604,094.00-14,094,946,279.00) | 499,190.00 (494,380.00-766,330.00) | 27,943.53x (18,392.79-28,163.77) |
+| 36 | 65536 | 8,283,190,456.00 (8,241,790,497.00-8,388,456,183.00) | 539,580.00 (529,180.00-572,070.00) | 15,351.18x (14,615.71-15,839.83) |
+
+Runtime resources use isolated parse mode, one round,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 24,357.51 (24,307.29-24,363.93) | 24,345.82 (24,300.81-24,358.09) | 4.00 (2.00-8.00) | 100.0% | 4.13 (4.13-4.38) | 1,611,432 |
+| Rust | 30.03 (29.75-31.85) | 28.17 (26.91-30.62) | 1.98 (1.02-3.02) | 99.6% | 4.16 (4.16-4.16) | 1,611,432 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,535.62 (2,514.32-2,545.82) | 2,362.41 (2,348.52-2,406.98) | 151.14 (138.28-182.30) | 100.0% | 177.01 (176.98-177.21) | 158,312 |
+| C++ incremental | 2,533.29 (2,516.53-2,543.14) | 2,385.61 (2,382.20-2,391.79) | 143.20 (131.22-155.77) | 100.0% | 177.00 (177.00-177.20) | 158,312 |
+| Rust clean | 248.48 (246.22-252.90) | 171.05 (164.48-172.45) | 76.94 (74.30-81.38) | 99.2% | 114.50 (114.33-114.58) | 5,055,948 |
+| Rust incremental | 221.44 (218.48-227.66) | 165.83 (155.85-178.64) | 54.72 (48.22-61.97) | 99.6% | 114.50 (114.44-114.58) | 5,055,948 |
+
+The fully stripped test binary is 1,259,920 bytes; `.text` is 1,227,780 bytes,
+the stripped Rust archive is 11,222 bytes, and debug-symbol-stripped size is
+1,609,224 bytes. The option-off binary remains 1,247,696 bytes fully stripped
+and 1,595,544 bytes debug-stripped, so linked growth stays at 12,224 bytes
+(1.0%). The differential corpus is 43,482 checks with zero mismatches on and
+off; the crate has five tests.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

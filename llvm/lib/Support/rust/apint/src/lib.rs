@@ -43,6 +43,7 @@ pub unsafe extern "C" fn llvm_stringref_consume_integer_radix(
     let bytes = unsafe { core::slice::from_raw_parts(src, src_len) };
     let mut pos = 0usize;
     let mut consumed = 0usize;
+    let mut active_words = 0usize;
     while pos < bytes.len() {
         let mut chunk = 0u64;
         let mut n = 0usize;
@@ -69,14 +70,17 @@ pub unsafe extern "C" fn llvm_stringref_consume_integer_radix(
             mul *= radix as u64;
         }
         let mut carry = chunk as u128;
-        for w in 0..words_len {
+        let mut w = 0usize;
+        while w < active_words || carry != 0 {
+            if w == words_len {
+                return 0;
+            }
             let cur = unsafe { *out.add(w) } as u128 * mul as u128 + carry;
             unsafe { *out.add(w) = cur as u64 };
             carry = cur >> 64;
+            w += 1;
         }
-        if carry != 0 {
-            return 0;
-        }
+        active_words = w;
         consumed += n;
     }
     consumed
