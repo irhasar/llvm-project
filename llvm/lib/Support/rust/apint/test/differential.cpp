@@ -258,9 +258,51 @@ void runWideFormat(std::mt19937_64 &Rng, BenchBackend Backend,
   }
 }
 
+void runWideDecimal(std::mt19937_64 &Rng, BenchBackend Backend,
+                    unsigned RoundsOverride) {
+  for (unsigned W : {65536u, 131072u, 262144u}) {
+    unsigned N = APInt::getNumWords(W);
+    std::vector<uint64_t> Words(N);
+    for (auto &Word : Words)
+      Word = Rng();
+    APInt V(W, ArrayRef<uint64_t>(Words));
+    unsigned Iterations = RoundsOverride ? RoundsOverride : 1;
+    auto Run = [&](bool Rust) {
+      volatile size_t Sink = 0;
+      auto Start = std::chrono::steady_clock::now();
+      for (unsigned R = 0; R != Iterations; ++R) {
+        SmallVector<char, 256> Str;
+        if (Rust)
+          V.toString(Str, 10, false, false, false, false);
+        else
+          refToString(V, Str, false, false, 10, false);
+        Sink += Str.size();
+      }
+      auto End = std::chrono::steady_clock::now();
+      return std::chrono::duration<double, std::nano>(End - Start).count() /
+             Iterations;
+    };
+    double Cpp = 0;
+    double Rust = 0;
+    if (Backend != BenchBackend::Rust)
+      Cpp = Run(false);
+    if (Backend != BenchBackend::Cpp)
+      Rust = Run(true);
+    if (Backend == BenchBackend::Both)
+      std::printf("benchmark decimal W=%u: c++ %.2f ns rust %.2f ns speedup "
+                  "%.2fx\n",
+                  W, Cpp, Rust, Cpp / Rust);
+    else if (Backend == BenchBackend::Cpp)
+      std::printf("benchmark decimal W=%u: c++ %.2f ns\n", W, Cpp);
+    else
+      std::printf("benchmark decimal W=%u: rust %.2f ns\n", W, Rust);
+  }
+}
+
 int main(int argc, char **argv) {
   bool NoChecks = false;
   bool WideOnly = false;
+  bool DecimalOnly = false;
   BenchBackend Backend = BenchBackend::Both;
   unsigned WideRounds = 0;
   unsigned WideRadix = 0;
@@ -270,6 +312,8 @@ int main(int argc, char **argv) {
       NoChecks = true;
     } else if (Arg == "--bench=wide") {
       WideOnly = true;
+    } else if (Arg == "--bench=decimal") {
+      DecimalOnly = true;
     } else if (Arg == "--bench-backend=cpp") {
       Backend = BenchBackend::Cpp;
     } else if (Arg == "--bench-backend=rust") {
@@ -399,6 +443,10 @@ int main(int argc, char **argv) {
   }
   if (WideOnly) {
     runWideFormat(Rng, Backend, WideRounds, WideRadix);
+    return Failures ? 1 : 0;
+  }
+  if (DecimalOnly) {
+    runWideDecimal(Rng, Backend, WideRounds);
     return Failures ? 1 : 0;
   }
 

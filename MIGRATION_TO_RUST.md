@@ -2768,6 +2768,48 @@ the stripped Rust archive is 276,806 bytes, and debug-symbol-stripped size is
 1,864,520 bytes. This remains inside the documented APInt size-gate exception.
 Option-off preprocessed `APInt.cpp` is unchanged.
 
+## Forty-eighth port: 19-digit APInt decimal chunks
+
+The Rust decimal formatter now extracts 19 decimal digits per limb division
+instead of 9. `10^19` fits in `u64`, and the `u128` quotient still fits in
+`u64`, so the loop halves the number of full-limb passes without changing the
+output or separator handling. Radix 36 keeps its existing 12-digit base, and
+the 262144-byte scratch buffer remains sufficient. The differential corpus
+stays at 43,477 checks with zero mismatches on and off.
+
+Five pinned runs on this Zen 4 host; the 262144-bit row uses ten iterations in
+the differential benchmark:
+
+| Width | C++ ns (median, range) | Rust ns (median, range) | Speedup |
+|-------|------------------------|-------------------------|---------|
+| 65536 | 130,852,855.70 (130,306,820.60-131,350,253.60) | 4,784,920.00 (4,779,640.90-4,800,824.00) | 27.32x (27.24-27.38) |
+| 131072 | 517,974,063.60 (517,442,885.60-518,729,477.60) | 19,134,598.80 (19,064,619.80-19,160,725.80) | 27.04x (27.03-27.17) |
+| 262144 | 2,058,233,519.60 (2,057,091,614.60-2,059,387,169.50) | 76,420,454.20 (76,185,332.20-76,529,488.20) | 26.95x (26.88-27.03) |
+
+Runtime resources use the isolated decimal mode, one round per width,
+`bench_metrics.py --repeat 5 --warmup 1`, and `taskset -c 0`; the C++ row links
+option-off `LLVMSupport`, the Rust row links option-on `LLVMSupport`:
+
+| Backend | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Linked binary bytes |
+|---------|---------|---------|--------|-----|--------------|---------------------|
+| C++ | 2,715.34 (2,705.11-2,725.05) | 2,712.86 (2,700.60-2,722.64) | 2.00 (2.00-4.00) | 100.0% | 4.25 (4.25-4.50) | 1,592,168 |
+| Rust | 104.23 (104.02-105.04) | 101.15 (98.89-102.09) | 3.00 (2.00-4.99) | 99.9% | 4.55 (4.49-4.68) | 1,867,736 |
+
+Compile resources use the same flags and five pinned `bench_metrics.py` runs as
+phase 45:
+
+| Compile | Wall ms | User ms | Sys ms | CPU | Peak RSS MiB | Artifact bytes |
+|---------|---------|---------|--------|-----|--------------|----------------|
+| C++ clean | 2,637.39 (2,625.02-2,661.15) | 2,496.08 (2,488.71-2,503.25) | 143.42 (135.70-157.15) | 100.0% | 177.41 (177.05-177.67) | 158,600 |
+| C++ incremental | 2,590.00 (2,578.31-2,631.58) | 2,443.56 (2,426.12-2,473.92) | 151.32 (145.78-165.01) | 100.0% | 177.43 (177.37-177.59) | 158,600 |
+| Rust clean | 1,353.06 (1,318.76-1,368.15) | 1,234.85 (1,209.66-1,260.07) | 106.87 (105.64-118.44) | 99.8% | 141.18 (141.07-141.20) | 5,324,420 |
+| Rust incremental | 1,292.47 (1,274.67-1,326.68) | 1,204.59 (1,185.37-1,232.98) | 88.31 (84.96-90.63) | 99.9% | 141.18 (141.07-141.20) | 5,324,420 |
+
+The fully stripped test binary is 1,517,968 bytes; `.text` is 1,487,701 bytes,
+the stripped Rust archive is 277,430 bytes, and debug-symbol-stripped size is
+1,865,536 bytes. This remains inside the documented APInt size-gate exception.
+Option-off preprocessed `APInt.cpp` is unchanged.
+
 ## Resource measurements for EBCDIC, D, DJB, Unicode, and StringRef
 
 Compile rows are medians of five pinned runs (`taskset -c 0`), with the

@@ -113,7 +113,9 @@ pub unsafe extern "C" fn llvm_apint_to_string_radix(
         2 => unsafe { format_binary(&limbs, words_len, grouping, out, cap) },
         8 => unsafe { format_octal(&limbs, words_len, grouping, out, cap) },
         10 => unsafe {
-            format_limbs::<10, 1_000_000_000, 9>(&mut limbs, words_len, grouping, upper, out, cap)
+            format_limbs::<10, 10_000_000_000_000_000_000, 19>(
+                &mut limbs, words_len, grouping, upper, out, cap,
+            )
         },
         16 => unsafe { format_hex(&limbs, words_len, grouping, upper, out, cap) },
         36 => unsafe {
