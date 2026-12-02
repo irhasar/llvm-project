@@ -1,10 +1,11 @@
 //! Instructions and their operand shapes.
 
 use core::fmt;
+use core::num::NonZeroU64;
 use std::sync::Arc;
 
 use crate::constant::ConstId;
-use crate::function::{BlockId, LocalId};
+use crate::function::BlockId;
 use crate::ty::TypeId;
 use crate::value::Operand;
 
@@ -303,45 +304,103 @@ impl IntFlags {
 
 /// Fast-math flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FastMath {
-    pub fast: bool,
-    pub nnan: bool,
-    pub ninf: bool,
-    pub nsz: bool,
-    pub arcp: bool,
-    pub contract: bool,
-    pub afn: bool,
-    pub reassoc: bool,
-}
+pub struct FastMath(u8);
 
 impl FastMath {
+    const FAST: u8 = 1 << 0;
+    const NNAN: u8 = 1 << 1;
+    const NINF: u8 = 1 << 2;
+    const NSZ: u8 = 1 << 3;
+    const ARCP: u8 = 1 << 4;
+    const CONTRACT: u8 = 1 << 5;
+    const AFN: u8 = 1 << 6;
+    const REASSOC: u8 = 1 << 7;
+
+    /// Returns true for `fast`.
+    #[inline]
+    pub const fn fast(self) -> bool {
+        self.0 & Self::FAST != 0
+    }
+
+    /// Returns true for `nnan`.
+    #[inline]
+    pub const fn nnan(self) -> bool {
+        self.0 & Self::NNAN != 0
+    }
+
+    /// Returns true for `ninf`.
+    #[inline]
+    pub const fn ninf(self) -> bool {
+        self.0 & Self::NINF != 0
+    }
+
+    /// Returns true for `nsz`.
+    #[inline]
+    pub const fn nsz(self) -> bool {
+        self.0 & Self::NSZ != 0
+    }
+
+    /// Returns true for `arcp`.
+    #[inline]
+    pub const fn arcp(self) -> bool {
+        self.0 & Self::ARCP != 0
+    }
+
+    /// Returns true for `contract`.
+    #[inline]
+    pub const fn contract(self) -> bool {
+        self.0 & Self::CONTRACT != 0
+    }
+
+    /// Returns true for `afn`.
+    #[inline]
+    pub const fn afn(self) -> bool {
+        self.0 & Self::AFN != 0
+    }
+
+    /// Returns true for `reassoc`.
+    #[inline]
+    pub const fn reassoc(self) -> bool {
+        self.0 & Self::REASSOC != 0
+    }
+
     /// Returns true when no flag is set.
+    #[inline]
     pub const fn is_empty(self) -> bool {
-        !self.fast
-            && !self.nnan
-            && !self.ninf
-            && !self.nsz
-            && !self.arcp
-            && !self.contract
-            && !self.afn
-            && !self.reassoc
+        self.0 == 0
     }
 
     /// Adds one flag by name. Returns false for an unknown name.
     pub fn set(&mut self, name: &str) -> bool {
-        match name {
-            "fast" => self.fast = true,
-            "nnan" => self.nnan = true,
-            "ninf" => self.ninf = true,
-            "nsz" => self.nsz = true,
-            "arcp" => self.arcp = true,
-            "contract" => self.contract = true,
-            "afn" => self.afn = true,
-            "reassoc" => self.reassoc = true,
+        let flag = match name {
+            "fast" => Self::FAST,
+            "nnan" => Self::NNAN,
+            "ninf" => Self::NINF,
+            "nsz" => Self::NSZ,
+            "arcp" => Self::ARCP,
+            "contract" => Self::CONTRACT,
+            "afn" => Self::AFN,
+            "reassoc" => Self::REASSOC,
             _ => return false,
-        }
+        };
+        self.0 |= flag;
         true
     }
+}
+
+/// Instruction alignment; zero is not a valid alignment.
+pub type Alignment = Option<NonZeroU64>;
+
+/// Encodes an optional alignment.
+#[inline]
+pub fn alignment(value: Option<u64>) -> Alignment {
+    value.map(|value| NonZeroU64::new(value).expect("alignment must be non-zero"))
+}
+
+/// Decodes an optional alignment.
+#[inline]
+pub fn alignment_value(align: Alignment) -> Option<u64> {
+    align.map(NonZeroU64::get)
 }
 
 /// One `getelementptr` index.
@@ -652,7 +711,6 @@ impl fmt::Display for Attribute {
 /// One instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
-    pub result: Option<LocalId>,
     pub kind: InstKind,
 }
 
@@ -690,13 +748,21 @@ pub struct CallData {
     pub attr_group: Option<u32>,
 }
 
+/// Payload for a `catchswitch` instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatchSwitchData {
+    pub parent_pad: Option<Operand>,
+    pub handlers: Vec<BlockId>,
+    pub unwind_dest: Option<BlockId>,
+}
+
 /// Payload for a `cmpxchg` instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CmpXchgData {
     pub ptr: Operand,
     pub cmp: Operand,
     pub new: Operand,
-    pub align: Option<u64>,
+    pub align: Alignment,
     pub volatile: bool,
     pub success: AtomicOrdering,
     pub failure: AtomicOrdering,
@@ -740,14 +806,14 @@ pub enum InstKind {
     Alloca {
         elem_ty: TypeId,
         count: Option<Operand>,
-        align: Option<u64>,
+        align: Alignment,
         inalloca: bool,
         addrspace: u32,
     },
     Load {
         ty: TypeId,
         ptr: Operand,
-        align: Option<u64>,
+        align: Alignment,
         volatile: bool,
         ordering: AtomicOrdering,
         syncscope: SyncScope,
@@ -755,7 +821,7 @@ pub enum InstKind {
     Store {
         value: Operand,
         ptr: Operand,
-        align: Option<u64>,
+        align: Alignment,
         volatile: bool,
         ordering: AtomicOrdering,
         syncscope: SyncScope,
@@ -764,7 +830,7 @@ pub enum InstKind {
         op: AtomicRmwOp,
         ptr: Operand,
         value: Operand,
-        align: Option<u64>,
+        align: Alignment,
         volatile: bool,
         ordering: AtomicOrdering,
         syncscope: SyncScope,
@@ -773,10 +839,10 @@ pub enum InstKind {
         data: Box<CmpXchgData>,
     },
     Gep {
-        flags: u32,
+        flags: u8,
         source_ty: TypeId,
         ptr: Operand,
-        indices: Vec<GepIndex>,
+        indices: Box<[GepIndex]>,
     },
     Call {
         tail: TailKind,
@@ -785,7 +851,7 @@ pub enum InstKind {
     CallBr {
         data: Box<CallData>,
         default_dest: BlockId,
-        indirect_dests: Vec<BlockId>,
+        indirect_dests: Box<[BlockId]>,
     },
     Invoke {
         data: Box<CallData>,
@@ -801,17 +867,15 @@ pub enum InstKind {
         value: Operand,
     },
     CatchSwitch {
-        parent_pad: Option<Operand>,
-        handlers: Vec<BlockId>,
-        unwind_dest: Option<BlockId>,
+        data: Box<CatchSwitchData>,
     },
     CatchPad {
         parent_pad: Option<Operand>,
-        args: Vec<Operand>,
+        args: Box<[Operand]>,
     },
     CleanupPad {
         parent_pad: Option<Operand>,
-        args: Vec<Operand>,
+        args: Box<[Operand]>,
     },
     CatchRet {
         catch_pad: Operand,
@@ -850,11 +914,11 @@ pub enum InstKind {
     Switch {
         value: Operand,
         default: BlockId,
-        cases: Vec<(ConstId, BlockId)>,
+        cases: Box<[(ConstId, BlockId)]>,
     },
     ExtractValue {
         aggregate: Operand,
-        indices: Vec<u32>,
+        indices: Box<[u32]>,
     },
     InsertValue {
         data: Box<InsertValueData>,
@@ -886,7 +950,7 @@ pub enum InstKind {
     },
     IndirectBr {
         address: Operand,
-        destinations: Vec<BlockId>,
+        destinations: Box<[BlockId]>,
     },
     Unreachable,
 }

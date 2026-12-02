@@ -1,15 +1,18 @@
 //! LLVM bitcode reader for the Track B IR subset.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
     ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, FastMath, FcmpPred, FuncId, Function,
-    GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId, InstKind, IntFlags,
-    LandingPadClause, Linkage, Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind,
-    ThreadLocal, Type, TypeId, Visibility,
+    GepExpr, GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InlineAsmData, InsertValueData,
+    InstId, InstKind, IntFlags, LandingPadClause, Linkage, Metadata, MetadataId, MetadataOperand,
+    Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId,
+    Visibility, decode_name_bytes,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -29,6 +32,17 @@ const VALUE_SYMTAB_BLOCK: u32 = 14;
 const TYPE_BLOCK: u32 = 17;
 const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
 const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
+const METADATA_BLOCK: u32 = 15;
+const METADATA_ATTACHMENT_BLOCK: u32 = 16;
+const METADATA_STRING_OLD: u64 = 1;
+const METADATA_VALUE: u64 = 2;
+const METADATA_NODE: u64 = 3;
+const METADATA_NAME: u64 = 4;
+const METADATA_DISTINCT_NODE: u64 = 5;
+const METADATA_NAMED_NODE: u64 = 10;
+const METADATA_STRINGS: u64 = 35;
+const METADATA_INDEX_OFFSET: u64 = 38;
+const METADATA_INDEX: u64 = 39;
 
 const MODULE_VERSION: u64 = 1;
 const MODULE_TRIPLE: u64 = 2;
@@ -167,10 +181,10 @@ pub struct ReadOptions {
     pub llvm19_compat: bool,
 }
 
-fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<&[u8]> {
+fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<(usize, &[u8])> {
     const WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b];
     if bytes.len() < 20 || bytes[..4] != WRAPPER_MAGIC {
-        return Ok(bytes);
+        return Ok((0, bytes));
     }
     let word = |offset: usize| {
         u32::from_le_bytes([
@@ -186,7 +200,7 @@ fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<&[u8]> {
         return Err(Error::bitcode("invalid bitcode wrapper offset"));
     }
     let end = offset.saturating_add(size).min(bytes.len());
-    Ok(&bytes[offset..end])
+    Ok((offset, &bytes[offset..end]))
 }
 
 /// Reads a bitcode file into a module.
@@ -196,7 +210,17 @@ pub fn read_bitcode(bytes: &[u8]) -> Result<Module> {
 
 /// Reads a bitcode file with explicit options.
 pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<Module> {
-    let bytes = unwrap_bitcode_wrapper(bytes)?;
+    read_bitcode_with_release(bytes, options, |_| {})
+}
+
+/// Decodes a module and reports the byte offset reached while replaying the
+/// module block. A memory-mapped caller can release pages behind the reader.
+pub fn read_bitcode_with_release(
+    bytes: &[u8],
+    options: ReadOptions,
+    mut release: impl FnMut(usize),
+) -> Result<Module> {
+    let (wrapper_offset, bytes) = unwrap_bitcode_wrapper(bytes)?;
     let mut stream = ModuleStream::open(bytes)?;
     let target_triple = stream.target_triple().map(<[u8]>::to_vec);
     let mut reader = Reader {
@@ -205,20 +229,25 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
         sections: Vec::new(),
         gc_names: Vec::new(),
         types: Vec::new(),
-        values: Vec::new(),
+        values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
         pending_block_addresses: Vec::new(),
         pending_personalities: Vec::new(),
         pending_prefixes: Vec::new(),
         pending_prologues: Vec::new(),
-        defined_functions: Vec::new(),
+        defined_functions: Vec::with_capacity((bytes.len() / 512).clamp(4, 1 << 20)),
         next_body: 0,
         attr_groups: FastHashMap::default(),
         attr_lists: Vec::new(),
         attr_budget: bytes.len().saturating_mul(8).saturating_add(4096),
+        metadata_budget: bytes.len().saturating_mul(8).saturating_add(4096),
         operand_bundle_tags: Vec::new(),
         sync_scope_names: Vec::new(),
+        metadata_ids: Vec::new(),
+        next_metadata_id: 0,
         next_unnamed: 0,
+        slot_symbols: Vec::new(),
+        block_slot_symbols: Vec::new(),
         llvm19_compat: options.llvm19_compat,
     };
     reader.module.llvm19_compat = options.llvm19_compat;
@@ -228,7 +257,10 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
                 .map_err(|_| Error::bitcode("target triple is not valid UTF-8"))?,
         );
     }
-    stream.for_each_item(&mut |item| reader.read_module_item(item))?;
+    stream.for_each_item(&mut |item| reader.read_module_item(item), &mut |position| {
+        release(wrapper_offset + position.saturating_sub(64 * 1024));
+    })?;
+    reader.finish_metadata()?;
     reader.validate_constant_cycles()?;
     reader.resolve_personalities()?;
     reader.resolve_globals()?;
@@ -240,7 +272,7 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
 struct Reader {
     module: Module,
     strtab: Vec<u8>,
-    sections: Vec<String>,
+    sections: Vec<Rc<str>>,
     gc_names: Vec<String>,
     types: Vec<TypeId>,
     values: Vec<ValueRef>,
@@ -254,9 +286,14 @@ struct Reader {
     attr_groups: FastHashMap<u64, (u32, Arc<Vec<Attribute>>)>,
     attr_lists: Vec<Arc<Vec<(u32, Arc<Vec<Attribute>>)>>>,
     attr_budget: usize,
+    metadata_budget: usize,
     operand_bundle_tags: Vec<String>,
     sync_scope_names: Vec<String>,
+    metadata_ids: Vec<Option<MetadataId>>,
+    next_metadata_id: u64,
     next_unnamed: u32,
+    slot_symbols: Vec<Option<Symbol>>,
+    block_slot_symbols: Vec<Option<Symbol>>,
     llvm19_compat: bool,
 }
 
@@ -278,14 +315,14 @@ impl Reader {
                 }
             }
         }
-        for item in block.items {
+        for item in &block.items {
             self.read_module_item(item)?;
         }
         Ok(())
     }
 
-    fn read_module_item(&mut self, item: Item) -> Result<()> {
-        match &item {
+    fn read_module_item(&mut self, item: &Item) -> Result<()> {
+        match item {
             Item::Record(record) => match record.code {
                 MODULE_VERSION => {}
                 MODULE_TRIPLE => {
@@ -317,7 +354,7 @@ impl Reader {
                 MODULE_SECTIONNAME => {
                     let name = bytes_to_utf8(&record.operands)
                         .ok_or_else(|| Error::bitcode("section name is not valid UTF-8"))?;
-                    self.sections.push(name);
+                    self.sections.push(Rc::from(name));
                 }
                 MODULE_GCNAME => {
                     let name = bytes_to_utf8(&record.operands)
@@ -339,6 +376,7 @@ impl Reader {
                 }
                 OPERAND_BUNDLE_TAGS_BLOCK => self.read_operand_bundle_tags(child)?,
                 SYNC_SCOPE_NAMES_BLOCK => self.read_sync_scope_names(child)?,
+                METADATA_BLOCK => self.read_metadata_block(child)?,
                 FUNCTION_BLOCK => self.read_body(child)?,
                 _ => {}
             },
@@ -762,14 +800,22 @@ impl Reader {
         let mut function = Function::new(symbol, ty);
         function.is_declaration = is_declaration;
         function.linkage = linkage;
-        function.align = align;
+        if align.is_some() {
+            function.set_align(align);
+        }
         function.visibility = visibility;
         function.unnamed_addr = unnamed_addr;
         function.local_unnamed_addr = local_unnamed_addr;
         function.dso_local = dso_local;
-        function.comdat = comdat;
-        function.section = section;
-        function.gc = gc;
+        if comdat.is_some() {
+            function.set_comdat(comdat);
+        }
+        if section.is_some() {
+            function.set_section(section);
+        }
+        if gc.is_some() {
+            function.set_gc(gc);
+        }
         function.calling_conv = calling_conv;
         function.addrspace = u32::try_from(record.operands.get(18).copied().unwrap_or(0))
             .map_err(|_| Error::bitcode("function address space is out of range"))?;
@@ -785,16 +831,17 @@ impl Reader {
                 u32::MAX => {
                     function.attrs = attrs.clone();
                     if !attrs.is_empty() {
-                        function.attr_group = Some(self.attribute_group(attrs)?);
+                        function.set_attr_group(Some(self.attribute_group(attrs)?));
                     }
                 }
                 _ => {
-                    let Some(param) = function.params.get_mut(*index as usize - 1) else {
+                    let param = *index as usize - 1;
+                    if param >= function.param_count() {
                         return Err(Error::bitcode(format!(
                             "attribute index {index} is out of range"
                         )));
-                    };
-                    param.attrs = attrs.clone();
+                    }
+                    function.set_param_attrs(param, attrs.clone());
                 }
             }
         }
@@ -897,6 +944,190 @@ impl Reader {
         Ok(())
     }
 
+    fn read_metadata_block(&mut self, block: &Block) -> Result<()> {
+        let records: Vec<&Record> = block.records().collect();
+        let mut index = 0;
+        while index < records.len() {
+            let record = records[index];
+            match record.code {
+                METADATA_STRING_OLD => {
+                    let text = record
+                        .operands
+                        .iter()
+                        .map(|byte| *byte as u8)
+                        .collect::<Vec<_>>();
+                    self.push_metadata(Metadata::String(Rc::from(text)))?;
+                }
+                METADATA_STRINGS => self.read_metadata_strings(record)?,
+                METADATA_VALUE => {
+                    if record.operands.len() != 2 {
+                        return Err(Error::bitcode("invalid metadata value record"));
+                    }
+                    let ty = self.type_at(record.operands[0])?;
+                    let value = self.resolve_const(
+                        u32::try_from(record.operands[1])
+                            .map_err(|_| Error::bitcode("metadata value id is out of range"))?,
+                    )?;
+                    self.push_metadata(Metadata::Value { ty, value })?;
+                }
+                METADATA_NODE | METADATA_DISTINCT_NODE => {
+                    let distinct = record.code == METADATA_DISTINCT_NODE;
+                    let mut operands = Vec::with_capacity(record.operands.len());
+                    for operand in &record.operands {
+                        if *operand == 0 {
+                            operands.push(MetadataOperand::Null);
+                        } else {
+                            let id = self.metadata_slot(*operand)?;
+                            operands.push(MetadataOperand::Node(id));
+                        }
+                    }
+                    self.push_metadata(Metadata::Node { distinct, operands })?;
+                }
+                METADATA_NAME => {
+                    let raw = record
+                        .operands
+                        .iter()
+                        .map(|byte| *byte as u8)
+                        .collect::<Vec<_>>();
+                    let name = decode_name_bytes(&raw);
+                    let Some(named) = records.get(index + 1) else {
+                        return Err(Error::bitcode("metadata name without a named node record"));
+                    };
+                    if named.code != METADATA_NAMED_NODE {
+                        return Err(Error::bitcode("metadata name without a named node record"));
+                    }
+                    let mut nodes = Vec::with_capacity(named.operands.len());
+                    for operand in &named.operands {
+                        let bc_id = operand
+                            .checked_add(1)
+                            .ok_or_else(|| Error::bitcode("named metadata id overflow"))?;
+                        nodes.push(self.metadata_slot(bc_id)?);
+                    }
+                    let symbol = self.module.intern(&name);
+                    if !self.module.add_named_metadata(symbol, nodes) {
+                        return Err(Error::bitcode(format!(
+                            "duplicate named metadata `!{name}`"
+                        )));
+                    }
+                    index += 1;
+                }
+                METADATA_INDEX_OFFSET | METADATA_INDEX => {}
+                6 => {}
+                11 | 36 => {
+                    return Err(Error::bitcode(
+                        "metadata attachments are not supported in this slice",
+                    ));
+                }
+                other => {
+                    return Err(Error::bitcode(format!(
+                        "unsupported metadata record {other}"
+                    )));
+                }
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn read_metadata_strings(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 2 {
+            return Err(Error::bitcode("invalid metadata strings record"));
+        }
+        let count = usize::try_from(record.operands[0])
+            .map_err(|_| Error::bitcode("metadata string count overflow"))?;
+        let offset = usize::try_from(record.operands[1])
+            .map_err(|_| Error::bitcode("metadata string offset overflow"))?;
+        if (count as u128) * 6 > (offset as u128) * 8 {
+            return Err(Error::bitcode(
+                "metadata string count exceeds the length table",
+            ));
+        }
+        let blob = record
+            .blob
+            .as_deref()
+            .ok_or_else(|| Error::bitcode("metadata strings record without blob"))?;
+        if offset > blob.len() {
+            return Err(Error::bitcode("metadata string offset is out of range"));
+        }
+        let mut bit = 0;
+        let mut lengths = Vec::with_capacity(count);
+        for _ in 0..count {
+            lengths.push(
+                usize::try_from(read_vbr6(&blob[..offset], &mut bit)?)
+                    .map_err(|_| Error::bitcode("metadata string length overflow"))?,
+            );
+        }
+        let chars = &blob[offset..];
+        let mut position: usize = 0;
+        for length in lengths {
+            let end = position
+                .checked_add(length)
+                .ok_or_else(|| Error::bitcode("metadata string length overflow"))?;
+            if end > chars.len() {
+                return Err(Error::bitcode("truncated metadata string"));
+            }
+            self.push_metadata(Metadata::String(Rc::from(chars[position..end].to_vec())))?;
+            position = end;
+        }
+        Ok(())
+    }
+
+    fn metadata_slot(&mut self, bc_id: u64) -> Result<MetadataId> {
+        let index = usize::try_from(bc_id)
+            .ok()
+            .and_then(|value| value.checked_sub(1))
+            .ok_or_else(|| Error::bitcode("invalid metadata id 0"))?;
+        if index >= self.metadata_budget {
+            return Err(Error::bitcode("metadata ids exceed the input size budget"));
+        }
+        if index >= self.metadata_ids.len() {
+            self.metadata_ids.resize(index + 1, None);
+        }
+        if let Some(id) = self.metadata_ids[index] {
+            return Ok(id);
+        }
+        let id = self.module.add_metadata(Metadata::Placeholder);
+        self.metadata_ids[index] = Some(id);
+        Ok(id)
+    }
+
+    fn push_metadata(&mut self, metadata: Metadata) -> Result<MetadataId> {
+        self.next_metadata_id = self
+            .next_metadata_id
+            .checked_add(1)
+            .ok_or_else(|| Error::bitcode("metadata id overflow"))?;
+        let id = self.metadata_slot(self.next_metadata_id)?;
+        let is_node = matches!(metadata, Metadata::Node { .. });
+        *self.module.metadata.get_mut(id) = metadata;
+        if is_node {
+            self.module.metadata_nodes.push(id);
+        }
+        Ok(id)
+    }
+
+    fn finish_metadata(&mut self) -> Result<()> {
+        if self
+            .module
+            .metadata
+            .values()
+            .any(|metadata| matches!(metadata, Metadata::Placeholder))
+        {
+            return Err(Error::bitcode("unresolved metadata forward reference"));
+        }
+        for (name, nodes) in &self.module.named_metadata {
+            for id in nodes {
+                if !matches!(self.module.metadata(*id), Metadata::Node { .. }) {
+                    return Err(Error::bitcode(format!(
+                        "named metadata `!{}` references a non-node entry",
+                        self.module.name(*name)
+                    )));
+                }
+            }
+        }
+        self.module.metadata_nodes = self.module.ordered_metadata();
+        Ok(())
+    }
+
     fn read_operand_bundle_tags(&mut self, block: &Block) -> Result<()> {
         for record in block.records() {
             if record.code != 1 {
@@ -938,11 +1169,26 @@ impl Reader {
         })
     }
 
+    fn constant_has_local_refs(code: u64) -> bool {
+        matches!(
+            code,
+            CST_AGGREGATE
+                | CST_CE_BINOP
+                | CST_CE_CAST
+                | CST_CE_INSERTELT
+                | CST_CE_SHUFFLEVEC
+                | CST_PTRAUTH
+                | CST_DSO_LOCAL_EQUIVALENT
+                | CST_CE_GEP_WITH_INRANGE
+                | CST_CE_GEP
+        )
+    }
+
     /// Reads a function-local constants block.
     ///
     /// LLVM emits local constants in the function value namespace, and an
-    /// aggregate may reference a later constant. Reserve the local slots
-    /// before decoding so forward references resolve to stable handles.
+    /// aggregate may reference a later constant. Reserve local slots for
+    /// records that can contain references before decoding them.
     fn read_function_constants(&mut self, block: &Block, local_base: u32) -> Result<Vec<ConstId>> {
         let mut current_ty = None;
         let mut records = Vec::new();
@@ -954,17 +1200,41 @@ impl Reader {
             let ty = current_ty.ok_or_else(|| Error::bitcode("constant without a type"))?;
             records.push((record.code, ty, record));
         }
-        let ids: Vec<ConstId> = records
+        let has_refs: Vec<bool> = records
             .iter()
-            .map(|(_, ty, _)| self.module.add_constant_slot(*ty))
+            .map(|(code, _, _)| Self::constant_has_local_refs(*code))
             .collect();
+        let mut ids = vec![ConstId::from_raw(u32::MAX); records.len()];
+        // Scalar records cannot refer to another local constant. Decode them
+        // through the module cache so repeated integers do not each reserve a
+        // permanent arena slot.
         for (index, (code, ty, record)) in records.iter().enumerate() {
+            if has_refs[index] {
+                continue;
+            }
+            let (kind, pending) =
+                self.read_constant_kind_with_locals(*code, *ty, record, None, local_base)?;
+            let id = self.module.add_constant(Constant::new(*ty, kind));
+            ids[index] = id;
+            if let Some((function, block)) = pending {
+                self.pending_block_addresses.push((id, function, block));
+            }
+        }
+        for (index, (_, ty, _)) in records.iter().enumerate() {
+            if has_refs[index] {
+                ids[index] = self.module.add_constant_slot(*ty);
+            }
+        }
+        for (index, (code, ty, record)) in records.iter().enumerate() {
+            if !has_refs[index] {
+                continue;
+            }
+            let id = ids[index];
             let (kind, pending) =
                 self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), local_base)?;
-            self.module.constants[ids[index]] = Constant::new(*ty, kind);
+            self.module.constants[id] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
-                self.pending_block_addresses
-                    .push((ids[index], function, block));
+                self.pending_block_addresses.push((id, function, block));
             }
         }
         Ok(ids)
@@ -1028,7 +1298,7 @@ impl Reader {
                 if constraints_end > record.operands.len() {
                     return Err(Error::bitcode("truncated inline asm constraints"));
                 }
-                ConstKind::InlineAsm {
+                ConstKind::InlineAsm(Box::new(InlineAsmData {
                     fn_ty,
                     asm: record.operands[asm_start..asm_end]
                         .iter()
@@ -1042,7 +1312,7 @@ impl Reader {
                     alignstack: flags & 2 != 0,
                     inteldialect: flags & 4 != 0,
                     unwind: flags & 8 != 0,
-                }
+                }))
             }
             CST_BLOCKADDRESS => {
                 if record.operands.len() < 3 {
@@ -1054,7 +1324,7 @@ impl Reader {
                 pending = Some((record.operands[1] as u32, record.operands[2] as u32));
                 ConstKind::BlockAddress {
                     function: FuncId::from_raw(0),
-                    block: Symbol::default(),
+                    block: BlockId::from_raw(0),
                 }
             }
             CST_INTEGER => {
@@ -1243,13 +1513,13 @@ impl Reader {
                 let ptr = operands
                     .next()
                     .ok_or_else(|| Error::bitcode("getelementptr constant has no pointer"))?;
-                ConstKind::Expr(ConstExpr::Gep {
+                ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
                     flags: flags as u32,
                     inrange,
                     source_ty,
                     ptr: ptr.value,
                     indices: operands.collect(),
-                })
+                })))
             }
             CST_CE_GEP => {
                 if record.operands.len() < 4 || !record.operands.len().is_multiple_of(2) {
@@ -1295,13 +1565,13 @@ impl Reader {
                 let ptr = operands
                     .next()
                     .ok_or_else(|| Error::bitcode("getelementptr constant has no pointer"))?;
-                ConstKind::Expr(ConstExpr::Gep {
+                ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
                     flags: flags as u32,
                     inrange: None,
                     source_ty,
                     ptr: ptr.value,
                     indices: operands.collect(),
-                })
+                })))
             }
             CST_STRING | CST_CSTRING => {
                 let mut bytes: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();
@@ -1358,16 +1628,9 @@ impl Reader {
                     .functions
                     .try_get(function)
                     .ok_or_else(|| Error::bitcode("blockaddress function is undefined"))?;
-                let block = function_ref
-                    .block_order()
-                    .get(block_index as usize)
-                    .copied()
-                    .ok_or_else(|| Error::bitcode("blockaddress block index is out of range"))?;
                 function_ref
-                    .blocks
-                    .get(block)
-                    .name
-                    .ok_or_else(|| Error::bitcode("blockaddress target block has no name"))?
+                    .block_at(block_index as usize)
+                    .ok_or_else(|| Error::bitcode("blockaddress block index is out of range"))?
             };
             self.module.constants[constant].kind = ConstKind::BlockAddress { function, block };
         }
@@ -1378,25 +1641,30 @@ impl Reader {
         let pending = core::mem::take(&mut self.pending_personalities);
         for (function, value) in pending {
             let personality = self.resolve_module_operand(value)?;
-            self.module.functions[function].personality = Some(personality);
+            self.module.functions[function].set_personality(Some(personality));
         }
         let pending = core::mem::take(&mut self.pending_prefixes);
         for (function, value) in pending {
             let prefix = self.resolve_module_operand(value)?;
-            self.module.functions[function].prefix = Some(prefix);
+            self.module.functions[function].set_prefix(Some(prefix));
         }
         let pending = core::mem::take(&mut self.pending_prologues);
         for (function, value) in pending {
             let prologue = self.resolve_module_operand(value)?;
-            self.module.functions[function].prologue = Some(prologue);
+            self.module.functions[function].set_prologue(Some(prologue));
         }
         Ok(())
     }
 
     fn resolve_module_operand(&mut self, value: u32) -> Result<Operand> {
-        let ptr = self.ptr_type()?;
         match self.values.get(value as usize).copied() {
-            Some(ValueRef::Function(id)) => Ok(Operand::function(ptr, id)),
+            Some(ValueRef::Function(id)) => {
+                let ty = self
+                    .module
+                    .types
+                    .pointer_in(self.module.functions[id].addrspace);
+                Ok(Operand::function(ty, id))
+            }
             Some(ValueRef::Global(id)) => {
                 let ty = self
                     .module
@@ -1485,7 +1753,7 @@ impl Reader {
             .map_err(|_| Error::bitcode("bitcode name is not valid UTF-8"))
     }
 
-    fn section_at(&self, index: u64) -> Option<String> {
+    fn section_at(&self, index: u64) -> Option<Rc<str>> {
         if index == 0 {
             return None;
         }
@@ -1505,33 +1773,45 @@ impl Reader {
             .get(self.body_index())
             .ok_or_else(|| Error::bitcode("function body without a declaration"))?;
         self.next_body += 1;
+        let metadata_base = self.next_metadata_id;
         let base = self.values.len() as u32;
-        let param_count = self.module.functions[id].params.len() as u32;
+        let param_count = self.module.functions[id].param_count() as u32;
         let mut value_limit = base
             .checked_add(param_count)
             .and_then(|value| value.checked_add(1))
             .ok_or_else(|| Error::bitcode("too many function values"))?;
+        let mut inst_count = 0usize;
         for item in &block.items {
             value_limit = value_limit
                 .checked_add(1)
                 .ok_or_else(|| Error::bitcode("too many function values"))?;
-            if let Item::Block(child) = item {
-                value_limit = value_limit
-                    .checked_add(child.items.len() as u32)
-                    .ok_or_else(|| Error::bitcode("too many function values"))?;
+            match item {
+                Item::Record(record) => {
+                    if record.code != FUNC_DECLAREBLOCKS && record.code != FUNC_BLOCKADDR_USERS {
+                        inst_count += 1;
+                    }
+                }
+                Item::Block(child) => {
+                    value_limit = value_limit
+                        .checked_add(child.items.len() as u32)
+                        .ok_or_else(|| Error::bitcode("too many function values"))?;
+                }
             }
         }
+        let mut locals = Vec::with_capacity((value_limit - base) as usize);
+        locals.extend((0..param_count).map(LocalRef::Local));
         let mut state = FuncState {
             id,
             base,
             next_value: base + param_count,
             value_limit,
-            locals: (0..param_count).map(LocalRef::Local).collect(),
-            blocks: Vec::new(),
+            locals,
+            blocks: Vec::with_capacity(4),
             current_block: 0,
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
         };
+        self.module.functions[id].reserve_insts(inst_count);
         let mut saw_declare_blocks = false;
         for item in &block.items {
             match item {
@@ -1548,7 +1828,7 @@ impl Reader {
                             let block = function.add_block(None);
                             state.blocks.push(block);
                         }
-                        function.entry = state.blocks.first().copied();
+                        function.set_entry(state.blocks.first().copied());
                         continue;
                     }
                     self.read_instruction(record, &mut state)?;
@@ -1564,6 +1844,13 @@ impl Reader {
                         state.locals.extend(ids.into_iter().map(LocalRef::Constant));
                     }
                     VALUE_SYMTAB_BLOCK => self.read_vst(child, &mut state)?,
+                    // LLVM 22 may nest the metadata block in a function block.
+                    METADATA_BLOCK => self.read_metadata_block(child)?,
+                    METADATA_ATTACHMENT_BLOCK => {
+                        return Err(Error::bitcode(
+                            "metadata attachments are not supported in this slice",
+                        ));
+                    }
                     _ => {}
                 },
             }
@@ -1579,59 +1866,91 @@ impl Reader {
         if saw_declare_blocks {
             self.assign_unnamed_slots(state.id)?;
         }
+        self.module.functions[id].shrink_to_fit();
+        self.reset_function_metadata(metadata_base);
         Ok(())
+    }
+
+    fn reset_function_metadata(&mut self, metadata_base: u64) {
+        // Function metadata IDs are private to this body. Keep the module
+        // prefix, but discard the local suffix before the next function.
+        self.next_metadata_id = metadata_base;
+        if let Ok(len) = usize::try_from(metadata_base)
+            && self.metadata_ids.len() > len
+        {
+            self.metadata_ids.truncate(len);
+        }
+    }
+
+    fn slot_symbol(&mut self, slot: u32, block: bool) -> Symbol {
+        let cache = if block {
+            &mut self.block_slot_symbols
+        } else {
+            &mut self.slot_symbols
+        };
+        let index = slot as usize;
+        if cache.len() <= index {
+            cache.resize(index + 1, None);
+        }
+        if let Some(symbol) = cache[index] {
+            return symbol;
+        }
+        let name = if block {
+            format!("\u{1}{slot}")
+        } else {
+            slot.to_string()
+        };
+        let symbol = self.module.intern(&name);
+        cache[index] = Some(symbol);
+        symbol
     }
 
     fn assign_unnamed_slots(&mut self, id: FuncId) -> Result<()> {
         let function = &self.module.functions[id];
-        if function.params.iter().all(|param| param.name.is_some())
-            && function.locals.iter().all(|local| local.name.is_some())
+        if (0..function.param_count()).all(|param| function.local_name(param as u32).is_some())
+            && (0..function.locals.len()).all(|local| function.local_name(local as u32).is_some())
             && function
                 .blocks_in_order()
-                .all(|(_, block)| block.name.is_some())
+                .all(|(_, block)| block.name().is_some())
         {
             return Ok(());
         }
         let mut slot = 0u32;
-        let param_count = self.module.functions[id].params.len();
+        let param_count = self.module.functions[id].param_count();
         for index in 0..param_count {
-            if self.module.functions[id].params[index].name.is_none() {
-                let symbol = self.module.intern(&slot.to_string());
+            if self.module.functions[id].local_name(index as u32).is_none() {
+                let symbol = self.slot_symbol(slot, false);
                 let function = &mut self.module.functions[id];
-                function.params[index].name = Some(symbol);
-                function.locals[index].name = Some(symbol);
+                function.set_local_name(index as u32, Some(symbol));
                 slot = slot
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
             }
         }
-        let mut order = Vec::new();
-        for (block_id, block) in self.module.functions[id].blocks_in_order() {
-            let mut insts = Vec::new();
-            for inst_id in &block.insts {
-                if let Some(local) = self.module.functions[id].insts.get(*inst_id).result {
-                    insts.push(local);
-                }
-            }
-            order.push((block_id, block.name, insts));
-        }
-        for (block_id, block_name, insts) in order {
+        let blocks: Vec<BlockId> = self.module.functions[id]
+            .blocks_in_order()
+            .map(|(block_id, _)| block_id)
+            .collect();
+        for block_id in blocks {
+            let block_name = self.module.functions[id].blocks[block_id].name();
             if block_name.is_none() {
-                let symbol = self.module.intern(&format!("\u{1}{slot}"));
+                let symbol = self.slot_symbol(slot, true);
                 let function = &mut self.module.functions[id];
                 function.set_block_name(block_id, symbol);
-                function.blocks[block_id].name_is_slot = true;
+                function.blocks[block_id].set_name_is_slot(true);
                 slot = slot
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
             }
-            for local in insts {
-                if self.module.functions[id].locals[local as usize]
-                    .name
-                    .is_none()
-                {
-                    let symbol = self.module.intern(&slot.to_string());
-                    self.module.functions[id].locals[local as usize].name = Some(symbol);
+            let inst_count = self.module.functions[id].blocks[block_id].insts.len();
+            for index in 0..inst_count {
+                let inst_id = self.module.functions[id].blocks[block_id].insts[index];
+                let Some(local) = self.module.functions[id].inst_result(inst_id) else {
+                    continue;
+                };
+                if self.module.functions[id].local_name(local).is_none() {
+                    let symbol = self.slot_symbol(slot, false);
+                    self.module.functions[id].set_local_name(local, Some(symbol));
                     slot = slot
                         .checked_add(1)
                         .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1645,6 +1964,22 @@ impl Reader {
         self.next_body
     }
 
+    fn intern_value_name(&mut self, bytes: &[u64]) -> Result<Symbol> {
+        const STACK_NAME: usize = 64;
+        if bytes.len() <= STACK_NAME {
+            let mut buf = [0u8; STACK_NAME];
+            for (out, value) in buf.iter_mut().zip(bytes) {
+                *out = *value as u8;
+            }
+            let name = core::str::from_utf8(&buf[..bytes.len()])
+                .map_err(|_| Error::bitcode("value name is not valid UTF-8"))?;
+            return Ok(self.module.intern(name));
+        }
+        let name =
+            bytes_to_utf8(bytes).ok_or_else(|| Error::bitcode("value name is not valid UTF-8"))?;
+        Ok(self.module.intern(&name))
+    }
+
     fn read_vst(&mut self, block: &Block, state: &mut FuncState) -> Result<()> {
         for record in block.records() {
             match record.code {
@@ -1653,13 +1988,11 @@ impl Reader {
                     if value >= state.base {
                         let index = (value - state.base) as usize;
                         if let Some(LocalRef::Local(local)) = state.locals.get(index).copied() {
-                            let name = bytes_to_utf8(&record.operands[1..])
-                                .ok_or_else(|| Error::bitcode("value name is not valid UTF-8"))?;
-                            let symbol = self.module.intern(&name);
+                            let symbol = self.intern_value_name(&record.operands[1..])?;
                             let function = &mut self.module.functions[state.id];
-                            function.locals[local as usize].name = Some(symbol);
-                            if (local as usize) < function.params.len() {
-                                function.params[local as usize].name = Some(symbol);
+                            function.set_local_name(local, Some(symbol));
+                            if (local as usize) < function.param_count() {
+                                function.set_local_name(local, Some(symbol));
                             }
                         }
                     }
@@ -1667,12 +2000,10 @@ impl Reader {
                 VST_BBENTRY => {
                     let index = record.operands.first().copied().unwrap_or(0) as usize;
                     if let Some(block) = state.blocks.get(index).copied() {
-                        let name = bytes_to_utf8(&record.operands[1..])
-                            .ok_or_else(|| Error::bitcode("block name is not valid UTF-8"))?;
-                        let symbol = self.module.intern(&name);
+                        let symbol = self.intern_value_name(&record.operands[1..])?;
                         let function = &mut self.module.functions[state.id];
                         function.set_block_name(block, symbol);
-                        function.blocks[block].name_is_slot = false;
+                        function.blocks[block].set_name_is_slot(false);
                     }
                 }
                 _ => {}
@@ -1756,7 +2087,7 @@ impl Reader {
         state: &mut FuncState,
     ) -> Result<(Option<Operand>, usize)> {
         let (operand, next) = self.decode_value(record, index, inst_id, state)?;
-        let is_none = match operand.kind {
+        let is_none = match operand.kind() {
             OperandKind::Const(id) => {
                 let constant = self.module.constant(id);
                 matches!(self.module.types.get(constant.ty), Type::Token)
@@ -1778,11 +2109,38 @@ impl Reader {
         let (mut operand, next) = self.decode_value(record, index, inst_id, state)?;
         if operand.ty == INVALID_TYPE {
             operand.ty = expected;
-            if let OperandKind::Local(id) = operand.kind {
-                self.module.functions[state.id].locals[id as usize].ty = expected;
+            if let OperandKind::Local(id) = operand.kind() {
+                self.module.functions[state.id].set_local_type(id, expected);
             }
         }
         Ok((operand, next))
+    }
+
+    fn fixed_param_is_metadata(&self, fn_ty: TypeId, index: usize) -> bool {
+        let Type::Function { params, .. } = self.module.types.get(fn_ty) else {
+            return false;
+        };
+        params
+            .get(index)
+            .is_some_and(|param| matches!(self.module.types.get(*param), Type::Metadata))
+    }
+
+    fn decode_metadata_value(
+        &mut self,
+        record: &Record,
+        index: usize,
+        inst_id: u32,
+    ) -> Result<(Operand, usize)> {
+        let relative = *record
+            .operands
+            .get(index)
+            .ok_or_else(|| Error::bitcode(format!("missing instruction operand {index}")))?;
+        let metadata_id = inst_id.wrapping_sub(relative as u32);
+        // Call operands use LLVM's zero-based metadata value IDs; metadata
+        // block references are one-based.
+        let id = self.metadata_slot(u64::from(metadata_id) + 1)?;
+        let ty = self.module.types.intern(Type::Metadata);
+        Ok((Operand::metadata(ty, id), index + 1))
     }
 
     fn decode_typed_value(
@@ -1808,8 +2166,8 @@ impl Reader {
                 .get(next)
                 .ok_or_else(|| Error::bitcode("missing instruction operand type"))?;
             operand.ty = self.type_at(type_index)?;
-            if let OperandKind::Local(id) = operand.kind {
-                self.module.functions[state.id].locals[id as usize].ty = operand.ty;
+            if let OperandKind::Local(id) = operand.kind() {
+                self.module.functions[state.id].set_local_type(id, operand.ty);
             }
             next += 1;
         }
@@ -1876,10 +2234,10 @@ impl Reader {
             let inst = function.add_inst(
                 block,
                 llvm_rust_ir::Instruction {
-                    result: Some(local),
                     kind: InstKind::Unreachable,
                 },
             );
+            function.set_inst_result(inst, Some(local));
             function.define_local(local, ty, inst);
             state
                 .deferred_phis
@@ -1889,7 +2247,7 @@ impl Reader {
         let (kind, result_ty) = self.decode_instruction(record, inst_id, state)?;
         let is_terminator = kind.is_terminator();
         let function = &mut self.module.functions[state.id];
-        let inst = function.add_inst(block, llvm_rust_ir::Instruction { result: None, kind });
+        let inst = function.add_inst(block, llvm_rust_ir::Instruction { kind });
         if let Some(ty) = result_ty {
             let index = (inst_id - state.base) as usize;
             let local = match state.locals.get(index).copied() {
@@ -1905,7 +2263,7 @@ impl Reader {
                 None => return Err(Error::bitcode("instruction result slot is out of range")),
             };
             function.define_local(local, ty, inst);
-            function.insts[inst].result = Some(local);
+            function.set_inst_result(inst, Some(local));
             state.next_value = state
                 .next_value
                 .checked_add(1)
@@ -2001,7 +2359,7 @@ impl Reader {
                 let size_value = record.operands[2] as u32;
                 let size = self.resolve_value(state, size_value)?;
                 let i32_ty = self.module.types.int(32);
-                let count = match size.kind {
+                let count = match size.kind() {
                     OperandKind::Const(id)
                         if size.ty == i32_ty
                             && self.module.constant(id).kind == ConstKind::Int(1) =>
@@ -2030,7 +2388,7 @@ impl Reader {
                     InstKind::Alloca {
                         elem_ty,
                         count,
-                        align,
+                        align: alignment(align),
                         inalloca,
                         addrspace,
                     },
@@ -2048,7 +2406,7 @@ impl Reader {
                     InstKind::Load {
                         ty,
                         ptr,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering: AtomicOrdering::NotAtomic,
                         syncscope: SyncScope::System,
@@ -2078,7 +2436,7 @@ impl Reader {
                     InstKind::Load {
                         ty,
                         ptr,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -2097,7 +2455,7 @@ impl Reader {
                     InstKind::Store {
                         value,
                         ptr,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering: AtomicOrdering::NotAtomic,
                         syncscope: SyncScope::System,
@@ -2127,7 +2485,7 @@ impl Reader {
                     InstKind::Store {
                         value,
                         ptr,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -2173,7 +2531,7 @@ impl Reader {
                         op,
                         ptr,
                         value,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -2189,8 +2547,8 @@ impl Reader {
                 index = next;
                 if new.ty == INVALID_TYPE {
                     new.ty = cmp.ty;
-                    if let OperandKind::Local(id) = new.kind {
-                        self.module.functions[state.id].locals[id as usize].ty = cmp.ty;
+                    if let OperandKind::Local(id) = new.kind() {
+                        self.module.functions[state.id].set_local_type(id, cmp.ty);
                     }
                 }
                 if record.operands.len() != index + 6 {
@@ -2227,7 +2585,7 @@ impl Reader {
                             ptr,
                             cmp,
                             new,
-                            align,
+                            align: alignment(align),
                             volatile,
                             success,
                             failure,
@@ -2239,7 +2597,9 @@ impl Reader {
                 ))
             }
             FUNC_INST_GEP => {
-                let flags = record.operands.first().copied().unwrap_or(0) as u32;
+                // LLVM ignores unknown GEP flag bits; only the three defined
+                // bits participate in the no-wrap semantics.
+                let flags = (record.operands.first().copied().unwrap_or(0) & 0b111) as u8;
                 let source_ty = self.type_at(record.operands[1])?;
                 let (ptr, mut index) = self.decode_typed_value(record, 2, inst_id, state)?;
                 let mut indices = Vec::new();
@@ -2267,7 +2627,7 @@ impl Reader {
                         flags,
                         source_ty,
                         ptr,
-                        indices,
+                        indices: indices.into_boxed_slice(),
                     },
                     Some(result_ty),
                 ))
@@ -2310,8 +2670,12 @@ impl Reader {
                     _ => return Err(Error::bitcode("call with a non-function type")),
                 };
                 let mut args = Vec::new();
-                for _ in 0..fixed {
-                    let (arg, next) = self.decode_value(record, index, inst_id, state)?;
+                for position in 0..fixed {
+                    let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
+                        self.decode_metadata_value(record, index, inst_id)?
+                    } else {
+                        self.decode_value(record, index, inst_id, state)?
+                    };
                     args.push(arg);
                     index = next;
                 }
@@ -2443,8 +2807,12 @@ impl Reader {
                     _ => return Err(Error::bitcode("callbr with a non-function type")),
                 };
                 let mut args = Vec::new();
-                for _ in 0..fixed {
-                    let (arg, next) = self.decode_value(record, index, inst_id, state)?;
+                for position in 0..fixed {
+                    let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
+                        self.decode_metadata_value(record, index, inst_id)?
+                    } else {
+                        self.decode_value(record, index, inst_id, state)?
+                    };
                     args.push(arg);
                     index = next;
                 }
@@ -2493,7 +2861,7 @@ impl Reader {
                             attr_group: call_attr_group,
                         }),
                         default_dest,
-                        indirect_dests,
+                        indirect_dests: indirect_dests.into_boxed_slice(),
                     },
                     result,
                 ))
@@ -2556,8 +2924,12 @@ impl Reader {
                     _ => return Err(Error::bitcode("invoke with a non-function type")),
                 };
                 let mut args = Vec::new();
-                for _ in 0..fixed {
-                    let (arg, next) = self.decode_value(record, index, inst_id, state)?;
+                for position in 0..fixed {
+                    let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
+                        self.decode_metadata_value(record, index, inst_id)?
+                    } else {
+                        self.decode_value(record, index, inst_id, state)?
+                    };
                     args.push(arg);
                     index = next;
                 }
@@ -2651,9 +3023,11 @@ impl Reader {
                 let ty = self.module.types.token();
                 Ok((
                     InstKind::CatchSwitch {
-                        parent_pad,
-                        handlers,
-                        unwind_dest,
+                        data: Box::new(llvm_rust_ir::CatchSwitchData {
+                            parent_pad,
+                            handlers,
+                            unwind_dest,
+                        }),
                     },
                     Some(ty),
                 ))
@@ -2680,6 +3054,7 @@ impl Reader {
                     return Err(Error::bitcode("funclet pad record has trailing operands"));
                 }
                 let ty = self.module.types.token();
+                let args = args.into_boxed_slice();
                 let kind = if record.code == FUNC_INST_CATCHPAD {
                     InstKind::CatchPad { parent_pad, args }
                 } else {
@@ -2858,7 +3233,7 @@ impl Reader {
                     InstKind::Switch {
                         value,
                         default,
-                        cases,
+                        cases: cases.into_boxed_slice(),
                     },
                     None,
                 ))
@@ -2875,7 +3250,13 @@ impl Reader {
                     .types
                     .aggregate_indexed(aggregate.ty, &indices)
                     .ok_or_else(|| Error::bitcode("invalid extractvalue indices"))?;
-                Ok((InstKind::ExtractValue { aggregate, indices }, Some(result)))
+                Ok((
+                    InstKind::ExtractValue {
+                        aggregate,
+                        indices: indices.into_boxed_slice(),
+                    },
+                    Some(result),
+                ))
             }
             FUNC_INST_INSERTVAL => {
                 let (aggregate, index) = self.decode_typed_value(record, 0, inst_id, state)?;
@@ -2941,16 +3322,13 @@ impl Reader {
                     self.decode_value_as(record, index, inst_id, state, first.ty)?;
                 index = next;
                 let (mask, _) = self.decode_typed_value(record, index, inst_id, state)?;
-                if !matches!(mask.kind, OperandKind::Const(_)) {
+                if !matches!(mask.kind(), OperandKind::Const(_)) {
                     return Err(Error::bitcode("shufflevector mask is not a constant"));
                 }
                 let (elem, _, scalable) =
                     self.module.types.vector_info(first.ty).ok_or_else(|| {
                         Error::bitcode("shufflevector first operand is not a vector")
                     })?;
-                if scalable {
-                    return Err(Error::bitcode("scalable shufflevector is not supported"));
-                }
                 if second.ty != first.ty {
                     return Err(Error::bitcode(
                         "shufflevector operands must have the same type",
@@ -2961,9 +3339,9 @@ impl Reader {
                         .types
                         .vector_info(mask.ty)
                         .ok_or_else(|| Error::bitcode("shufflevector mask is not a vector"))?;
-                if mask_scalable {
+                if scalable != mask_scalable {
                     return Err(Error::bitcode(
-                        "scalable shufflevector masks are not supported",
+                        "shufflevector operands and mask must agree on scalability",
                     ));
                 }
                 if !matches!(self.module.types.get(mask_elem), Type::Int(32)) {
@@ -2971,7 +3349,7 @@ impl Reader {
                         "shufflevector mask element type must be i32",
                     ));
                 }
-                let result = self.module.types.vector(elem, mask_len, false);
+                let result = self.module.types.vector(elem, mask_len, mask_scalable);
                 Ok((
                     InstKind::ShuffleVector {
                         first,
@@ -3019,7 +3397,7 @@ impl Reader {
                 Ok((
                     InstKind::IndirectBr {
                         address,
-                        destinations,
+                        destinations: destinations.into_boxed_slice(),
                     },
                     None,
                 ))
@@ -3109,10 +3487,6 @@ impl Reader {
             })
             .ok_or_else(|| Error::bitcode("module has no i1 type"))
     }
-
-    fn ptr_type(&mut self) -> Result<TypeId> {
-        Ok(self.module.types.pointer())
-    }
 }
 
 fn binop_from_code(code: u32, is_float: bool) -> Result<BinOp> {
@@ -3197,22 +3571,25 @@ fn fcmp_from_code(code: u32) -> Result<FcmpPred> {
 }
 
 fn decode_fastmath(bits: u64) -> FastMath {
+    let mut flags = FastMath::default();
     if bits & 0xfe == 0xfe {
-        return FastMath {
-            fast: true,
-            ..FastMath::default()
-        };
+        flags.set("fast");
+        return flags;
     }
-    FastMath {
-        fast: false,
-        nnan: bits & (1 << 1) != 0,
-        ninf: bits & (1 << 2) != 0,
-        nsz: bits & (1 << 3) != 0,
-        arcp: bits & (1 << 4) != 0,
-        contract: bits & (1 << 5) != 0,
-        afn: bits & (1 << 6) != 0,
-        reassoc: bits & (1 << 7) != 0,
+    for (bit, name) in [
+        (1, "nnan"),
+        (2, "ninf"),
+        (3, "nsz"),
+        (4, "arcp"),
+        (5, "contract"),
+        (6, "afn"),
+        (7, "reassoc"),
+    ] {
+        if bits & (1 << bit) != 0 {
+            flags.set(name);
+        }
     }
+    flags
 }
 
 fn decode_signed(value: u64) -> i64 {
@@ -3260,7 +3637,7 @@ fn decode_align(value: u64) -> Option<u64> {
 
 fn constant_refs(kind: &ConstKind) -> Vec<ConstId> {
     fn push_operand(operand: &Operand, out: &mut Vec<ConstId>) {
-        if let OperandKind::Const(id) = operand.kind {
+        if let OperandKind::Const(id) = operand.kind() {
             out.push(id);
         }
     }
@@ -3268,9 +3645,9 @@ fn constant_refs(kind: &ConstKind) -> Vec<ConstId> {
     match kind {
         ConstKind::Aggregate(elements) => out.extend(elements.iter().copied()),
         ConstKind::Expr(expr) => match expr {
-            ConstExpr::Gep { ptr, indices, .. } => {
-                push_operand(ptr, &mut out);
-                for index in indices {
+            ConstExpr::Gep(gep) => {
+                push_operand(&gep.ptr, &mut out);
+                for index in &gep.indices {
                     push_operand(&index.value, &mut out);
                 }
             }
@@ -3360,9 +3737,14 @@ mod tests {
             attr_groups,
             attr_lists: Vec::new(),
             attr_budget: 4096,
+            metadata_budget: 4096,
             operand_bundle_tags: Vec::new(),
             sync_scope_names: Vec::new(),
+            metadata_ids: Vec::new(),
+            next_metadata_id: 0,
             next_unnamed: 0,
+            slot_symbols: Vec::new(),
+            block_slot_symbols: Vec::new(),
             llvm19_compat: false,
         }
     }
@@ -3413,7 +3795,7 @@ mod tests {
             panic!("expected cast, got {:?}", cast.kind);
         };
         assert_eq!(*op, CastOp::PtrToInt);
-        assert_eq!(value.kind, OperandKind::Const(ConstId::from_raw(1)));
+        assert_eq!(value.kind(), OperandKind::Const(ConstId::from_raw(1)));
         assert_eq!(
             reader.module.constant(ConstId::from_raw(1)).kind,
             ConstKind::Null
@@ -3703,10 +4085,7 @@ mod tests {
             ty,
             ConstKind::Expr(ConstExpr::Cast {
                 op: CastOp::BitCast,
-                value: Operand {
-                    ty,
-                    kind: OperandKind::Const(id),
-                },
+                value: Operand::constant(ty, id),
             }),
         );
         let error = reader
@@ -3718,7 +4097,7 @@ mod tests {
     #[test]
     fn rejects_malformed_blockaddress_record() {
         let mut reader = test_reader(Vec::new());
-        let ty = reader.ptr_type().expect("pointer type");
+        let ty = reader.module.types.pointer();
         let record = Record {
             code: CST_BLOCKADDRESS,
             operands: vec![0, 1].into(),
@@ -3727,5 +4106,149 @@ mod tests {
         reader
             .read_constant_kind(CST_BLOCKADDRESS, ty, &record)
             .expect_err("blockaddress without a block must fail");
+    }
+    #[test]
+    fn rejects_metadata_attachment_blocks() {
+        let mut reader = test_reader(Vec::new());
+        let ret = reader.module.types.void();
+        let ty = reader.module.types.function(ret, Vec::new(), false);
+        let symbol = reader.module.intern("f");
+        let id = reader.module.add_function(Function::new(symbol, ty));
+        reader.defined_functions.push(id);
+        let block = Block {
+            id: FUNCTION_BLOCK,
+            code_len: 0,
+            items: vec![Item::Block(Block {
+                id: METADATA_ATTACHMENT_BLOCK,
+                code_len: 0,
+                items: Vec::new(),
+            })],
+        };
+        let error = reader
+            .read_body(&block)
+            .expect_err("metadata attachments must be rejected");
+        assert!(error.message.contains("metadata attachments"), "{error}");
+    }
+
+    #[test]
+    fn rejects_oversized_metadata_string_count() {
+        let mut reader = test_reader(Vec::new());
+        let record = Record {
+            code: METADATA_STRINGS,
+            operands: vec![1000, 0].into(),
+            blob: Some(Vec::new().into_boxed_slice()),
+        };
+        let error = reader
+            .read_metadata_strings(&record)
+            .expect_err("oversized string count must fail");
+        assert!(error.message.contains("length table"), "{error}");
+    }
+
+    #[test]
+    fn metadata_bulk_strings_preserve_bytes() {
+        let mut reader = test_reader(Vec::new());
+        let record = Record {
+            code: METADATA_STRINGS,
+            operands: vec![1, 1].into(),
+            blob: Some(vec![0x01, 0xff].into_boxed_slice()),
+        };
+        reader
+            .read_metadata_strings(&record)
+            .expect("read bulk metadata string");
+        let id = reader.metadata_slot(1).expect("metadata slot");
+        let Metadata::String(bytes) = reader.module.metadata(id) else {
+            panic!("expected metadata string");
+        };
+        assert_eq!(bytes.as_ref(), &[0xff]);
+    }
+
+    #[test]
+    fn metadata_call_ids_decode_to_one_based_slots() {
+        let mut reader = test_reader(Vec::new());
+        let first = reader
+            .push_metadata(Metadata::String(Rc::from(&b"a"[..])))
+            .expect("first metadata");
+        let second = reader
+            .push_metadata(Metadata::String(Rc::from(&b"b"[..])))
+            .expect("second metadata");
+
+        let mut operands = crate::bitstream::Operands::new();
+        operands.push(10);
+        let record = Record {
+            code: 0,
+            operands,
+            blob: None,
+        };
+        let (operand, next) = reader
+            .decode_metadata_value(&record, 0, 10)
+            .expect("decode first metadata argument");
+        assert!(matches!(operand.kind(), OperandKind::Metadata(id) if id == first));
+        assert_eq!(next, 1);
+
+        let mut operands = crate::bitstream::Operands::new();
+        operands.push(9);
+        let record = Record {
+            code: 0,
+            operands,
+            blob: None,
+        };
+        let (operand, next) = reader
+            .decode_metadata_value(&record, 0, 10)
+            .expect("decode second metadata argument");
+        assert!(matches!(operand.kind(), OperandKind::Metadata(id) if id == second));
+        assert_eq!(next, 1);
+    }
+
+    #[test]
+    fn function_metadata_ids_restart_after_each_body() {
+        let mut reader = test_reader(Vec::new());
+        let first = reader
+            .push_metadata(Metadata::String(Rc::from(b"type_a".as_slice())))
+            .expect("first function metadata");
+        assert_eq!(reader.metadata_slot(1).expect("first slot"), first);
+        reader.reset_function_metadata(0);
+        assert!(reader.metadata_ids.is_empty());
+        let second = reader
+            .push_metadata(Metadata::String(Rc::from(b"type_b".as_slice())))
+            .expect("second function metadata");
+        assert_ne!(first, second);
+        assert_eq!(reader.metadata_slot(1).expect("second slot"), second);
+    }
+
+    #[test]
+    fn release_callback_runs_during_decode() {
+        let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";
+        let mut module = llvm_rust_ir::parse_module(source).expect("parse");
+        let bytes = crate::write_bitcode(&mut module).expect("write");
+        let mut calls = 0;
+        let decoded = read_bitcode_with_release(&bytes, ReadOptions::default(), |_| calls += 1)
+            .expect("decode");
+        assert!(calls > 0);
+        assert_eq!(decoded.functions.len(), 1);
+    }
+}
+
+fn read_vbr6(bytes: &[u8], bit: &mut usize) -> Result<u64> {
+    let mut value = 0u64;
+    let mut shift = 0;
+    loop {
+        if *bit + 6 > bytes.len() * 8 {
+            return Err(Error::bitcode("truncated VBR value"));
+        }
+        let mut chunk = 0u64;
+        for index in 0..6 {
+            let byte = bytes[*bit / 8];
+            let bit_value = (byte >> (*bit % 8)) & 1;
+            chunk |= u64::from(bit_value) << index;
+            *bit += 1;
+        }
+        if shift >= 64 {
+            return Err(Error::bitcode("VBR value is too large"));
+        }
+        value |= (chunk & 0x1f) << shift;
+        if chunk & 0x20 == 0 {
+            return Ok(value);
+        }
+        shift += 5;
     }
 }

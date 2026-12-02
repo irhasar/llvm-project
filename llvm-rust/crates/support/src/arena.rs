@@ -121,6 +121,11 @@ impl<T> Arena<T> {
         self.items.get(idx.index())
     }
 
+    /// Returns mutable access to the value at `idx`, if it exists.
+    pub fn try_get_mut(&mut self, idx: Idx<T>) -> Option<&mut T> {
+        self.items.get_mut(idx.index())
+    }
+
     /// Returns the number of stored values.
     pub fn len(&self) -> usize {
         self.items.len()
@@ -134,6 +139,16 @@ impl<T> Arena<T> {
     /// Reserves room for at least `additional` more values.
     pub fn reserve(&mut self, additional: usize) {
         self.items.reserve(additional);
+    }
+
+    /// Returns the allocated slot capacity.
+    pub fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    /// Releases unused slot capacity.
+    pub fn shrink_to_fit(&mut self) {
+        self.items.shrink_to_fit();
     }
 
     /// Iterates over handles and values in insertion order.

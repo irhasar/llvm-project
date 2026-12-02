@@ -17,22 +17,25 @@ pub mod ty;
 pub mod value;
 pub mod verify;
 
-pub use constant::{ConstExpr, ConstId, ConstKind, Constant};
-pub use function::{Block, BlockId, FuncId, Function, Local, LocalId, Param};
+pub use constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
+pub use function::{Block, BlockId, FuncId, Function, Local, LocalId};
 pub use function::{calling_conv_name, parse_calling_conv};
 pub use inst::{
-    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
-    FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind, Instruction, IntFlags,
-    LandingPadClause, OperandBundle, SyncScope, TailKind, UnOp,
+    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CatchSwitchData, CmpXchgData,
+    FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind, Instruction,
+    IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind, UnOp,
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{
-    Comdat, ComdatSelection, Global, GlobalId, GlobalKind, Module, ThreadLocal,
-    canonicalize_data_layout,
+    Comdat, ComdatSelection, Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand,
+    Module, ThreadLocal, canonicalize_data_layout,
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
-pub use parser::{ParseError, ParseOptions, lex_count, parse_module, parse_module_with_options};
-pub use print::print_module;
+pub use parser::{
+    ParseError, ParseOptions, lex_count, parse_module, parse_module_with_options,
+    parse_module_with_release,
+};
+pub use print::{print_module, print_module_chunks};
 pub use ty::{FloatKind, Type, TypeId, TypeTable};
 pub use value::{Operand, OperandKind};
 pub use verify::{VerifyError, verify_module};

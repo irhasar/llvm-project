@@ -1,17 +1,21 @@
 //! LLVM bitcode writer for the Track B IR subset.
 
+use llvm_rust_ir::inst::alignment_value;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
-    FastMath, FcmpPred, FuncId, Function, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId,
-    InstKind, IntFlags, Linkage, Module, Operand, OperandKind, TailKind, Type, TypeId, Visibility,
+    FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred, InlineAsmData,
+    InsertValueData, InstId, InstKind, IntFlags, Linkage, Metadata, MetadataId, MetadataOperand,
+    Module, Operand, OperandKind, TailKind, Type, TypeId, Visibility,
 };
-use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
+use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
+use std::fs::File;
+use std::rc::Rc;
 
 use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, encode_attribute, expand_attributes,
     expand_function_attributes, function_attr_index,
 };
-use crate::bitstream::{AbbrevOp, BitWriter, Operands};
+use crate::bitstream::{AbbrevOp, BitWriter, FIRST_APPLICATION_ABBREV, Operands};
 
 const MODULE_BLOCK: u32 = 8;
 const PARAMATTR_BLOCK: u32 = 9;
@@ -23,7 +27,22 @@ const VALUE_SYMTAB_BLOCK: u32 = 14;
 const TYPE_BLOCK: u32 = 17;
 const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
 const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
+const METADATA_BLOCK: u32 = 15;
+const METADATA_STRING_OLD: u32 = 1;
+const METADATA_VALUE: u32 = 2;
+const METADATA_NODE: u32 = 3;
+const METADATA_NAME: u32 = 4;
+const METADATA_DISTINCT_NODE: u32 = 5;
+const METADATA_NAMED_NODE: u32 = 10;
 const STRTAB_BLOCK: u32 = 23;
+
+const DEFERRED_GLOBALS: u32 = 1;
+const DEFERRED_FUNCTIONS: u32 = 2;
+const DEFERRED_METADATA: u32 = 3;
+const DEFERRED_CONSTANTS: u32 = 4;
+const DEFERRED_FUNCTION_BODY: u32 = 5;
+
+const VST_ABBREV_COUNT: usize = 2;
 
 const IDENTIFICATION_STRING: u32 = 1;
 const IDENTIFICATION_EPOCH: u32 = 2;
@@ -152,6 +171,15 @@ pub fn write_bitcode_with_options(module: &mut Module, options: WriteOptions) ->
     Ok(writer.finish())
 }
 
+/// Writes bitcode directly to a file, flushing completed chunks as it goes.
+pub fn write_bitcode_to_file(module: &mut Module, options: WriteOptions, file: File) -> Result<()> {
+    ensure_implicit_alloca(module);
+    ensure_token_none(module);
+    let mut writer = Writer::new_file(module, options.llvm19_compat, file);
+    writer.write()?;
+    writer.finish_file()
+}
+
 fn ensure_implicit_alloca(module: &mut Module) {
     let needs_size = module.functions.iter().any(|(_, function)| {
         function
@@ -174,20 +202,15 @@ fn ensure_implicit_alloca(module: &mut Module) {
 
 fn ensure_token_none(module: &mut Module) {
     let needs_token_none = module.functions.iter().any(|(_, function)| {
-        function.insts.iter().any(|(_, inst)| {
-            matches!(
-                inst.kind,
-                InstKind::CatchSwitch {
-                    parent_pad: None,
-                    ..
-                } | InstKind::CatchPad {
-                    parent_pad: None,
-                    ..
-                } | InstKind::CleanupPad {
-                    parent_pad: None,
-                    ..
-                }
-            )
+        function.insts.iter().any(|(_, inst)| match &inst.kind {
+            InstKind::CatchSwitch { data } => data.parent_pad.is_none(),
+            InstKind::CatchPad {
+                parent_pad: None, ..
+            }
+            | InstKind::CleanupPad {
+                parent_pad: None, ..
+            } => true,
+            _ => false,
         })
     });
     if !needs_token_none {
@@ -203,32 +226,32 @@ fn ensure_token_none(module: &mut Module) {
     }
 }
 
-fn intern_string(
+fn intern_shared(
     strtab: &mut Vec<u8>,
-    str_offsets: &mut FastHashMap<String, u32>,
-    text: &str,
+    str_offsets: &mut FastHashMap<Rc<str>, u32>,
+    text: Rc<str>,
 ) -> u32 {
-    if let Some(offset) = str_offsets.get(text) {
+    if let Some(offset) = str_offsets.get(&*text) {
         return *offset;
     }
     let offset = strtab.len() as u32;
     strtab.extend_from_slice(text.as_bytes());
     strtab.push(0);
-    str_offsets.insert(text.to_string(), offset);
+    str_offsets.insert(text, offset);
     offset
 }
 
 fn intern_section(
-    sections: &mut Vec<String>,
-    section_ids: &mut FastHashMap<String, u32>,
-    section: &str,
+    sections: &mut Vec<Rc<str>>,
+    section_ids: &mut FastHashMap<Rc<str>, u32>,
+    section: Rc<str>,
 ) -> u32 {
-    if let Some(id) = section_ids.get(section) {
+    if let Some(id) = section_ids.get(&*section) {
         return *id;
     }
     let id = sections.len() as u32 + 1;
-    sections.push(section.to_string());
-    section_ids.insert(section.to_string(), id);
+    section_ids.insert(Rc::clone(&section), id);
+    sections.push(section);
     id
 }
 
@@ -243,21 +266,79 @@ fn for_each_sync_scope<'a>(kind: &'a InstKind, f: &mut impl FnMut(&'a llvm_rust_
     }
 }
 
+fn enumerate_metadata_ids(module: &Module) -> (Vec<u64>, Vec<MetadataId>) {
+    if module.metadata.is_empty() && module.named_metadata.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut ids = vec![0u64; module.metadata.len()];
+    let (ordered, live_set) = module.live_metadata_in_order();
+    let mut live = Vec::with_capacity(live_set.len());
+    for id in ordered {
+        if live_set.contains(&id) {
+            live.push(id);
+        }
+    }
+    if live.len() < live_set.len() {
+        let mut seen: FastHashSet<MetadataId> = live.iter().copied().collect();
+        let mut remaining: Vec<_> = live_set.into_iter().collect();
+        remaining.sort_unstable_by_key(|id| id.index());
+        for id in remaining {
+            if seen.insert(id) {
+                live.push(id);
+            }
+        }
+    }
+    let mut strings = Vec::new();
+    let mut values = Vec::new();
+    let mut distinct = Vec::new();
+    let mut nodes = Vec::new();
+    for id in &live {
+        match module.metadata(*id) {
+            Metadata::String(_) => strings.push(*id),
+            Metadata::Value { .. } => values.push(*id),
+            Metadata::Node { distinct: true, .. } => distinct.push(*id),
+            Metadata::Node {
+                distinct: false, ..
+            } => nodes.push(*id),
+            Metadata::Placeholder => nodes.push(*id),
+        }
+    }
+    let mut order = Vec::with_capacity(live.len());
+    let mut next = 0u64;
+    for id in strings
+        .into_iter()
+        .chain(values)
+        .chain(distinct)
+        .chain(nodes)
+    {
+        next += 1;
+        ids[id.index()] = next;
+        order.push(id);
+    }
+    (ids, order)
+}
+
 struct Writer<'a> {
     module: &'a mut Module,
     stream: BitWriter,
     type_ids: Vec<u32>,
+    metadata_ids: Vec<u64>,
+    metadata_order: Vec<MetadataId>,
     constants: Vec<ConstId>,
     const_ids: Vec<u32>,
+    global_ids: Vec<GlobalId>,
+    function_ids: Vec<FuncId>,
+    alias_ids: Vec<GlobalId>,
+    ifunc_ids: Vec<GlobalId>,
     globals: Vec<u32>,
     functions: Vec<u32>,
     base_local: u32,
     strtab: Vec<u8>,
-    str_offsets: FastHashMap<String, u32>,
+    str_offsets: FastHashMap<Rc<str>, u32>,
     i32_one: Option<ConstId>,
     token_none: Option<ConstId>,
-    sections: Vec<String>,
-    section_ids: FastHashMap<String, u32>,
+    sections: Vec<Rc<str>>,
+    section_ids: FastHashMap<Rc<str>, u32>,
     operand_bundle_tags: Vec<String>,
     operand_bundle_ids: FastHashMap<String, u32>,
     sync_scope_names: Vec<String>,
@@ -265,12 +346,14 @@ struct Writer<'a> {
     comdat_ids: Vec<u64>,
     function_attr_lists: FastHashMap<FuncId, u32>,
     function_aligns: FastHashMap<FuncId, u64>,
+    group_attr_lists: FastHashMap<(u32, bool), (u32, Option<u64>)>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     paramattr_groups: Vec<(u32, Vec<Attribute>)>,
     paramattr_group_ids: FastHashMap<(u32, Vec<Attribute>), u64>,
     paramattr_lists: Vec<Vec<u64>>,
     paramattr_list_ids: FastHashMap<Vec<u64>, u32>,
     local_values: Vec<u32>,
+    function_blockinfo_count: Option<usize>,
     llvm19_compat: bool,
     #[cfg(test)]
     split_attr_slots: bool,
@@ -278,6 +361,14 @@ struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     fn new(module: &'a mut Module, llvm19_compat: bool) -> Self {
+        Self::with_stream(module, llvm19_compat, BitWriter::new())
+    }
+
+    fn new_file(module: &'a mut Module, llvm19_compat: bool, file: File) -> Self {
+        Self::with_stream(module, llvm19_compat, BitWriter::new_file(file))
+    }
+
+    fn with_stream(module: &'a mut Module, llvm19_compat: bool, stream: BitWriter) -> Self {
         let type_order = enumerate_type_order(module);
         let mut type_ids = vec![u32::MAX; module.types.len()];
         for (index, id) in type_order.iter().enumerate() {
@@ -347,45 +438,65 @@ impl<'a> Writer<'a> {
         let mut str_offsets = FastHashMap::default();
         for id in &used_comdats {
             if let Some(comdat) = module.comdat_at(*id) {
-                intern_string(&mut strtab, &mut str_offsets, module.name(comdat.name));
+                intern_shared(
+                    &mut strtab,
+                    &mut str_offsets,
+                    module.name_shared(comdat.name),
+                );
             }
         }
-        for id in module.ordered_globals() {
+        for &id in &global_ids {
             let global = &module.globals[id];
             if !module.is_unnamed_global(id) {
-                intern_string(&mut strtab, &mut str_offsets, module.name(global.name));
+                intern_shared(
+                    &mut strtab,
+                    &mut str_offsets,
+                    module.name_shared(global.name),
+                );
             }
         }
-        for id in module.ordered_functions() {
+        for &id in &function_ids {
             let function = &module.functions[id];
             if !module.is_unnamed_function(id) {
-                intern_string(&mut strtab, &mut str_offsets, module.name(function.name));
+                intern_shared(
+                    &mut strtab,
+                    &mut str_offsets,
+                    module.name_shared(function.name),
+                );
             }
         }
-        for id in module.ordered_aliases() {
+        for &id in &alias_ids {
             let alias = &module.globals[id];
             if !module.is_unnamed_global(id) {
-                intern_string(&mut strtab, &mut str_offsets, module.name(alias.name));
+                intern_shared(
+                    &mut strtab,
+                    &mut str_offsets,
+                    module.name_shared(alias.name),
+                );
             }
         }
-        for id in module.ordered_ifuncs() {
+        for &id in &ifunc_ids {
             let ifunc = &module.globals[id];
             if !module.is_unnamed_global(id) {
-                intern_string(&mut strtab, &mut str_offsets, module.name(ifunc.name));
+                intern_shared(
+                    &mut strtab,
+                    &mut str_offsets,
+                    module.name_shared(ifunc.name),
+                );
             }
         }
         let mut sections = Vec::new();
         let mut section_ids = FastHashMap::default();
-        for id in module.ordered_globals() {
+        for &id in &global_ids {
             let global = &module.globals[id];
             if let Some(section) = &global.section {
-                intern_section(&mut sections, &mut section_ids, section);
+                intern_section(&mut sections, &mut section_ids, Rc::clone(section));
             }
         }
-        for id in module.ordered_functions() {
+        for &id in &function_ids {
             let function = &module.functions[id];
-            if let Some(section) = &function.section {
-                intern_section(&mut sections, &mut section_ids, section);
+            if let Some(section) = function.section() {
+                intern_section(&mut sections, &mut section_ids, Rc::clone(section));
             }
         }
         let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
@@ -426,12 +537,19 @@ impl<'a> Writer<'a> {
             .enumerate()
             .map(|(index, name)| (name.clone(), index as u64))
             .collect();
+        let (metadata_ids, metadata_order) = enumerate_metadata_ids(module);
         Self {
             module,
-            stream: BitWriter::new(),
+            stream,
             type_ids,
+            metadata_ids,
+            metadata_order,
             constants,
             const_ids,
+            global_ids,
+            function_ids,
+            alias_ids,
+            ifunc_ids,
             globals,
             functions,
             base_local,
@@ -448,26 +566,38 @@ impl<'a> Writer<'a> {
             comdat_ids,
             function_attr_lists: FastHashMap::default(),
             function_aligns: FastHashMap::default(),
+            group_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
             paramattr_groups: Vec::new(),
             paramattr_group_ids: FastHashMap::default(),
             paramattr_lists: Vec::new(),
             paramattr_list_ids: FastHashMap::default(),
             local_values: Vec::new(),
+            function_blockinfo_count: None,
             llvm19_compat,
             #[cfg(test)]
             split_attr_slots: false,
         }
     }
 
-    fn add_string(&mut self, text: &str) -> u32 {
-        intern_string(&mut self.strtab, &mut self.str_offsets, text)
+    fn interned_name(&self, symbol: Symbol, unnamed: bool) -> Result<(u64, u64)> {
+        if unnamed {
+            return Ok((0, 0));
+        }
+        let name = self.module.name(symbol);
+        let offset = self
+            .str_offsets
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::bitcode("name was not interned"))?;
+        Ok((offset as u64, name.len() as u64))
     }
 
     fn write(&mut self) -> Result<()> {
         self.write_identification();
         self.stream.enter_subblock(MODULE_BLOCK, 3);
         self.stream.emit_record(MODULE_VERSION, &[2]);
+        self.write_blockinfo();
         self.write_types()?;
         self.write_attributes()?;
         if let Some(triple) = &self.module.target_triple {
@@ -488,17 +618,40 @@ impl<'a> Writer<'a> {
         }
         self.write_sections();
         self.write_gc_names();
-        self.write_comdats();
+        self.write_comdats()?;
         self.write_globals()?;
         self.write_functions()?;
         self.write_aliases()?;
         self.write_constants()?;
+        self.write_metadata()?;
         self.write_operand_bundle_tags();
         self.write_sync_scope_names();
         self.write_bodies()?;
         self.stream.exit_block();
         self.write_strtab();
         Ok(())
+    }
+
+    /// Defines the value symbol table abbreviations once for all function
+    /// bodies, matching LLVM's blockinfo layout.
+    fn write_blockinfo(&mut self) {
+        self.stream.enter_subblock(0, 2);
+        self.write_blockinfo_vst();
+        self.stream.exit_block();
+    }
+
+    fn write_blockinfo_vst(&mut self) {
+        self.stream.emit_record(1, &[u64::from(VALUE_SYMTAB_BLOCK)]);
+        self.stream.define_abbrev(&[
+            AbbrevOp::Literal(u64::from(VST_ENTRY)),
+            AbbrevOp::Vbr(6),
+            AbbrevOp::Array(Box::new(AbbrevOp::Char6)),
+        ]);
+        self.stream.define_abbrev(&[
+            AbbrevOp::Literal(u64::from(VST_BBENTRY)),
+            AbbrevOp::Vbr(6),
+            AbbrevOp::Array(Box::new(AbbrevOp::Char6)),
+        ]);
     }
 
     fn write_identification(&mut self) {
@@ -511,15 +664,16 @@ impl<'a> Writer<'a> {
 
     fn write_sections(&mut self) {
         for section in &self.sections {
-            let operands: Vec<u64> = section.bytes().map(|b| b as u64).collect();
-            self.stream.emit_record(MODULE_SECTIONNAME, &operands);
+            self.stream
+                .emit_bytes_record(MODULE_SECTIONNAME, section.as_bytes());
         }
     }
 
     fn write_gc_names(&mut self) {
         let mut seen: Vec<String> = Vec::new();
-        for id in self.module.ordered_functions() {
-            if let Some(gc) = &self.module.functions[id].gc
+        for index in 0..self.function_ids.len() {
+            let id = self.function_ids[index];
+            if let Some(gc) = self.module.functions[id].gc()
                 && !seen.contains(gc)
             {
                 seen.push(gc.clone());
@@ -531,11 +685,12 @@ impl<'a> Writer<'a> {
 
     fn gc_index(&self, gc: &str) -> u64 {
         let mut seen: Vec<&str> = Vec::new();
-        for id in self.module.ordered_functions() {
-            if let Some(name) = &self.module.functions[id].gc
+        for index in 0..self.function_ids.len() {
+            let id = self.function_ids[index];
+            if let Some(name) = self.module.functions[id].gc()
                 && !seen.contains(&name.as_str())
             {
-                seen.push(name);
+                seen.push(name.as_str());
             }
         }
         seen.iter()
@@ -544,20 +699,25 @@ impl<'a> Writer<'a> {
             .unwrap_or(0)
     }
 
-    fn write_comdats(&mut self) {
+    fn write_comdats(&mut self) -> Result<()> {
         let used = self.module.used_comdats();
         for id in used {
             let Some(comdat) = self.module.comdat_at(id) else {
                 continue;
             };
-            let name = self.module.name(comdat.name).to_string();
+            let name = self.module.name(comdat.name);
+            let offset = self
+                .str_offsets
+                .get(name)
+                .copied()
+                .ok_or_else(|| Error::bitcode("comdat name was not interned"))?
+                as u64;
+            let length = name.len() as u64;
             let selection = comdat.selection;
-            let offset = self.add_string(&name) as u64;
-            self.stream.emit_record(
-                MODULE_COMDAT,
-                &[offset, name.len() as u64, selection.bitcode_code()],
-            );
+            self.stream
+                .emit_record(MODULE_COMDAT, &[offset, length, selection.bitcode_code()]);
         }
+        Ok(())
     }
 
     fn comdat_bitcode_id(&self, comdat: Option<Symbol>) -> u64 {
@@ -829,37 +989,65 @@ impl<'a> Writer<'a> {
         if !self.module.types.is_valid(function.ty) {
             return Ok(());
         }
-        let mut entries = Vec::new();
-        let ret_attrs = expand_attributes(self.module, &function.ret_attrs)?;
-        if !ret_attrs.is_empty() {
-            entries.push((0, ret_attrs));
-        }
-        for (index, param) in function.params.iter().enumerate() {
-            let attrs = expand_attributes(self.module, &param.attrs)?;
-            if !attrs.is_empty() {
-                entries.push((index as u32 + 1, attrs));
+        let group_key = if function.ret_attrs.is_empty()
+            && (0..function.param_count()).all(|index| function.param_attrs(index).is_empty())
+            && function.attrs.len() == 1
+        {
+            function.attrs[0]
+                .0
+                .trim()
+                .strip_prefix('#')
+                .and_then(|text| text.parse::<u32>().ok())
+        } else {
+            None
+        };
+        let target_memory = !self.llvm19_compat;
+        let cached = group_key
+            .and_then(|number| self.group_attr_lists.get(&(number, target_memory)).copied());
+        if let Some((list, function_align)) = cached {
+            if let Some(value) = function_align {
+                self.function_aligns.insert(function_id, value);
             }
-        }
-        let mut function_attrs =
-            expand_function_attributes(self.module, &function.attrs, !self.llvm19_compat)?;
-        let mut function_align = None;
-        function_attrs.retain(|attr| {
-            if let Some(value) = parse_align_attribute(&attr.0) {
-                function_align = Some(value);
-                false
-            } else {
-                true
+            if list != 0 {
+                self.function_attr_lists.insert(function_id, list);
             }
-        });
-        if let Some(value) = function_align {
-            self.function_aligns.insert(function_id, value);
-        }
-        if !function_attrs.is_empty() {
-            entries.push((function_attr_index(), function_attrs));
-        }
-        let list = self.add_attr_list(entries);
-        if list != 0 {
-            self.function_attr_lists.insert(function_id, list);
+        } else {
+            let mut entries = Vec::new();
+            let ret_attrs = expand_attributes(self.module, &function.ret_attrs)?;
+            if !ret_attrs.is_empty() {
+                entries.push((0, ret_attrs));
+            }
+            for index in 0..function.param_count() {
+                let attrs = expand_attributes(self.module, function.param_attrs(index))?;
+                if !attrs.is_empty() {
+                    entries.push((index as u32 + 1, attrs));
+                }
+            }
+            let mut function_attrs =
+                expand_function_attributes(self.module, &function.attrs, target_memory)?;
+            let mut function_align = None;
+            function_attrs.retain(|attr| {
+                if let Some(value) = parse_align_attribute(&attr.0) {
+                    function_align = Some(value);
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(value) = function_align {
+                self.function_aligns.insert(function_id, value);
+            }
+            if !function_attrs.is_empty() {
+                entries.push((function_attr_index(), function_attrs));
+            }
+            let list = self.add_attr_list(entries);
+            if list != 0 {
+                self.function_attr_lists.insert(function_id, list);
+            }
+            if let Some(number) = group_key {
+                self.group_attr_lists
+                    .insert((number, target_memory), (list, function_align));
+            }
         }
 
         for (inst_id, inst) in function.insts.iter() {
@@ -893,46 +1081,78 @@ impl<'a> Writer<'a> {
     }
 
     fn write_globals(&mut self) -> Result<()> {
-        let globals: Vec<(GlobalId, llvm_rust_ir::Global)> = self
-            .module
-            .ordered_globals()
-            .into_iter()
-            .map(|id| (id, self.module.globals[id].clone()))
-            .collect();
-        for (global_id, global) in globals {
-            let name = self.module.name(global.name).to_string();
-            let (name_offset, name_len) = if self.module.is_unnamed_global(global_id) {
-                (0, 0)
-            } else {
-                (self.add_string(&name) as u64, name.len() as u64)
+        self.stream.begin_deferred_records(DEFERRED_GLOBALS);
+        for index in 0..self.global_ids.len() {
+            let global_id = self.global_ids[index];
+            let unnamed = self.module.is_unnamed_global(global_id);
+            let (
+                name_offset,
+                name_len,
+                ty,
+                flags,
+                init,
+                linkage,
+                align,
+                section,
+                visibility,
+                tls_model,
+                unnamed_addr,
+                local_unnamed_addr,
+                externally_initialized,
+                comdat,
+                dso_local,
+            ) = {
+                let global = &self.module.globals[global_id];
+                let (name_offset, name_len) = self.interned_name(global.name, unnamed)?;
+                let section = match global.section.as_deref() {
+                    Some(section) => self
+                        .section_ids
+                        .get(section)
+                        .copied()
+                        .ok_or_else(|| Error::bitcode("global section was not interned"))?
+                        as u64,
+                    None => 0,
+                };
+                (
+                    name_offset,
+                    name_len,
+                    global.ty,
+                    2 | global.is_const as u64 | (u64::from(global.addrspace) << 2),
+                    global.init,
+                    global.linkage,
+                    global.align,
+                    section,
+                    global.visibility,
+                    global.tls_model,
+                    global.unnamed_addr,
+                    global.local_unnamed_addr,
+                    global.externally_initialized,
+                    global.comdat,
+                    global.dso_local,
+                )
             };
-            let type_id = self.type_index(global.ty)? as u64;
-            let flags = 2 | global.is_const as u64 | (u64::from(global.addrspace) << 2);
-            let init = match global.init {
+            let type_id = self.type_index(ty)? as u64;
+            let init = match init {
                 Some(id) => self.const_value_id(id)? as u64 + 1,
                 None => 0,
             };
-            let operands = vec![
+            let operands = [
                 name_offset,
                 name_len,
                 type_id,
                 flags,
                 init,
-                linkage_code(global.linkage) as u64,
-                encode_align(global.align) as u64,
-                global
-                    .section
-                    .as_deref()
-                    .map(|section| self.section_ids[section] as u64)
-                    .unwrap_or(0),
-                visibility_code(global.visibility) as u64,
-                global.tls_model.bitcode_code(),
-                unnamed_addr_code(global.unnamed_addr, global.local_unnamed_addr),
-                global.externally_initialized as u64,
+                linkage_code(linkage) as u64,
+                encode_align(align) as u64,
+                section,
+                visibility_code(visibility) as u64,
+                tls_model.bitcode_code(),
+                unnamed_addr_code(unnamed_addr, local_unnamed_addr),
+                externally_initialized as u64,
                 0,
-                self.comdat_bitcode_id(global.comdat),
+                self.comdat_bitcode_id(comdat),
                 0,
-                global.dso_local as u64,
+                dso_local as u64,
                 0,
                 0,
                 0,
@@ -940,70 +1160,73 @@ impl<'a> Writer<'a> {
             ];
             self.stream.emit_record(MODULE_GLOBALVAR, &operands);
         }
+        self.stream.end_deferred_records();
         Ok(())
     }
 
     fn write_aliases(&mut self) -> Result<()> {
-        let ids = self
-            .module
-            .ordered_aliases()
-            .into_iter()
-            .chain(self.module.ordered_ifuncs());
-        for alias_id in ids {
-            let alias = self.module.globals[alias_id].clone();
-            let name = self.module.name(alias.name).to_string();
-            let (name_offset, name_len) = if self.module.is_unnamed_global(alias_id) {
-                (0, 0)
-            } else {
-                (self.add_string(&name) as u64, name.len() as u64)
-            };
-            let type_id = self.type_index(alias.ty)? as u64;
-            let aliasee = match alias.init {
-                Some(init) => self.const_value_id(init)? as u64,
-                None => return Err(Error::bitcode("alias is missing its target")),
-            };
-            let aliasee_addrspace = match self
-                .module
-                .types
-                .get(self.module.constant(alias.init.unwrap()).ty)
-            {
-                llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
-                _ => alias.addrspace,
-            };
-            let ifunc = alias.kind == GlobalKind::IFunc;
-            let mut operands = vec![
-                name_offset,
-                name_len,
-                type_id,
-                u64::from(aliasee_addrspace),
-                aliasee,
-                linkage_code(alias.linkage) as u64,
-                visibility_code(alias.visibility) as u64,
-            ];
-            if ifunc {
-                operands.push(alias.dso_local as u64);
-                operands.extend([0, 0]);
-            } else {
-                operands.extend([
-                    0,
-                    alias.tls_model.bitcode_code(),
-                    unnamed_addr_code(alias.unnamed_addr, alias.local_unnamed_addr),
-                    alias.dso_local as u64,
-                    0,
-                    0,
-                ]);
-            }
-            let code = if ifunc { MODULE_IFUNC } else { MODULE_ALIAS };
-            self.stream.emit_record(code, &operands);
+        for index in 0..self.alias_ids.len() {
+            let alias_id = self.alias_ids[index];
+            self.write_alias(alias_id)?;
+        }
+        for index in 0..self.ifunc_ids.len() {
+            let alias_id = self.ifunc_ids[index];
+            self.write_alias(alias_id)?;
         }
         Ok(())
     }
 
+    fn write_alias(&mut self, alias_id: GlobalId) -> Result<()> {
+        let alias = self.module.globals[alias_id].clone();
+        let (name_offset, name_len) =
+            self.interned_name(alias.name, self.module.is_unnamed_global(alias_id))?;
+        let type_id = self.type_index(alias.ty)? as u64;
+        let aliasee = match alias.init {
+            Some(init) => self.const_value_id(init)? as u64,
+            None => return Err(Error::bitcode("alias is missing its target")),
+        };
+        let aliasee_addrspace = match self
+            .module
+            .types
+            .get(self.module.constant(alias.init.unwrap()).ty)
+        {
+            llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
+            _ => alias.addrspace,
+        };
+        let ifunc = alias.kind == GlobalKind::IFunc;
+        let mut operands = vec![
+            name_offset,
+            name_len,
+            type_id,
+            u64::from(aliasee_addrspace),
+            aliasee,
+            linkage_code(alias.linkage) as u64,
+            visibility_code(alias.visibility) as u64,
+        ];
+        if ifunc {
+            operands.push(alias.dso_local as u64);
+            operands.extend([0, 0]);
+        } else {
+            operands.extend([
+                0,
+                alias.tls_model.bitcode_code(),
+                unnamed_addr_code(alias.unnamed_addr, alias.local_unnamed_addr),
+                alias.dso_local as u64,
+                0,
+                0,
+            ]);
+        }
+        let code = if ifunc { MODULE_IFUNC } else { MODULE_ALIAS };
+        self.stream.emit_record(code, &operands);
+        Ok(())
+    }
+
     fn write_functions(&mut self) -> Result<()> {
-        for function_id in self.module.ordered_functions() {
+        self.stream.begin_deferred_records(DEFERRED_FUNCTIONS);
+        for index in 0..self.function_ids.len() {
+            let function_id = self.function_ids[index];
             let gc_id = self.module.functions[function_id]
-                .gc
-                .as_deref()
+                .gc()
                 .map(|gc| self.gc_index(gc))
                 .unwrap_or(0);
             let function = self.take_function(function_id);
@@ -1011,6 +1234,7 @@ impl<'a> Writer<'a> {
             self.module.functions[function_id] = function;
             result?;
         }
+        self.stream.end_deferred_records();
         Ok(())
     }
 
@@ -1020,41 +1244,37 @@ impl<'a> Writer<'a> {
         function: &Function,
         gc_id: u64,
     ) -> Result<()> {
-        let name = self.module.name(function.name).to_string();
-        let (name_offset, name_len) = if self.module.is_unnamed_function(function_id) {
-            (0, 0)
-        } else {
-            (self.add_string(&name) as u64, name.len() as u64)
-        };
+        let (name_offset, name_len) =
+            self.interned_name(function.name, self.module.is_unnamed_function(function_id))?;
         let type_id = self.type_index(function.ty)? as u64;
         let attr_list = self
             .function_attr_lists
             .get(&function_id)
             .copied()
             .unwrap_or(0) as u64;
-        let personality = match function.personality {
+        let personality = match function.personality() {
             Some(personality) => self.operand_value_id(&personality)? as u64 + 1,
             None => 0,
         };
-        let prefix = match function.prefix {
+        let prefix = match function.prefix() {
             Some(prefix) => self.operand_value_id(&prefix)? as u64 + 1,
             None => 0,
         };
-        let prologue = match function.prologue {
+        let prologue = match function.prologue() {
             Some(prologue) => self.operand_value_id(&prologue)? as u64 + 1,
             None => 0,
         };
-        let section = match &function.section {
+        let section = match function.section() {
             Some(section) => self
                 .section_ids
-                .get(section)
+                .get(section.as_ref())
                 .copied()
                 .ok_or_else(|| Error::bitcode("function section was not interned"))?
                 as u64,
             None => 0,
         };
         let gc = gc_id;
-        let operands = vec![
+        let operands = [
             name_offset,
             name_len,
             type_id,
@@ -1066,7 +1286,7 @@ impl<'a> Writer<'a> {
                 self.function_aligns
                     .get(&function_id)
                     .copied()
-                    .or(function.align),
+                    .or(function.align()),
             ) as u64,
             section,
             visibility_code(function.visibility) as u64,
@@ -1074,7 +1294,7 @@ impl<'a> Writer<'a> {
             unnamed_addr_code(function.unnamed_addr, function.local_unnamed_addr),
             prologue,
             0,
-            self.comdat_bitcode_id(function.comdat),
+            self.comdat_bitcode_id(function.comdat()),
             prefix,
             personality,
             function.dso_local as u64,
@@ -1084,6 +1304,75 @@ impl<'a> Writer<'a> {
             0,
         ];
         self.stream.emit_record(MODULE_FUNCTION, &operands);
+        Ok(())
+    }
+
+    fn write_metadata(&mut self) -> Result<()> {
+        if self.module.metadata.is_empty() && self.module.named_metadata.is_empty() {
+            return Ok(());
+        }
+        self.stream.enter_subblock(METADATA_BLOCK, 4);
+        self.stream.begin_deferred_records(DEFERRED_METADATA);
+        for index in 0..self.metadata_order.len() {
+            let id = self.metadata_order[index];
+            let metadata = self.module.metadata(id).clone();
+            match metadata {
+                Metadata::Placeholder => {
+                    return Err(Error::bitcode("unresolved metadata placeholder"));
+                }
+                Metadata::String(text) => {
+                    let operands: Vec<u64> = text.iter().map(|byte| u64::from(*byte)).collect();
+                    self.stream.emit_record(METADATA_STRING_OLD, &operands);
+                }
+                Metadata::Value { ty, value } => {
+                    let operands = [
+                        self.type_index(ty)? as u64,
+                        self.const_value_id(value)? as u64,
+                    ];
+                    self.stream.emit_record(METADATA_VALUE, &operands);
+                }
+                Metadata::Node { distinct, operands } => {
+                    let mut record = Vec::with_capacity(operands.len());
+                    for operand in &operands {
+                        let operand = match operand {
+                            MetadataOperand::Null => 0,
+                            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *self
+                                .metadata_ids
+                                .get(id.index())
+                                .filter(|value| **value != 0)
+                                .ok_or_else(|| Error::bitcode("metadata operand is not emitted"))?,
+                        };
+                        record.push(operand);
+                    }
+                    let code = if distinct {
+                        METADATA_DISTINCT_NODE
+                    } else {
+                        METADATA_NODE
+                    };
+                    self.stream.emit_record(code, &record);
+                }
+            }
+        }
+        for (name, named_nodes) in &self.module.named_metadata {
+            let name = self.module.name(*name);
+            let operands: Vec<u64> = llvm_rust_ir::encode_name_bytes(name)
+                .into_iter()
+                .map(u64::from)
+                .collect();
+            self.stream.emit_record(METADATA_NAME, &operands);
+            let mut record = Vec::with_capacity(named_nodes.len());
+            for id in named_nodes {
+                let value = *self
+                    .metadata_ids
+                    .get(id.index())
+                    .filter(|value| **value != 0)
+                    .ok_or_else(|| Error::bitcode("named metadata is not emitted"))?;
+                record.push(value - 1);
+            }
+            self.stream.emit_record(METADATA_NAMED_NODE, &record);
+        }
+        self.stream.end_deferred_records();
+        self.stream.exit_block();
         Ok(())
     }
 
@@ -1155,6 +1444,7 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         self.stream.enter_subblock(CONSTANTS_BLOCK, 4);
+        self.stream.begin_deferred_records(DEFERRED_CONSTANTS);
         let mut current_type = None;
         let constants = self.constants.clone();
         for id in constants {
@@ -1209,13 +1499,14 @@ impl<'a> Writer<'a> {
                     ));
                 }
                 ConstKind::Expr(expr) => match expr {
-                    ConstExpr::Gep {
-                        flags,
-                        inrange,
-                        source_ty,
-                        ptr,
-                        indices,
-                    } => {
+                    ConstExpr::Gep(gep) => {
+                        let GepExpr {
+                            flags,
+                            inrange,
+                            source_ty,
+                            ptr,
+                            indices,
+                        } = *gep;
                         let mut operands = vec![self.type_index(source_ty)? as u64];
                         if let Some((lower, upper)) = inrange {
                             operands.push(u64::from(flags));
@@ -1304,10 +1595,10 @@ impl<'a> Writer<'a> {
                         .try_get(function)
                         .ok_or_else(|| Error::bitcode("unknown blockaddress function"))?;
                     let function_ty = function_ref.ty;
-                    let block_id = function_ref
-                        .block_named(block)
-                        .ok_or_else(|| Error::bitcode("unknown blockaddress block"))?;
-                    let block_index = block_index(function_ref, block_id)?;
+                    if function_ref.blocks.try_get(block).is_none() {
+                        return Err(Error::bitcode("unknown blockaddress block"));
+                    }
+                    let block_index = block_index(function_ref, block)?;
                     let function_value = self
                         .functions
                         .get(function.index())
@@ -1321,15 +1612,16 @@ impl<'a> Writer<'a> {
                     ];
                     self.stream.emit_record(CST_BLOCKADDRESS, &operands);
                 }
-                ConstKind::InlineAsm {
-                    fn_ty,
-                    asm,
-                    constraints,
-                    sideeffect,
-                    alignstack,
-                    inteldialect,
-                    unwind,
-                } => {
+                ConstKind::InlineAsm(data) => {
+                    let InlineAsmData {
+                        fn_ty,
+                        asm,
+                        constraints,
+                        sideeffect,
+                        alignstack,
+                        inteldialect,
+                        unwind,
+                    } = *data;
                     let flags = sideeffect as u64
                         | (alignstack as u64) << 1
                         | (inteldialect as u64) << 2
@@ -1359,6 +1651,7 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        self.stream.end_deferred_records();
         self.stream.exit_block();
         Ok(())
     }
@@ -1394,65 +1687,103 @@ impl<'a> Writer<'a> {
     }
 
     fn write_bodies(&mut self) -> Result<()> {
-        for function_id in self.module.ordered_functions() {
+        let mut wrote_body = false;
+        for index in 0..self.function_ids.len() {
+            let function_id = self.function_ids[index];
             if self.module.functions[function_id].is_declaration {
                 continue;
             }
             let function = self.take_function(function_id);
-            let result = self.write_body(function_id, &function);
+            let result = self.write_body(function_id, &function, wrote_body);
             self.module.functions[function_id] = function;
             result?;
+            if !wrote_body {
+                wrote_body = true;
+                self.write_function_blockinfo();
+            }
         }
         Ok(())
     }
 
-    fn write_body(&mut self, function_id: FuncId, function: &Function) -> Result<()> {
-        self.stream.enter_subblock(FUNCTION_BLOCK, 4);
+    /// Shares the first function body's plan with later bodies. LLVM replaces
+    /// blockinfo wholesale, so the VST entries must be repeated here.
+    fn write_function_blockinfo(&mut self) {
+        if self.stream.last_plan_len() == 0 {
+            return;
+        }
+        self.stream.enter_subblock(0, 2);
+        self.write_blockinfo_vst();
+        self.stream.emit_record(1, &[u64::from(FUNCTION_BLOCK)]);
+        let count = self.stream.emit_last_plan_abbrevs();
+        self.stream.exit_block();
+        self.stream.use_last_plan_for_functions();
+        self.function_blockinfo_count = Some(count);
+    }
+
+    fn write_body(
+        &mut self,
+        function_id: FuncId,
+        function: &Function,
+        use_blockinfo: bool,
+    ) -> Result<()> {
+        match (use_blockinfo, self.function_blockinfo_count) {
+            (true, Some(count)) => {
+                self.stream
+                    .enter_subblock_with_blockinfo(FUNCTION_BLOCK, 4, count)
+            }
+            _ => self.stream.enter_subblock(FUNCTION_BLOCK, 4),
+        }
+        self.stream.begin_deferred_records(DEFERRED_FUNCTION_BODY);
         self.stream
             .emit_record(FUNC_DECLAREBLOCKS, &[function.blocks.len() as u64]);
         self.local_values.clear();
         self.local_values.resize(function.locals.len(), u32::MAX);
-        let mut next_local = function.params.len() as u32;
-        for index in 0..function.params.len() {
+        let mut next_local = function.param_count() as u32;
+        for index in 0..function.param_count() {
             self.local_values[index] = self.base_local + index as u32;
         }
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
-                let inst = function.insts.get(*inst_id);
-                if let Some(local) = inst.result {
+                if let Some(local) = function.inst_result(*inst_id) {
                     self.local_values[local as usize] = self.base_local + next_local;
                     next_local += 1;
                 }
             }
         }
-        let mut next_local = function.params.len() as u32;
+        let mut next_local = function.param_count() as u32;
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
                 let inst_value = self.base_local + next_local;
                 self.write_instruction(function_id, function, inst, *inst_id, inst_value)?;
-                if inst.result.is_some() {
+                if function.has_inst_result(*inst_id) {
                     next_local += 1;
                 }
             }
         }
+        self.stream.end_deferred_records();
         self.write_function_vst(function)?;
         self.stream.exit_block();
         Ok(())
     }
 
     fn write_function_vst(&mut self, function: &Function) -> Result<()> {
-        let has_names = function.locals.iter().any(|local| local.name.is_some())
+        let has_names = (0..function.locals.len())
+            .any(|local| function.local_name(local as u32).is_some())
             || function
                 .blocks_in_order()
-                .any(|(_, block)| block.name.is_some() && !block.name_is_slot);
+                .any(|(_, block)| block.name().is_some() && !block.name_is_slot());
         if !has_names {
             return Ok(());
         }
-        self.stream.enter_subblock(VALUE_SYMTAB_BLOCK, 4);
-        for (local_id, local) in function.locals.iter().enumerate() {
-            if let Some(name) = local.name {
-                if is_unnamed_slot(self.module.name(name)) {
+        self.stream
+            .enter_subblock_with_blockinfo(VALUE_SYMTAB_BLOCK, 4, VST_ABBREV_COUNT);
+        let entry_abbrev = FIRST_APPLICATION_ABBREV;
+        let bb_abbrev = FIRST_APPLICATION_ABBREV + 1;
+        for (local_id, _local) in function.locals.iter().enumerate() {
+            if let Some(name) = function.local_name(local_id as u32) {
+                let name = self.module.name(name);
+                if is_unnamed_slot(name) {
                     continue;
                 }
                 let value = self
@@ -1463,21 +1794,22 @@ impl<'a> Writer<'a> {
                     .ok_or_else(|| {
                         Error::bitcode("local value is missing from the bitcode value map")
                     })?;
-                let mut operands = Operands::new();
-                operands.push(value as u64);
-                operands.extend(self.module.name(name).bytes().map(|b| b as u64));
-                self.stream.emit_record(VST_ENTRY, &operands);
+                write_vst_record(
+                    &mut self.stream,
+                    entry_abbrev,
+                    VST_ENTRY,
+                    value as u64,
+                    name,
+                );
             }
         }
         for (index, (_, block)) in function.blocks_in_order().enumerate() {
-            if block.name_is_slot {
+            if block.name_is_slot() {
                 continue;
             }
-            if let Some(name) = block.name {
-                let mut operands = Operands::new();
-                operands.push(index as u64);
-                operands.extend(self.module.name(name).bytes().map(|b| b as u64));
-                self.stream.emit_record(VST_BBENTRY, &operands);
+            if let Some(name) = block.name() {
+                let name = self.module.name(name);
+                write_vst_record(&mut self.stream, bb_abbrev, VST_BBENTRY, index as u64, name);
             }
         }
         self.stream.exit_block();
@@ -1569,7 +1901,7 @@ impl<'a> Writer<'a> {
                         (i32_ty, self.const_value_id(one)?)
                     }
                 };
-                let align = encode_align(*align) as u64;
+                let align = encode_align(alignment_value(*align)) as u64;
                 let packed =
                     (align & 0x1f) | ((*inalloca as u64) << 5) | (1 << 6) | ((align >> 5) << 8);
                 let mut operands = Operands::new();
@@ -1596,7 +1928,7 @@ impl<'a> Writer<'a> {
                 let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, ptr, inst_id)?;
                 operands.push(self.type_index(*ty)? as u64);
-                operands.push(encode_align(*align) as u64);
+                operands.push(encode_align(alignment_value(*align)) as u64);
                 operands.push(*volatile as u64);
                 let code = if ordering.is_atomic() {
                     operands.push(ordering.code());
@@ -1621,7 +1953,7 @@ impl<'a> Writer<'a> {
                 let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, ptr, inst_id)?;
                 self.push_value_and_type(&mut operands, value, inst_id)?;
-                operands.push(encode_align(*align) as u64);
+                operands.push(encode_align(alignment_value(*align)) as u64);
                 operands.push(*volatile as u64);
                 let code = if ordering.is_atomic() {
                     operands.push(ordering.code());
@@ -1651,7 +1983,7 @@ impl<'a> Writer<'a> {
                 operands.push(*volatile as u64);
                 operands.push(ordering.code());
                 operands.push(self.syncscope_code(syncscope)?);
-                operands.push(encode_align(*align) as u64);
+                operands.push(encode_align(alignment_value(*align)) as u64);
                 self.stream.emit_record(FUNC_INST_ATOMICRMW, &operands);
             }
             InstKind::CmpXchg { data } => {
@@ -1681,7 +2013,7 @@ impl<'a> Writer<'a> {
                 operands.push(self.syncscope_code(syncscope)?);
                 operands.push(failure.code());
                 operands.push(*weak as u64);
-                operands.push(encode_align(*align) as u64);
+                operands.push(encode_align(alignment_value(*align)) as u64);
                 self.stream.emit_record(FUNC_INST_CMPXCHG, &operands);
             }
             InstKind::Gep {
@@ -1739,6 +2071,11 @@ impl<'a> Writer<'a> {
                     } => (params.len(), *varargs),
                     _ => (args.len(), false),
                 };
+                if args.len() < fixed || (!varargs && args.len() != fixed) {
+                    return Err(Error::bitcode(
+                        "call argument count does not match the function type",
+                    ));
+                }
                 for arg in args.iter().take(fixed) {
                     self.push_value(&mut operands, arg, inst_id)?;
                 }
@@ -1783,6 +2120,11 @@ impl<'a> Writer<'a> {
                     } => (params.len(), *varargs),
                     _ => (args.len(), false),
                 };
+                if args.len() < fixed || (!varargs && args.len() != fixed) {
+                    return Err(Error::bitcode(
+                        "call argument count does not match the function type",
+                    ));
+                }
                 for arg in args.iter().take(fixed) {
                     self.push_value(&mut operands, arg, inst_id)?;
                 }
@@ -1824,6 +2166,11 @@ impl<'a> Writer<'a> {
                     } => (params.len(), *varargs),
                     _ => (args.len(), false),
                 };
+                if args.len() < fixed || (!varargs && args.len() != fixed) {
+                    return Err(Error::bitcode(
+                        "call argument count does not match the function type",
+                    ));
+                }
                 for arg in args.iter().take(fixed) {
                     self.push_value(&mut operands, arg, inst_id)?;
                 }
@@ -1858,11 +2205,10 @@ impl<'a> Writer<'a> {
                 self.push_value_and_type(&mut operands, value, inst_id)?;
                 self.stream.emit_record(FUNC_INST_RESUME, &operands);
             }
-            InstKind::CatchSwitch {
-                parent_pad,
-                handlers,
-                unwind_dest,
-            } => {
+            InstKind::CatchSwitch { data } => {
+                let parent_pad = &data.parent_pad;
+                let handlers = &data.handlers;
+                let unwind_dest = &data.unwind_dest;
                 let mut operands = Operands::new();
                 self.push_parent_pad(&mut operands, *parent_pad, inst_id)?;
                 operands.push(handlers.len() as u64);
@@ -1909,7 +2255,7 @@ impl<'a> Writer<'a> {
                 self.stream.emit_record(FUNC_INST_CLEANUPRET, &operands);
             }
             InstKind::Phi { incoming } => {
-                let ty = result_type(function, inst)?;
+                let ty = result_type(function, arena_id)?;
                 let mut operands = Operands::new();
                 operands.push(self.type_index(ty)? as u64);
                 for (value, block) in incoming {
@@ -2103,6 +2449,11 @@ impl<'a> Writer<'a> {
         value: &Operand,
         inst_id: u32,
     ) -> Result<()> {
+        if matches!(value.kind(), OperandKind::Metadata(_)) {
+            return Err(Error::bitcode(
+                "metadata operands are only supported in fixed call arguments",
+            ));
+        }
         let value_id = self.operand_value_id(value)?;
         operands.push(inst_id.wrapping_sub(value_id) as u64);
         if value_id >= inst_id {
@@ -2112,7 +2463,7 @@ impl<'a> Writer<'a> {
     }
 
     fn operand_value_id(&self, value: &Operand) -> Result<u32> {
-        match value.kind {
+        match value.kind() {
             OperandKind::Local(id) => self
                 .local_values
                 .get(id as usize)
@@ -2138,6 +2489,13 @@ impl<'a> Writer<'a> {
                         self.functions.len()
                     ))
                 }),
+            OperandKind::Metadata(id) => self
+                .metadata_ids
+                .get(id.index())
+                .copied()
+                .filter(|index| *index != 0)
+                .and_then(|index| u32::try_from(index - 1).ok())
+                .ok_or_else(|| Error::bitcode("metadata operand is not emitted")),
         }
     }
 
@@ -2184,6 +2542,12 @@ impl<'a> Writer<'a> {
 
     fn finish(self) -> Vec<u8> {
         self.stream.finish()
+    }
+
+    fn finish_file(self) -> Result<()> {
+        self.stream
+            .finish_file()
+            .map_err(|error| Error::io(error.to_string()))
     }
 }
 
@@ -2275,17 +2639,16 @@ fn type_attribute_code(name: &str) -> Result<u64> {
     })
 }
 
-fn result_type(function: &Function, inst: &llvm_rust_ir::Instruction) -> Result<TypeId> {
-    inst.result
+fn result_type(function: &Function, inst: InstId) -> Result<TypeId> {
+    function
+        .inst_result(inst)
         .map(|local| function.local_type(local))
         .ok_or_else(|| Error::bitcode("instruction has no result type"))
 }
 
 fn block_index(function: &Function, block: BlockId) -> Result<u32> {
     function
-        .block_order()
-        .iter()
-        .position(|id| *id == block)
+        .block_position(block)
         .map(|index| index as u32)
         .ok_or_else(|| Error::bitcode("branch to an undefined block"))
 }
@@ -2434,16 +2797,16 @@ fn binary_flags(op: BinOp, flags: IntFlags, fastmath: FastMath) -> u64 {
 }
 
 fn fmf_bits(flags: FastMath) -> u64 {
-    if flags.fast {
+    if flags.fast() {
         return 0xfe;
     }
-    (flags.nnan as u64) << 1
-        | (flags.ninf as u64) << 2
-        | (flags.nsz as u64) << 3
-        | (flags.arcp as u64) << 4
-        | (flags.contract as u64) << 5
-        | (flags.afn as u64) << 6
-        | (flags.reassoc as u64) << 7
+    (flags.nnan() as u64) << 1
+        | (flags.ninf() as u64) << 2
+        | (flags.nsz() as u64) << 3
+        | (flags.arcp() as u64) << 4
+        | (flags.contract() as u64) << 5
+        | (flags.afn() as u64) << 6
+        | (flags.reassoc() as u64) << 7
 }
 
 fn encode_cast_op(op: CastOp) -> u64 {
@@ -2464,12 +2827,56 @@ fn encode_cast_op(op: CastOp) -> u64 {
     }
 }
 
+fn char6_code(byte: u8) -> Option<u32> {
+    Some(match byte {
+        b'a'..=b'z' => u32::from(byte - b'a'),
+        b'A'..=b'Z' => 26 + u32::from(byte - b'A'),
+        b'0'..=b'9' => 52 + u32::from(byte - b'0'),
+        b'.' => 62,
+        b'_' => 63,
+        _ => return None,
+    })
+}
+
+fn write_vst_record(stream: &mut BitWriter, abbrev: u32, code: u32, value: u64, name: &str) {
+    if name.bytes().all(|byte| char6_code(byte).is_some()) {
+        stream.write_code(abbrev);
+        stream.write_vbr(value, 6);
+        stream.write_vbr(name.len() as u64, 6);
+        for byte in name.bytes() {
+            stream.write_bits(u64::from(char6_code(byte).expect("checked Char6")), 6);
+        }
+    } else {
+        let mut operands = Operands::new();
+        operands.push(value);
+        operands.extend(name.bytes().map(u64::from));
+        stream.emit_record(code, &operands);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use super::*;
     use crate::reader::read_bitcode;
+
+    #[test]
+    fn shared_function_blockinfo_handles_later_wider_body() {
+        let mut source = String::from(
+            "define i32 @a(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n\
+             define i32 @b(i32 %x) {\nentry:\n",
+        );
+        for index in 1..200 {
+            source.push_str(&format!("  %v{index} = add i32 %x, {index}\n"));
+        }
+        source.push_str("  ret i32 %v199\n}\n");
+        let mut module = llvm_rust_ir::parse_module(&source).expect("parse");
+        let expected = llvm_rust_ir::print_module(&module);
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        assert_eq!(expected, llvm_rust_ir::print_module(&read));
+    }
 
     #[test]
     fn roundtrips_duplicate_attribute_groups() {
@@ -2486,10 +2893,10 @@ mod tests {
         ]);
         let dup_name = module.intern("dup");
         let dup = module.function_named(dup_name).expect("dup");
-        module.functions[dup].params[0].attrs = Arc::clone(&attrs);
+        module.functions[dup].set_param_attrs(0, Arc::clone(&attrs));
         let dup2_name = module.intern("dup2");
         let dup2 = module.function_named(dup2_name).expect("dup2");
-        module.functions[dup2].params[0].attrs = attrs;
+        module.functions[dup2].set_param_attrs(0, attrs);
 
         let mut writer = Writer::new(&mut module, false);
         writer.split_attr_slots = true;
@@ -2505,7 +2912,7 @@ mod tests {
             .find_map(|(id, function)| (read.name(function.name) == "dup").then_some(id))
             .expect("dup function");
         assert_eq!(
-            read.functions[dup].params[0].attrs.as_ref(),
+            read.functions[dup].param_attrs(0),
             &[Attribute("align 16".to_string())]
         );
         let dup2 = read
@@ -2514,8 +2921,8 @@ mod tests {
             .find_map(|(id, function)| (read.name(function.name) == "dup2").then_some(id))
             .expect("dup2 function");
         assert!(Arc::ptr_eq(
-            &read.functions[dup].params[0].attrs,
-            &read.functions[dup2].params[0].attrs
+            read.functions[dup].param_attrs_arc(0).expect("dup attrs"),
+            read.functions[dup2].param_attrs_arc(0).expect("dup2 attrs")
         ));
         let decl = read
             .functions
@@ -2526,5 +2933,48 @@ mod tests {
             read.functions[decl].attrs.as_ref(),
             &[Attribute("nounwind".to_string())]
         );
+    }
+
+    #[test]
+    fn metadata_call_operands_use_zero_based_ids() {
+        let mut module = llvm_rust_ir::parse_module("!0 = !\"a\"\n!1 = !\"b\"\n").expect("parse");
+        let ids: Vec<MetadataId> = module
+            .metadata
+            .iter()
+            .filter_map(|(id, metadata)| matches!(metadata, Metadata::String(_)).then_some(id))
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let ty = module.types.intern(Type::Metadata);
+        let writer = Writer::new(&mut module, false);
+        assert_eq!(
+            writer
+                .operand_value_id(&Operand::metadata(ty, ids[0]))
+                .expect("first metadata id"),
+            0
+        );
+        assert_eq!(
+            writer
+                .operand_value_id(&Operand::metadata(ty, ids[1]))
+                .expect("second metadata id"),
+            1
+        );
+    }
+    #[test]
+    fn file_writer_matches_memory_writer() {
+        let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";
+        let options = WriteOptions::default();
+        let mut memory_module = llvm_rust_ir::parse_module(source).expect("parse memory");
+        let memory = write_bitcode_with_options(&mut memory_module, options).expect("write memory");
+        let path = std::env::temp_dir().join(format!(
+            "llvm-rust-file-writer-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = File::create(&path).expect("create bitcode");
+        let mut file_module = llvm_rust_ir::parse_module(source).expect("parse file");
+        write_bitcode_to_file(&mut file_module, options, file).expect("write file");
+        let disk = std::fs::read(&path).expect("read bitcode");
+        std::fs::remove_file(path).expect("remove bitcode");
+        assert_eq!(memory, disk);
     }
 }

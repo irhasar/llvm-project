@@ -22,6 +22,21 @@ The remaining M1 steps are:
 
 Do not start with MC, CodeGen, or the target backends.
 
+## Executable slice
+
+The workspace is not an empty proposal. `crates/tools` builds three runnable
+binaries over the same parser, verifier, printer, and bitcode crates:
+
+- `llvm-as-rust` reads textual IR, verifies it, and writes bitcode.
+- `llvm-dis-rust` reads bitcode and writes textual IR.
+- `llvm-rust-bench` drives lex, parse, print, assemble, and bitcode modes for
+  local measurements.
+
+Both file tools accept an input path or stdin, `-o PATH` (or `-o -`/no `-o`
+for stdout), and `--llvm19` for the LLVM 19 compatibility path. `llvm-as-rust`
+runs the verifier before writing, so the executable compatibility surface is
+part of the M1 slice rather than a later add-on.
+
 ## Planned layout
 
 ```text
@@ -46,7 +61,8 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   TLS models, sections, function alignment, wide integers, and per-kind
   floating-point hex literals; binary/unary, vector arithmetic and vector
   comparisons, `icmp`/`fcmp`, `alloca`, `load`, `store`, `getelementptr`,
-  `call`, `phi`, vector `select`, `shufflevector`, `freeze`, `fence` with
+  `call`, `phi`, vector `select`, `shufflevector` including scalable operands
+  and masks, `splat` constants with C++ canonicalization, `freeze`, `fence` with
   system and single-thread sync scopes, atomic `load`/`store` with orderings
   and sync scopes, `atomicrmw`, `cmpxchg`, `va_arg`, `indirectbr`, inline asm
   constants, the `callbr` asm-goto terminator, `invoke`, `landingpad`,
@@ -71,12 +87,15 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   directly from binary64 without narrowing through `f32`; tiny half inputs
   return signed zero instead of shifting by more than 63 bits.
 - `bitcode`: LLVM bitstream writer and reader covering the module, type,
-  constants, function, value-symbol-table, string-table, and
+  constants, function, value-symbol-table, string-table, metadata, and
   `PARAMATTR`/`PARAMATTR_GROUP` blocks, including `ALIAS` and `IFUNC` records.
   The reader handles abbreviations and block-info abbreviations emitted by
-  LLVM 19. The writer deduplicates attribute groups and lists. The reader
-  interns a default pointer type when the on-disk type table has none, so
-  direct calls do not require a pointer type record.
+  LLVM 19. The writer emits per-block fixed-width abbreviations for repeated
+  record shapes and Char6 value-symbol names, falling back to raw records when
+  a field is wider than 32 bits or a name is outside the Char6 alphabet. The
+  writer deduplicates attribute groups and lists. The reader interns a default
+  pointer type when the on-disk type table has none, so direct calls do not
+  require a pointer type record.
 - `bitcode` attributes: return, parameter, function, call-site, and
   argument-indexed call-site attributes; `#N` group references; common enum
   attributes (`noundef`, `signext`, `zeroext`, `nonnull`, `noalias`, `inreg`,
@@ -131,6 +150,29 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   bounds are rejected or normalized like LLVM. Attribute groups are merged
   with inline-first, last-group-wins precedence before verification, and a
   zero `vscale_range` is treated as absent.
+- `metadata`: module-level `!"..."` byte strings, typed values, uniqued and
+  distinct nodes, and named metadata round-trip through text and bitcode.
+  Escaped metadata identifiers are decoded before interning and re-encoded
+  with LLVM's `\XX` rules, so `!llvm\2Emodule.flags` and names containing
+  spaces keep their identity. Metadata strings preserve arbitrary bytes,
+  including non-UTF-8 and NUL, and multiline tuples are accepted. Trailing
+  commas are rejected, unrooted definitions keep record order, inline tuples
+  are numbered, and quoted metadata call arguments are preserved through text
+  and bitcode. Call operands and named-metadata root lists use LLVM's
+  zero-based metadata value IDs, while numbered node references inside
+  metadata records are one-based. Function metadata IDs are reset to the
+  module prefix for each function body, so two functions cannot share a
+  local metadata slot. Numbered strings, equivalent inline and numbered
+  children, one-operand self-references, cyclic tuples, and identical
+  aggregate metadata values are canonicalized without collapsing distinct
+  identities. Named struct definitions referenced only by metadata are
+  printed. The reader accepts LLVM 19 bulk
+  `METADATA_STRINGS`, `METADATA_VALUE`,
+  `METADATA_NODE`, `METADATA_DISTINCT_NODE`, `METADATA_NAME`, and
+  `METADATA_NAMED_NODE` records, resolves forward node references, rejects
+  corrupt string-count tables, and numbers nodes depth-first from named
+  roots like `CreateMetadataSlot`. Metadata attachments and debug-info
+  records remain out of scope and are rejected rather than dropped.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. The bitcode reader and writer
@@ -146,11 +188,10 @@ pointer type rather than the function signature. Section, source filename,
 triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
-This slice deliberately does not cover the metadata block (metadata strings
-parse and print in text, but do not round-trip through bitcode), other
-integer attributes such as `allockind`, debug info, other constant
-expressions (GEPs, casts, and `blockaddress` are supported), scalable vector
-shuffles, sync scopes beyond system and single-thread, or
+This slice deliberately does not cover metadata attachments or debug info,
+other integer attributes such as `allockind`, other constant expressions
+(GEPs, casts, and `blockaddress` are supported), scalable vector shuffles,
+sync scopes beyond system and single-thread, or
 `fp128`/`x86_fp80`/`ppc_fp128` constants (wide float records are rejected).
 MC, object, X86, and codegen are still out of scope.
 
@@ -160,6 +201,7 @@ MC, object, X86, and codegen are still out of scope.
 cargo fmt --check
 cargo test --workspace
 cargo build --release --workspace
+cargo build --profile dist --workspace   # release-candidate measurements
 ```
 
 Use a separate target directory when comparing build profiles:
@@ -208,15 +250,19 @@ python3 tests/bench.py --runs 11 --warmup 3
 ```
 
 Add `--eh` to replace the mixed corpus with 1000 `invoke`/`landingpad`/`resume`
-functions, or `--wineh` for 1000 functions using
-`catchswitch`/`catchpad`/`cleanuppad`.
+functions, `--wineh` for 1000 functions using
+`catchswitch`/`catchpad`/`cleanuppad`, `--metadata` for 1000 named
+metadata entries and 1000 metadata nodes, or `--metadata-call` for 1000
+functions with two identical metadata call arguments each.
 
 ## M1 results
 
-Differential harness: all 43 generic corpus inputs in `tests/corpus/` (42 text
+Differential harness: all 60 generic corpus inputs in `tests/corpus/` (59 text
 modules plus the checked-in bitcode fixture) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
-target-memory spelling. The
+target-memory spelling. The latest run against LLVM 19.1.7 (62 PASS, 0 FAIL,
+v2 SKIP) covers the metadata writer and reader paths in `metadata`,
+`metadata_call`, `metadata_edge`, and `duplicate_attrs`. The
 `tests/corpus/aarch64_memory.ll` fixture is checked separately against
 LLVM 19 with `--llvm19`, covering legacy AArch64 memory with differing
 default and inaccessible access. A separate
@@ -246,7 +292,11 @@ value/block numbering, exact shift/divide flags, `phi` self references, and
 aggregate/vector element extraction and insertion (`extractvalue`,
 `insertvalue`, `extractelement`, and `insertelement`), vector integer and
 floating-point arithmetic, vector comparisons and `select`, `shufflevector`
-including shrinking masks and `undef` masks canonicalized to `poison`,
+including shrinking masks, scalable operands and masks, mask-length changes,
+and `undef` masks canonicalized to `poison`, `splat` constants in fixed and
+scalable vectors with C++ canonicalization (zero to `zeroinitializer`,
+`poison`/`undef` folding, and the scalable shuffle expression for non-zero
+values),
 `freeze` on scalar, vector, and floating-point values, `fence` orderings and
 `syncscope("singlethread")`, atomic `load`/`store` with all valid orderings,
 volatile forms, and single-thread scope, `atomicrmw` integer and floating-point
@@ -278,15 +328,15 @@ select, shufflevector, one atomic load, one atomic store, one `va_arg`, one
 
 | Tool | Median | Min-max | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `llvm-as` (C++) | 72.3 ms | 71.1-76.9 ms | 62.0 MiB |
-| `llvm-as-rust` | 31.4 ms | 31.0-32.8 ms | 16.4 MiB |
-| `llvm-dis` (C++) on C++ bitcode | 59.9 ms | 59.4-61.9 ms | 59.4 MiB |
-| `llvm-dis-rust` on C++ bitcode | 34.0 ms | 33.2-37.4 ms | 26.1 MiB |
+| `llvm-as` (C++) | 67.9 ms | 65.4-71.9 ms | 59.8 MiB |
+| `llvm-as-rust` | 28.4 ms | 27.5-30.2 ms | 14.9 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 67.6 ms | 62.7-74.1 ms | 58.7 MiB |
+| `llvm-dis-rust` on C++ bitcode | 25.0 ms | 23.4-25.8 ms | 14.9 MiB |
 
 Both disassemblers read the same C++-produced bitcode, so the comparison
 isolates decoder work from writer record layout. On this parser/printer/bitcode
-corpus, Rust throughput was about 2.3x the C++ assembler and 1.8x the C++
-disassembler, and peak RSS was about 3.8x and 2.3x lower respectively. The
+corpus, Rust throughput was about 2.4x the C++ assembler and 2.7x the C++
+disassembler, and peak RSS was about 4.0x and 3.9x lower respectively. The
 `blockaddress`/`indirectbr` arm adds a dispatch block per function, so absolute
 times rose with the larger corpus while Rust kept a clear lead. A same-corpus
 A/B against the pre-blockaddress commit (1,170,987 bytes) measured assembly
@@ -295,9 +345,14 @@ higher absolute numbers above come from corpus growth, not a code regression.
 A constants-heavy 50k-global module exposed a real +5% read regression from a
 first two-pass module-constant decoder; restoring single-pass module constants
 with deferred blockaddress IDs removed it (25-pair A/B: read -0.7%,
-disassemble -1.5%). These are throughput and memory measurements, not a
-generated-code performance claim. The Rust binaries are 5.6 MiB
-(`llvm-as-rust`) and 4.7 MiB (`llvm-dis-rust`); the C++ tools need the 124 MiB
+disassemble -1.5%). A later decoder pass keeps up to eight record operands
+inline instead of reserving a heap vector from the abbreviation field count;
+a same-machine A/B on the C++ mixed bitcode measured 23.9 -> 23.0 ms for
+`llvm-dis-rust` (about 4%). The parser also tracks block termination instead of
+rescanning the previous instruction and skips cloning shuffle masks that
+contain no `undef`. These are throughput and memory measurements, not a
+generated-code performance claim. The Rust binaries are 8.3 MiB
+(`llvm-as-rust`) and 6.3 MiB (`llvm-dis-rust`); the C++ tools need the 124 MiB
 `libLLVM.so.19.1`.
 
 The `callbr`/inline-asm slice keeps the same corpus at 73.3 ms C++ / 32.6 ms
@@ -322,6 +377,260 @@ faster with 3.5x lower peak RSS. The mixed corpus measured 72.7/31.5 ms
 assembly (C++ 72.0-75.2 ms, Rust 31.3-33.8 ms) and 60.5/24.2 ms disassembly
 (C++ 59.4-70.1 ms, Rust 23.9-26.2 ms) on the same machine, so the new
 attribute path did not regress the existing corpus.
+
+The module-metadata slice adds a 65,351-byte corpus with 1000 named metadata
+entries and 1000 nodes, of which 100 are distinct. Rust measured 4.7 ms
+assembly (4.7-5.6 ms) and 4.3 ms disassembly (4.2-4.5 ms) against 18.5 ms
+(18.4-18.9 ms) and 17.8 ms (17.3-19.0 ms) for C++, with peak RSS 15.2 MiB
+versus 53.4 MiB and 52.4 MiB (11 runs, 3 warmups). That is about 3.9x and
+4.1x faster with 3.5x lower peak RSS. The mixed corpus stayed at
+73.5/32.3 ms assembly and 59.3/25.2 ms disassembly (7 runs, 2 warmups), so
+the new metadata records did not regress the existing path.
+
+Inline metadata strings are uniqued like LLVM's `MDString`, so repeated
+`metadata !"..."` call arguments share one value. On a 374,933-byte corpus with
+2000 functions and 4000 identical metadata call arguments, in-process A/B
+(50 iterations, 7 runs) cut assembly from 10.30 ms to 9.74 ms and disassembly
+from 6.26 ms to 5.69 ms, and reduced written bitcode from 280,600 to 234,664
+bytes. `tests/bench.py --metadata-call` generates the same shape of corpus.
+
+A parser/print optimization pass then targeted the remaining allocations and
+hash lookups. It shares one empty attribute list, borrows local names instead of
+interning every local reference, checks primitive-type caches before hashing,
+caches the most recent function type, uniques metadata strings at parse time,
+switches the printer's maps to the FNV hashers, and writes decimal integers
+without `core::fmt`. A/B medians against the previous commit's binary
+(100 iterations, 21 runs, `taskset -c 0`) on the synthetic corpora:
+
+| Corpus | Parse | Print | Parse+print | Assemble | Bitcode read |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| mixed (1.31 MB) | -5.6% | -3.7% | -4.2% | -5.0% | -3.2% |
+| strings (248 KB) | -26.3% | -8.7% | -22.7% | -15.4% | -2.4% |
+| metadata repeat (375 KB) | -33.4% | -5.9% | -29.5% | -28.8% | -6.7% |
+| duplicate nodes (318 KB) | -5.2% | -40.9% | -7.8% | -5.6% | -27.3% |
+
+A second pass removed the remaining per-function allocation churn and writer
+lookups. It reuses the previous function's arena capacities for the next
+definition, keeps numbered metadata slots in a dense vector with a sparse
+overflow map, caches metadata nodes by their operands and redirects duplicates
+before uniquing, interns section names as `Rc<str>`, caches expanded attribute
+group lists, and emits section names without a temporary operand vector. A/B
+medians against the previous commit's binary (100 iterations, 21 runs,
+`taskset -c 0`):
+
+| Corpus | Parse | Print | Parse+print | Assemble | Bitcode read |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| mixed (1.31 MB) | -8.8% | -4.8% | -10.7% | -7.5% | -1.0% |
+| strings (248 KB) | -1.5% | -3.9% | -1.3% | -34.9% | -1.9% |
+| metadata repeat (375 KB) | -3.7% | -2.6% | -2.5% | -1.9% | -0.7% |
+| duplicate nodes (318 KB) | -5.6% | -36.5% | -7.6% | -7.0% | +0.3% |
+
+The strings assemble drop comes from section-name interning and the cached
+attribute-group expansion: that corpus repeats one section per global and one
+attribute group per function, so the writer no longer rebuilds both for every
+record. The duplicate-node drop comes from resolving identical metadata nodes
+while parsing instead of revisiting the whole metadata arena afterwards.
+
+A third pass targets repeated metadata definition lines. The parser now
+recognizes a non-distinct, single-line numeric metadata definition, caches its
+right-hand side by the raw source slice, and redirects later identical
+definitions to the first node. When the duplicates are consecutive, one scan
+consumes the whole run without tokenizing each body. The same path reuses one
+operand scratch vector and bypasses the generic node parser for non-distinct
+`!{...}` definitions. A/B medians against the previous commit's binary
+(100 iterations, 21 runs, `taskset -c 0`):
+
+| Corpus | Parse | Parse+print | Assemble | Bitcode read |
+| --- | ---: | ---: | ---: | ---: |
+| mixed (1.31 MB) | -0.6% | -0.3% | -1.5% | -3.4% |
+| strings (248 KB) | +0.9% | +0.7% | +0.5% | -1.4% |
+| metadata repeat (375 KB) | -0.3% | -0.9% | -0.9% | -2.3% |
+| duplicate nodes (318 KB) | -62.4% | -59.5% | -59.4% | -1.0% |
+
+The strings deltas are sub-1% binary-layout noise; the other corpora either
+improve or stay neutral. The duplicate-node corpus drops because its 10,000
+definitions repeat one line, so the run scan replaces 10,000 tokenize-and-parse
+cycles with one raw-line pass. Printed text and written bitcode for that corpus
+are byte-identical to the previous binary.
+
+The A/B tables in this section are median-only optimization screens. They are
+not gate measurements: the M1 results below use 11 timed runs after 3 warmups
+and report min/max plus peak RSS. The raw-line metadata cache is exercised with
+the `--metadata` corpus, whose definitions are mostly unique and therefore
+produce cache misses without hiding a memory regression; run
+`python3 tests/bench.py --metadata --runs 11 --warmup 3` for that check.
+
+A fourth pass removes per-token branching and repeated writer scans. The lexer
+constructs name tokens with their flags directly instead of testing the token
+kind for every token, and metadata tokens derive the numeric flag while the
+name is already in hand. The writer precomputes ordered global, function, alias,
+and ifunc lists once, reuses the shared `Rc<str>` behind each interned symbol
+instead of copying it into the string table, and skips metadata enumeration for
+modules with no metadata. A/B medians against the previous commit's binary
+(200 iterations, 21 runs, `taskset -c 0`):
+
+| Corpus | Lex | Parse | Print | Parse+print | Assemble | Bitcode read | Bitcode write |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mixed (1.31 MB) | -6.5% | -4.9% | -0.3% | -2.0% | -3.0% | -2.0% | -1.4% |
+| strings (248 KB) | -13.3% | -2.2% | +0.3% | -1.3% | -6.1% | -1.5% | -6.7% |
+| metadata repeat (375 KB) | -12.4% | -4.5% | 0.0% | -4.0% | -6.5% | -0.6% | -6.1% |
+| duplicate nodes (318 KB) | -26.2% | -4.9% | +0.9% | -4.2% | -4.8% | +0.5% | +0.5% |
+
+The lexer drops are largest on metadata-heavy inputs because each `!N` token
+used to test the token kind twice and then re-read the source byte; the new
+path derives both flags while the name is built. The duplicate-node corpus is
+already collapsed to one redirected node, so its read and write paths are
+unchanged and the positive deltas are sub-0.1 ms layout noise. Printed text and
+written bitcode remain byte-identical to the previous binary on all corpora.
+
+A follow-up stores global and function section names as shared `Rc<str>`
+instead of `String`, so the parser, reader, and writer share one allocation
+instead of copying each name, and emits function records from a fixed array
+instead of a per-record `Vec`. On the strings corpus this cuts bitcode write
+another 2.4% and assembly 0.5%; the mixed and metadata-repeat paths stay within
++-0.3%. All outputs remain byte-identical.
+
+Against the C++ oracle on the same inputs, the Rust paths remain ahead on
+every measured mode. Rust values are 200-iteration, 21-run medians; C++ values
+are the earlier 80-iteration, 7-run oracle sweep (llvmlite `libLLVM` 19.1.7,
+`taskset -c 0`) on the same inputs:
+
+| Corpus | Path | Rust | C++ | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| mixed | parse+print | 18.23 ms | 68.01 ms | 3.73x |
+| mixed | assemble | 19.40 ms | 60.12 ms | 3.10x |
+| mixed | read bitcode+print | 12.13 ms | 51.40 ms | 4.24x |
+| strings | parse+print | 5.32 ms | 13.92 ms | 2.62x |
+| strings | assemble | 6.50 ms | 15.22 ms | 2.34x |
+| strings | read bitcode+print | 5.06 ms | 13.08 ms | 2.59x |
+| metadata repeat | parse+print | 5.73 ms | 21.71 ms | 3.79x |
+| metadata repeat | assemble | 6.61 ms | 20.55 ms | 3.11x |
+| metadata repeat | read bitcode+print | 5.28 ms | 17.66 ms | 3.35x |
+| duplicate nodes | parse+print | 1.93 ms | 7.79 ms | 4.04x |
+| duplicate nodes | assemble | 1.90 ms | 7.43 ms | 3.91x |
+| duplicate nodes | read bitcode+print | 0.27 ms | 0.92 ms | 3.36x |
+
+Peak RSS was 10.9-20.5 MiB for the Rust benchmark process versus 45.2-59.1 MiB
+for the C++ oracle. The C++ harness reads its input inside the timed loop while
+the Rust benchmark preloads it, but these page-cached reads are below 0.1 ms on
+these inputs. These are parser/printer/bitcode throughput and memory numbers,
+not generated-code quality.
+
+A scaling check with the `release` profile confirms that the lead holds
+beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,
+`taskset -c 0 python3 tests/bench.py --rust-bin=<release-bin> --functions N`
+measured 11 timed runs after 3 warmups at each size; values are medians with
+min-max ranges in brackets:
+
+| Functions | Tool | C++ | Rust (`release`) | Speedup | C++ RSS | Rust RSS |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1000 | `llvm-as` | 71.2 [69.6-84.0] ms | 23.2 [23.0-24.5] ms | 3.07x | 62.0 MiB | 15.5 MiB |
+| 1000 | `llvm-dis` | 59.0 [57.4-66.5] ms | 15.7 [15.7-16.8] ms | 3.76x | 59.4 MiB | 15.5 MiB |
+| 5000 | `llvm-as` | 336.6 [330.3-355.5] ms | 105.6 [104.2-112.0] ms | 3.19x | 104.8 MiB | 22.9 MiB |
+| 5000 | `llvm-dis` | 253.0 [249.7-267.0] ms | 69.9 [68.8-72.5] ms | 3.62x | 94.2 MiB | 17.5 MiB |
+| 10000 | `llvm-as` | 683.8 [673.1-735.1] ms | 211.7 [208.6-226.5] ms | 3.23x | 159.1 MiB | 43.0 MiB |
+| 10000 | `llvm-dis` | 510.8 [506.6-540.7] ms | 138.7 [137.0-154.8] ms | 3.68x | 138.8 MiB | 32.9 MiB |
+
+The 5000-function assembler still keeps the whole module live, but the chunked
+disassembler holds only one function of output at a time. Rust's memory
+advantage is about 3.7-5.4x across these cases, with throughput 3.1-3.8x higher.
+At 10000 functions the doubling function and constant arenas raise Rust's
+disassembler peak to 32.9 MiB, still 4.2x below C++ and with 3.68x the
+throughput. The assembler peaks at 43.0 MiB, 3.7x below C++ and 3.23x faster.
+Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than this
+`release` profile on assembly and neutral on disassembly, so the table does not
+depend on the more expensive build settings.
+
+The bitstream reader now caches the stream end offset, drops a dead 64-bit mask
+branch, precomputes the VBR continuation masks, and inlines the hot read paths.
+After each function body it also shrinks the speculative local, instruction,
+block, and block-instruction arenas instead of retaining power-of-two growth
+slack. A matched-build A/B with randomized process order measured 3.5% lower
+in-process bitcode read time, 2.0% lower in-process disassembly, and
+1.5%/2.4% lower end-to-end `llvm-dis-rust` time at 1000/5000 functions for the
+read-path change alone. Adding the function shrink lowered end-to-end
+`llvm-dis-rust` by another 7.4%/10.8% and peak RSS from 57.2 to 44.7 MiB at
+5000 functions. Boxing the `getelementptr` and inline-assembly constant payloads
+then reduced a `Constant` from 112 to 64 bytes: a randomized A/B measured 1.3%
+faster end-to-end disassembly and peak RSS of 42.0 MiB at 5000 functions.
+Function-local scalar constants now resolve through the module constant cache
+instead of reserving permanent arena slots; on the 5000-function corpus the
+pool falls from 60,012 to 10,012 constants, end-to-end disassembly is another
+0.6% faster, and peak RSS reaches 38.8 MiB. The disassembler then writes the
+text in per-function chunks instead of building one 7 MiB string: a randomized
+A/B measured 4.5% faster end-to-end disassembly and peak RSS of 27.6 MiB.
+Aggregate constants are now uniqued too, taking the pool from 10,012 to 5,013
+entries and cutting another 2.7% from end-to-end disassembly time at 5000
+functions. Each `Local` slot then dropped from 24 to 16 bytes by packing the
+name and definition into niches and a sentinel; disassembly RSS fell from 27.4
+to 26.0 MiB and in-process assembly improved 3.5%. Locals then dropped from 12
+to 8 bytes by packing a 20-bit name and a 12-bit type, instructions dropped from
+40 to 32 bytes by boxing the rare slice payloads, and the per-function block-name
+vector was removed in favor of scanning the block arena. Parameters then stopped
+duplicating their names, types, and attributes in a separate `Param` vector:
+they now use their existing local slots, with parameter attributes kept in the
+lazy extras map only when non-empty. `Function` dropped from 208 to 192 bytes,
+and on the 10000-function corpus disassembly peak RSS fell to 34.5 MiB and
+assembly to 44.5 MiB. Block definition order then moved into each block, with
+the name and unnamed-slot bit sharing one word; `Function` dropped from 192 to
+168 bytes and the common non-reordered case allocates no order vector at all.
+Disassembly peak RSS fell to 34.0 MiB and assembly to 44.0 MiB. Instruction
+result slots then shrank from 32 to 16 bits: normal functions fit their local
+IDs directly, and larger functions use a cold overflow map. Disassembly peak RSS
+fell to 33.4 MiB and assembly to 43.2 MiB, with end-to-end disassembly 0.6%
+faster and assembly within 0.2% of the previous build. `Function` then dropped
+from 168 to 160 bytes by packing the entry block and block-instruction capacity,
+and the module definition-order maps became dense vectors. Disassembly peak RSS
+fell to 33.2 MiB and assembly to 43.1 MiB, with in-process bitcode reads and
+disassembly about 1.9% faster. The symbol interner then moved name offsets and
+lengths to 32-bit fields and made its shared-string cache lazy. Disassembly peak
+RSS fell to 33.0 MiB and assembly to 43.0 MiB, with in-process bitcode reads and
+writes about 0.9% faster. Assembly then memory-mapped its input and released
+source pages behind the lexer, and the bitstream writer started filling its
+output byte buffer directly instead of copying a word buffer. Assembly peak RSS
+fell to 38.2 MiB, end-to-end assembly improved by 0.7-2.2%, and in-process
+assembly improved by 3.4%. Disassembly then memory-mapped its bitcode input and
+released pages behind the reader. Its peak RSS fell from 33.0 to 29.2 MiB at
+10000 functions and from 17.5 to 15.6 MiB at 5000, with end-to-end disassembly
+about 0.6% faster. Large assembly outputs then streamed directly to the output
+file in 256 KiB chunks, patching block sizes with seeks; small outputs stay in
+memory. Assembly peak RSS fell from 38.3 to 35.6 MiB at 10000 functions and from
+20.6 to 19.1 MiB at 5000, with assembly time within about 1% of the memory
+writer. The differential suite still reports byte-identical output for every
+corpus (68 pass, 0 fail).
+
+
+### Writer layout and abbreviations
+
+The writer originally emitted every record in unabbreviated form. On the
+1.31 MB mixed corpus that produced 550,456 bytes of bitcode, larger than the
+C++ oracle's 417,368 bytes. The writer now buffers contiguous record runs,
+groups records by `(code, operand count)`, and defines up to the block's
+abbreviation capacity for the shapes with the largest net bit savings. Each
+chosen abbreviation uses a literal record code plus fixed-width fields sized
+from the actual operand maxima. The value symbol table uses a separate
+`Char6` array abbreviation, with a raw fallback for names outside the Char6
+alphabet. Module global/function runs, constants, metadata, and function bodies
+use the deferred path; wide fields and unsupported shapes stay raw. A cached
+plan is reused per section and code length while its shapes and field widths
+still fit, so repeated function bodies skip the grouping and ranking pass; a
+wider operand or a new record shape rebuilds the plan. A blockinfo block now
+holds the VST abbreviations and, after the first body, the first body's plan;
+later bodies reference those abbreviations instead of redefining them. LLVM
+replaces blockinfo wholesale, so the later block repeats the VST entries.
+
+The same mixed corpus now writes 376,548 bytes, 31.6% below the original Rust
+output and 9.8% below C++ LLVM. Both the C++ `llvm-dis` oracle and
+`llvm-dis-rust` decode the abbreviated file to the same text as before.
+
+Planning still has a CPU cost: in-process `--bitcode-write` rose from 4.01 ms
+before abbreviations to 5.22 ms with the cached and shared plans (50
+iterations, `taskset -c 0`). End-to-end process medians with 11 timed runs
+after 3 warmups are still well ahead of C++: `llvm-as-rust` 27.2 ms versus
+62.7 ms, and `llvm-dis-rust` 24.9 ms versus 61.9 ms on C++-produced bitcode.
+Peak RSS is 9.2/13.5 MiB versus 59.4/57.8 MiB. Min-max ranges for the final
+optimization pass are in the table below. The smaller output is a layout
+improvement, not a claim about generated code.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
 mix `invoke`, `catchswitch`, two `catchpad`/`catchret` handlers, and a
@@ -352,6 +661,156 @@ abbreviation tables across blocks, moves decoded instruction kinds instead of
 cloning them, and streams printer names and escaped bytes directly. The CLI
 tools also exit without walking their arenas at process teardown.
 
+### In-process C++ vs Rust core
+
+Process-level timings include dynamic-loader and startup costs. To isolate the
+core work, `tests/cpp-core-bench.c` links the installed LLVM 19 C API and
+reuses one context, preloads the input, and parses, prints, or writes bitcode
+to memory inside the timed loop. It needs no LLVM development headers and does
+not build LLVM:
+
+```sh
+cc -O2 -o /tmp/llvm-c-api-bench tests/cpp-core-bench.c \
+   -L/usr/lib/x86_64-linux-gnu -lLLVM-19 \
+   -Wl,-rpath,/usr/lib/x86_64-linux-gnu
+/tmp/llvm-c-api-bench /tmp/mixed.ll 50 parse
+/tmp/llvm-rust-fix-target/release/llvm-rust-bench -n 50 --parse-only /tmp/mixed.ll
+```
+
+Medians of five runs on the 1.31 MB mixed corpus, 50 iterations per run,
+`taskset -c 0`:
+
+| Path | C++ | Rust | Ratio | C++ RSS | Rust RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Parse | 26.95 ms | 14.48 ms | 1.86x | 59.8 MiB | 9.2 MiB |
+| Parse + print | 52.58 ms | 17.54 ms | 3.00x | 62.5 MiB | 10.4 MiB |
+| Parse + write bitcode | 38.53 ms | 19.63 ms | 1.96x | 62.4 MiB | 10.2 MiB |
+| Read bitcode | 21.86 ms | 9.73 ms | 2.25x | 80.6 MiB | 16.9 MiB |
+
+The C++ side still pays for its much larger type system, attribute machinery,
+and module representation, but the gap is smaller than the process-level
+numbers because loader startup is gone. Rust remains faster on every core
+path and uses 4.7-6.5x less peak RSS. These are parser/printer/bitcode
+throughput and memory measurements, not generated-code quality.
+
+A 256-entry cache for i32 literals 0..255 avoids rehashing repeated small
+constants. Against the previous commit it cut parse by 4.2% and assemble by
+2.3% on the mixed corpus (15 runs of 100 iterations, `taskset -c 0`). The
+bitcode reader does not use `const_int`, so its 1.7% change was noise.
+
+A final CLI rerun after `splat` canonicalization and the result-local fast path
+(12 interleaved runs plus one warmup, `taskset -c 0`, 1,308,925-byte mixed
+corpus, output to `/dev/null`) measured `llvm-as` at 70.71 ms / 60.07 MiB versus
+`llvm-as-rust` at 25.05 ms / 14.12 MiB, and `llvm-dis` on C++ bitcode at
+59.08 ms / 57.61 MiB versus `llvm-dis-rust` at 21.61 ms / 14.12 MiB. That is
+2.82x and 2.73x faster with 4.25x and 4.08x lower peak RSS; normalizing the
+C++ and Rust bitcode through C++ `llvm-dis` produced identical text.
+
+The new `dist` profile (fat LTO, one codegen unit) adds about 1.5% on the
+in-process paths. It keeps debug info for benchmark artifacts; strip packaged
+binaries separately. On a
+regenerated 770,555-byte corpus (1200 functions with scalar and vector
+arithmetic, vector select, alloca/load/store, GEP, and an attributed call),
+15 interleaved runs plus one warmup on `taskset -c 0` measured C++ `llvm-as` at
+49.91 ms / 57.46 MiB versus `llvm-as-rust` at 15.92 ms / 14.38 MiB, and C++
+`llvm-dis` at 41.50 ms / 54.99 MiB versus `llvm-dis-rust` at 14.89 ms /
+14.38 MiB. The `dist` build is 3.13x and 2.79x faster with 4.00x and 3.83x
+lower peak RSS; the daily thin-LTO release build was 17.01 ms and 15.12 ms.
+Rust bitcode was 223,792 bytes versus 284,908 bytes for C++ (21.5% smaller),
+and both disassembled to identical text.
+
+### Profile-guided `dist` build
+
+Track B allows PGO for release measurements. The profile is produced by the
+Rust tools themselves, so this still builds no LLVM:
+
+```sh
+rustup component add llvm-tools-preview
+tests/pgo-build.sh /tmp/mixed.ll
+tests/pgo-build.sh /tmp/mixed.ll /tmp/numeric.ll   # merged profile
+# tools are in target/pgo-use/<host>/dist
+```
+
+Relative training paths are resolved before the script changes directory. The
+script uses encoded compiler flags and an explicit host target, so profile
+paths containing spaces and an inherited `build.target` do not break training.
+It removes inherited PGO options in joined and split `-C`/`--codegen` forms
+before adding exactly one mode for each build.
+
+`tests/bench.py --numeric --emit /tmp/numeric.ll --emit-only` writes the
+numbered-slot training corpus. Training the profile on the mixed corpus and
+measuring on the same corpus: C++ `llvm-as` 49.59 ms / 57.33 MiB, `dist`
+16.11 ms, PGO 13.31 ms; C++ `llvm-dis` 40.84 ms / 55.02 MiB, `dist` 15.09 ms,
+PGO 12.99 ms. That is 3.73x/3.14x over C++ with 4.06x/3.90x lower RSS. On a
+1,200-function numbered-slot corpus the same builds measured C++ `llvm-as`
+39.22 ms / 55.96 MiB, `dist` 12.86 ms, PGO 10.88 ms, and C++ `llvm-dis`
+33.98 ms / 52.38 MiB, `dist` 13.11 ms, PGO 10.94 ms: 3.60x/3.11x faster with
+3.93x/3.68x lower RSS. On an independent 343,114-byte branch-and-phi corpus
+that was not used for training: C++ 32.37/29.25 ms versus PGO 6.84/6.63 ms
+(4.73x/4.41x), with the `dist` build at 7.81/7.64 ms. The benchmark `dist`
+binaries keep debug info; strip a package copy separately. RSS stays at
+14.2 MiB. Min-max ranges for the final pass are in the table below. These are
+parser/printer/bitcode throughput measurements, not a generated-code claim.
+
+### Final performance pass
+
+The last parser and bitcode optimization pass used PGO `dist` tools from
+`tests/pgo-build.sh`, `taskset -c 0`, eleven timed runs after three warmups, and
+the same C++ LLVM 19.1.7 oracle. Values are median [min-max]; peak RSS is the
+maximum observed. Disassembly reads C++-produced bitcode. This image ships the
+LLVM 19 runtime library without the command-line tools, so the C++ figures come
+from the small C API oracle in `tests/cpp-core-bench.c`, wrapped as
+`llvm-as`/`llvm-dis`; the Rust figures use the PGO CLI tools.
+
+| Corpus | Bytes | Tool | C++ LLVM 19 | Rust PGO | Speedup | C++ RSS | Rust RSS |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| mixed | 1,571,125 | `llvm-as` | 79.0 [76.8-85.1] ms | 23.4 [23.1-25.1] ms | 3.4x | 63.7 MiB | 15.1 MiB |
+| mixed | 1,571,125 | `llvm-dis` | 83.5 [82.0-91.4] ms | 22.0 [21.8-22.9] ms | 3.8x | 64.0 MiB | 15.8 MiB |
+| numeric | 759,690 | `llvm-as` | 39.4 [38.3-43.9] ms | 11.7 [11.6-12.2] ms | 3.4x | 56.4 MiB | 15.2 MiB |
+| numeric | 759,690 | `llvm-dis` | 41.7 [41.3-42.7] ms | 11.4 [11.2-11.5] ms | 3.7x | 54.6 MiB | 15.2 MiB |
+
+Rust is 3.4-3.8x faster with 3.6-4.2x lower peak RSS on this pass. The ranges
+include C++ startup and page-cache variance; one C++ mixed disassembly run hit
+a 91.4 ms outlier, while the Rust maxima stayed within 1.7 ms of their
+medians.
+
+The process-level C++ numbers use the file wrappers in `tests/cpp-cli.c`; the
+wrappers verify the module before writing bitcode, matching the Rust
+assembler. The in-process harness in `tests/cpp-core-bench.c` does not write
+bitcode or text files. Build the wrappers and run the same corpus:
+
+```sh
+tests/cpp-cli-wrappers.sh /tmp/llvm-cpp-cli
+python3 tests/bench.py --functions 1200 --runs 11 --warmup 3 \
+  --llvm-bin /tmp/llvm-cpp-cli/bin \
+  --rust-bin target/pgo-use/<host>/dist
+python3 tests/bench.py --functions 1200 --numeric --runs 11 --warmup 3 \
+  --llvm-bin /tmp/llvm-cpp-cli/bin \
+  --rust-bin target/pgo-use/<host>/dist
+```
+
+Set `LLVM_LIBDIR` if `libLLVM-19.so` is not under
+`/usr/lib/x86_64-linux-gnu`. The wrapper supplies the `llvm-as INPUT -o FILE`
+and `llvm-dis INPUT -o FILE` interface that `tests/bench.py` expects.
+
+### Numbered local slots
+
+LLVM treats `%0` as a numbered slot and `%"0"` as a quoted name; they are
+distinct values. The lexer marks numbered tokens, and the parser keeps a
+slot-indexed table separate from the quoted-name map, so both spellings
+resolve distinctly. `tests/corpus/numeric_slots.ll` covers numbered
+parameters, a phi, and a forward reference; it is part of the 68-input
+differential suite. `tests/corpus/quoted_numeric_params.ll` checks that quoted
+names such as `%"+0"` and `%"+00"` stay distinct through bitcode and the
+printer; quoted spellings are never treated as numbered slots.
+
+The slot table is primarily a namespace-correctness fix. Against a build that
+sent both spellings through one string map, `dist` assembly measured 12.95 ms
+to 12.75 ms on the 1,200-function numeric corpus and 15.81 ms to 15.88 ms on
+the mixed corpus (31 interleaved runs, CPU 0), so the throughput change is
+within code-layout noise. A fixed two-token parser window cut lexing by 14%
+but made end-to-end assembly 4-6% slower, so it was reverted.
+
 A clean release build of the two Rust tools, using a separate target
 directory, took 9.6 s wall, 31.4 s user, and 2.0 s system time. This is a
 Rust-only observation, not a cross-toolchain build-time result. A C++ compile
@@ -364,3 +823,66 @@ generated-code quality, which is not measured because M1 has no codegen.
 These numbers are a slice result, not an LLVM parity claim. The upstream
 `llvm/test` suite is still required before any parity gate, and the synthetic
 corpus does not exercise the unsupported features listed above.
+
+A final writer-buffer pass reuses the deferred record vector across blocks and
+sizes each deferred record's operand storage exactly. The 22-operand function
+record no longer grows a 32-slot heap, and the per-body record vector is cleared
+in place instead of being reallocated for every function. Randomized A/B medians
+(80 iterations per process, 11 process pairs, `taskset -c 0`) cut in-process
+`--bitcode-write` from 3.77 to 3.68 ms on the mixed 1000-function corpus.
+End-to-end `llvm-as-rust` improved 0.5% at 1000 functions and 2.0% at 10000
+(13 pairs), and peak RSS fell from 35.6 to 35.0 MiB at 10000 functions. The
+differential suite still reports 68 pass, 0 fail.
+
+A process-level CPU accounting pass adds `user+sys` time to the same
+comparison. Both tools were pinned with `taskset -c 0`; values are medians of
+11 timed runs after 3 warmups with min-max ranges in brackets, and peak RSS is
+the maximum over those runs. `llvm-dis` reads the same C++-produced bitcode on
+both sides.
+
+| Functions | Tool | C++ CPU | Rust CPU | CPU advantage | C++ RSS | Rust RSS |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1000 | `llvm-as` | 70.8 [69.2-83.6] ms | 22.9 [22.7-24.2] ms | 3.09x | 62.0 MiB | 15.5 MiB |
+| 10000 | `llvm-as` | 683.2 [672.6-734.6] ms | 211.2 [208.2-226.1] ms | 3.23x | 159.1 MiB | 43.0 MiB |
+| 1000 | `llvm-dis` | 58.6 [57.0-66.1] ms | 15.5 [15.4-16.5] ms | 3.78x | 59.4 MiB | 15.5 MiB |
+| 10000 | `llvm-dis` | 510.3 [506.2-540.2] ms | 138.3 [136.7-154.4] ms | 3.69x | 138.8 MiB | 32.9 MiB |
+
+An earlier CPU accounting pass also measured roughly 4-6x fewer minor page
+faults for Rust (about 0.9k-1.1k versus 5.1k-6.3k at 1000 functions and
+7.0k-9.0k versus 26.8k-39.6k at 10000), with no major faults on either side.
+This confirms the lead is not only lower wall time but lower CPU time and lower
+memory pressure on identical inputs.
+
+### Reader buffer reuse, parser name caches, and compact blobs
+
+The module stream now recycles decoded block item vectors. A function block no
+longer allocates and frees an item vector for every function; nested blocks draw
+from a small pool, the visitor borrows the item, and the vectors return to the
+pool after the reader finishes the function. The function-body pre-scan also
+computes the value limit and instruction reserve in one pass instead of two.
+Records store blobs as boxed slices rather than `Vec`, shrinking each transient
+record.
+
+The parser keeps a 256-entry direct-mapped cache for short local names, keyed
+exactly by length and up to seven bytes and invalidated by a per-function
+generation. The symbol interner has the same short-name cache, so repeated
+local names, block labels, and globals skip hashing and probing after the first
+occurrence. Type suffix checks now peek once instead of testing three token
+kinds, the binary-flag loop uses one match, and a forward local reads its type
+once instead of twice.
+
+Randomized A/B on the 10000-function mixed corpus (`taskset -c 0`) measured
+in-process parse 123.7 ms versus 126.4 ms (-2.1%), assembly 176.4 ms versus
+177.9 ms (-0.8%), and bitcode read 77.6 ms versus 79.3 ms (-2.1%). End-to-end
+against the previous commit, `llvm-dis-rust` fell from 169.0 ms to 159.2 ms
+(-5.8%) and `llvm-as-rust` from 193.8 ms to 190.8 ms (-1.5%). Against the C++
+oracle on the same input, Rust assembly is 190.8 ms versus 691.4 ms (3.63x) and
+disassembly is 159.2 ms versus 538.7 ms (3.38x), with peak RSS 35.0 MiB versus
+159.2 MiB and 29.1 MiB versus 138.7 MiB. The differential suite still reports
+68 pass and 0 fail.
+
+Two experiments were measured and reverted. A single-byte fast path in the bit
+reader slowed stream decoding by 11.8% because the extra branch cost more than
+the narrower load. Raising inline record operands from eight to sixteen slowed
+stream decoding by 32% from the larger transient records, so eight remains the
+best cache-local size.

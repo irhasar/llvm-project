@@ -6,7 +6,7 @@ use llvm_rust_bitcode::{
     ReadOptions, WriteOptions, read_bitcode, read_bitcode_with_options, write_bitcode,
     write_bitcode_with_options,
 };
-use llvm_rust_ir::{parse_module, print_module, verify_module};
+use llvm_rust_ir::{ConstKind, InstKind, Metadata, parse_module, print_module, verify_module};
 
 fn corpus() -> Vec<PathBuf> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
@@ -493,11 +493,20 @@ fn shared_attribute_lists_are_not_charged_per_declaration() {
     );
     let read = read_bitcode(&bytes).expect("read shared attribute corpus");
     assert_eq!(read.functions.len(), 100);
-    let first = read.functions.iter().next().expect("function").1.params[0]
-        .attrs
+    let first = read
+        .functions
+        .iter()
+        .next()
+        .expect("function")
+        .1
+        .param_attrs_arc(0)
+        .expect("attrs")
         .clone();
     for (_, function) in read.functions.iter() {
-        assert!(std::sync::Arc::ptr_eq(&first, &function.params[0].attrs));
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            function.param_attrs_arc(0).expect("attrs")
+        ));
     }
 }
 
@@ -591,6 +600,27 @@ def:
 }
 
 #[test]
+fn round_trips_short_form_forward_indirect_call() {
+    let source = r#"
+define void @caller() {
+entry:
+  br label %def
+call:
+  call void %fp(ptr %fp)
+  ret void
+def:
+  %fp = load ptr, ptr null
+  br label %call
+}
+"#;
+    let mut module = parse_module(source).expect("parse short-form forward call");
+    let bytes = write_bitcode(&mut module).expect("write short-form forward call");
+    let read = read_bitcode(&bytes).expect("read short-form forward call");
+    let text = print_module(&read);
+    assert!(text.contains("call void %fp(ptr %fp)"), "{text}");
+}
+
+#[test]
 fn round_trips_blockaddress_and_indirectbr() {
     let source = r#"
 @dispatch = global ptr blockaddress(@f, %case_a)
@@ -639,6 +669,83 @@ entry:
         "{text}"
     );
     assert!(text.contains("indirectbr ptr %target, []"), "{text}");
+}
+
+#[test]
+fn ignores_unknown_gep_flag_bits() {
+    let source = r#"
+define ptr @f(ptr %p) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 1
+  ret ptr %q
+}
+"#;
+    let mut module = parse_module(source).expect("parse gep");
+    let name = module.intern("f");
+    let function = module.function_named(name).expect("function");
+    let block = module.functions[function]
+        .blocks_in_order()
+        .next()
+        .expect("entry block")
+        .1;
+    let instruction = block.insts[0];
+    match &mut module.functions[function].insts[instruction].kind {
+        InstKind::Gep { flags, .. } => *flags = 0b1000,
+        other => panic!("expected gep, found {other:?}"),
+    }
+
+    let bytes = write_bitcode(&mut module).expect("write gep");
+    let read = read_bitcode(&bytes).expect("read gep");
+    let text = print_module(&read);
+    assert!(text.contains("getelementptr i8, ptr %p, i64 1"), "{text}");
+    assert!(!text.contains("inbounds"), "{text}");
+    assert!(!text.contains("nusw"), "{text}");
+    assert!(!text.contains("nuw"), "{text}");
+}
+
+#[test]
+fn blockaddress_keeps_the_decoded_block_identity() {
+    let source = r#"
+define void @f() {
+entry:
+  ret void
+}
+@a = global ptr blockaddress(@f, %entry)
+"#;
+    let mut module = parse_module(source).expect("parse blockaddress");
+    let function_name = module.intern("f");
+    let function = module.function_named(function_name).expect("function");
+    let symbol = module.intern("\u{1}0");
+    let entry = module.functions[function]
+        .blocks_in_order()
+        .next()
+        .expect("entry block")
+        .0;
+    module.functions[function].set_block_name(entry, symbol);
+    module.functions[function].blocks[entry].set_name_is_slot(false);
+    let unnamed = module.functions[function].add_block(Some(symbol));
+    module.functions[function].blocks[unnamed].set_name_is_slot(true);
+    let global_name = module.intern("a");
+    let global = module.global_named(global_name).expect("global");
+    let initializer = module.globals[global].init.expect("initializer");
+    module.constants[initializer].kind = ConstKind::BlockAddress {
+        function,
+        block: unnamed,
+    };
+
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("blockaddress(@f, %0)"),
+        "text printer lost the block identity: {printed}"
+    );
+
+    let bytes = write_bitcode(&mut module).expect("write blockaddress");
+    let read = read_bitcode(&bytes).expect("read blockaddress");
+    let text = print_module(&read);
+    assert!(
+        text.contains("blockaddress(@f, %0)"),
+        "bitcode round trip lost the block identity: {text}"
+    );
 }
 
 #[test]
@@ -842,6 +949,106 @@ define void @f() {
 }
 
 #[test]
+fn forward_calls_bind_to_alias_records() {
+    let source = r#"
+define void @caller() {
+entry:
+  call void @a()
+  ret void
+}
+
+@a = alias void (), ptr @g
+
+define void @g() {
+entry:
+  ret void
+}
+
+define void @later_caller() {
+entry:
+  call void @a()
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse forward alias call");
+    let before = print_module(&module);
+    assert!(!before.contains("declare void @a()"), "{before}");
+    let bytes = write_bitcode(&mut module).expect("write alias call bitcode");
+    let read = read_bitcode(&bytes).expect("read alias call bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn forward_prefix_and_prologue_bind_to_functions() {
+    let source = r#"
+target datalayout = "P1"
+
+define void @f() prefix ptr addrspace(1) @later prologue ptr addrspace(1) @later {
+entry:
+  ret void
+}
+
+define void @later() {
+entry:
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse forward prefix");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write prefix bitcode");
+    let read = read_bitcode(&bytes).expect("read prefix bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn program_address_space_survives_roundtrip() {
+    let source = r#"
+target datalayout = "P1"
+
+define void @f() {
+entry:
+  ret void
+}
+
+define void @g() addrspace(0) {
+entry:
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse program address space");
+    let before = print_module(&module);
+    assert!(before.contains("define void @f() addrspace(1)"), "{before}");
+    assert!(before.contains("define void @g() addrspace(0)"), "{before}");
+    let bytes = write_bitcode(&mut module).expect("write address space bitcode");
+    let read = read_bitcode(&bytes).expect("read address space bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn last_program_address_space_entry_survives_roundtrip() {
+    let source = r#"
+target datalayout = "P1-P0"
+
+define void @f() {
+entry:
+  ret void
+}
+
+define void @g() addrspace(1) {
+entry:
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse reversed program address space");
+    let before = print_module(&module);
+    assert!(before.contains("define void @f() {"), "{before}");
+    assert!(before.contains("define void @g() addrspace(1)"), "{before}");
+    let bytes = write_bitcode(&mut module).expect("write reversed layout bitcode");
+    let read = read_bitcode(&bytes).expect("read reversed layout bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
 fn quoted_numeric_block_labels_survive_roundtrip() {
     let source = r#"
 define i32 @f() {
@@ -954,4 +1161,257 @@ declare void @aligned() alignstack(16)
         printed.contains("attributes #0 = { alignstack=16 }"),
         "{printed}"
     );
+}
+
+#[test]
+fn module_metadata_bitcode_roundtrip() {
+    let source = r#"
+!llvm.module.flags = !{!0, !1}
+!llvm.ident = !{!2}
+
+!0 = !{i32 2, !"Debug Info Version", i32 3}
+!1 = !{i32 8, !"PIC Level", i32 2}
+!2 = !{!"llvm-rust"}
+"#;
+    let mut module = parse_module(source).expect("parse metadata");
+    verify_module(&module).expect("verify metadata");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    verify_module(&read).expect("verify read metadata");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn distinct_metadata_bitcode_roundtrip() {
+    let source = r#"
+!rust.metadata = !{!0, !1}
+
+!0 = distinct !{!1, !"later"}
+!1 = !{i8 1}
+"#;
+    let mut module = parse_module(source).expect("parse distinct metadata");
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    verify_module(&read).expect("verify read metadata");
+    let printed = print_module(&read);
+    assert!(printed.contains("distinct !{"), "{printed}");
+    assert!(printed.contains("!\"later\""), "{printed}");
+}
+
+#[test]
+fn metadata_only_named_struct_survives_bitcode() {
+    let source = r#"
+%S = type { i32 }
+!root = !{!0}
+!0 = !{%S zeroinitializer}
+"#;
+    let mut module = parse_module(source).expect("parse metadata-only struct");
+    verify_module(&module).expect("verify metadata-only struct");
+    let before = print_module(&module);
+    assert!(before.contains("%S = type { i32 }"), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    verify_module(&read).expect("verify read metadata-only struct");
+    let after = print_module(&read);
+    assert!(after.contains("%S = type { i32 }"), "{after}");
+    parse_module(&after).expect("reparse metadata-only struct");
+}
+
+#[test]
+fn escaped_metadata_names_survive_bitcode() {
+    let source = r#"
+!llvm\2Emodule.flags = !{!0}
+!0 = !{i32 1}
+"#;
+    let mut module = parse_module(source).expect("parse escaped metadata name");
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    let printed = print_module(&read);
+    assert!(printed.contains("!llvm.module.flags = !{!0}"), "{printed}");
+}
+
+#[test]
+fn byte_escaped_metadata_strings_survive_bitcode() {
+    let source = r#"
+!root = !{!0}
+!0 = !{!"\FF", !"\00"}
+"#;
+    let mut module = parse_module(source).expect("parse byte metadata strings");
+    let before = print_module(&module);
+    assert!(before.contains(r#"!"\FF""#), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn inline_metadata_tuples_are_numbered_after_bitcode() {
+    let source = r#"
+!root = !{!0}
+!0 = !{!{i32 1}}
+"#;
+    let mut module = parse_module(source).expect("parse inline metadata tuple");
+    let bytes = write_bitcode(&mut module).expect("write inline metadata bitcode");
+    let read = read_bitcode(&bytes).expect("read inline metadata bitcode");
+    let printed = print_module(&read);
+    assert!(printed.contains("!0 = !{!1}"), "{printed}");
+    assert!(printed.contains("!1 = !{i32 1}"), "{printed}");
+}
+
+#[test]
+fn identical_metadata_nodes_stay_uniqued_after_bitcode() {
+    let source = r#"
+!named = !{!0, !1, !2}
+!0 = !{i32 1}
+!1 = !{i32 1}
+!2 = distinct !{i32 1}
+"#;
+    let mut module = parse_module(source).expect("parse identical metadata nodes");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write uniqued metadata bitcode");
+    let read = read_bitcode(&bytes).expect("read uniqued metadata bitcode");
+    verify_module(&read).expect("verify read metadata");
+    assert_eq!(before, print_module(&read));
+    assert_eq!(
+        before.matches("!{i32 1}").count(),
+        2,
+        "one uniqued node plus one distinct node: {before}"
+    );
+}
+
+#[test]
+fn quoted_metadata_call_arguments_survive_bitcode() {
+    let source = r#"
+declare i1 @llvm.type.test(ptr, metadata)
+
+define i1 @f(ptr %p) {
+entry:
+  %a = call i1 @llvm.type.test(ptr %p, metadata !"vtable1")
+  %b = call i1 @llvm.type.test(ptr %p, metadata !"\FF")
+  %c = and i1 %a, %b
+  ret i1 %c
+}
+"#;
+    let mut module = parse_module(source).expect("parse metadata call arguments");
+    verify_module(&module).expect("verify metadata call arguments");
+    let bytes = write_bitcode(&mut module).expect("write metadata call bitcode");
+    let read = read_bitcode(&bytes).expect("read metadata call bitcode");
+    verify_module(&read).expect("verify read metadata call");
+    let printed = print_module(&read);
+    assert!(printed.contains("metadata !\"vtable1\""), "{printed}");
+    assert!(printed.contains("metadata !\"\\FF\""), "{printed}");
+    parse_module(&printed).expect("reparse printed metadata call");
+}
+
+#[test]
+fn repeated_metadata_call_strings_emit_one_record() {
+    let source = r#"
+declare i1 @llvm.type.test(ptr, metadata)
+
+define i1 @f(ptr %p) {
+entry:
+  %a = call i1 @llvm.type.test(ptr %p, metadata !"vtable")
+  %b = call i1 @llvm.type.test(ptr %p, metadata !"vtable")
+  %c = and i1 %a, %b
+  ret i1 %c
+}
+"#;
+    let mut module = parse_module(source).expect("parse repeated metadata strings");
+    let bytes = write_bitcode(&mut module).expect("write repeated metadata bitcode");
+    let read = read_bitcode(&bytes).expect("read repeated metadata bitcode");
+    let strings = read
+        .metadata
+        .iter()
+        .filter(|(_, metadata)| matches!(metadata, Metadata::String(_)))
+        .count();
+    assert_eq!(strings, 1, "bitcode must not duplicate an identical string");
+    let printed = print_module(&read);
+    assert_eq!(
+        printed.matches(r#"metadata !"vtable""#).count(),
+        2,
+        "{printed}"
+    );
+}
+
+#[test]
+fn unrooted_metadata_order_survives_bitcode() {
+    let source = r#"
+!0 = !{!1, !2, !3}
+!1 = !{!4}
+!2 = !{i32 7}
+!3 = !{i32 8}
+!4 = !{i32 7}
+"#;
+    let mut module = parse_module(source).expect("parse unrooted metadata");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write unrooted metadata");
+    let read = read_bitcode(&bytes).expect("read unrooted metadata");
+    let after = print_module(&read);
+    assert_eq!(before, after, "bitcode roundtrip reordered metadata");
+}
+
+#[test]
+fn invoke_only_metadata_is_emitted() {
+    let source = r#"
+declare void @g(metadata)
+declare i32 @__gxx_personality_v0(...)
+
+define void @f() personality ptr @__gxx_personality_v0 {
+entry:
+  invoke void @g(metadata !"tag") to label %normal unwind label %lpad
+normal:
+  ret void
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+"#;
+    let mut module = parse_module(source).expect("parse invoke metadata");
+    verify_module(&module).expect("verify invoke metadata");
+    let bytes = write_bitcode(&mut module).expect("write invoke metadata");
+    let read = read_bitcode(&bytes).expect("read invoke metadata");
+    verify_module(&read).expect("verify read invoke metadata");
+    let printed = print_module(&read);
+    assert!(printed.contains("metadata !\"tag\""), "{printed}");
+}
+
+#[test]
+fn numbered_metadata_strings_survive_bitcode() {
+    let source = r#"
+!named = !{!0}
+!0 = !{!1, !2}
+!1 = !"same"
+!2 = !"same"
+"#;
+    let mut module = parse_module(source).expect("parse numbered metadata strings");
+    let bytes = write_bitcode(&mut module).expect("write numbered metadata strings");
+    let read = read_bitcode(&bytes).expect("read numbered metadata strings");
+    let strings = read
+        .metadata
+        .iter()
+        .filter(|(_, metadata)| matches!(metadata, Metadata::String(_)))
+        .count();
+    assert_eq!(strings, 1, "bitcode must keep one numbered string");
+    let root = read.named_metadata[0].1[0];
+    let Metadata::Node { operands, .. } = read.metadata(root) else {
+        panic!("named root is not a node");
+    };
+    assert_eq!(operands[0], operands[1], "string operands must share an id");
+}
+
+#[test]
+fn identical_aggregate_metadata_values_survive_bitcode() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !{[2 x i32] [i32 1, i32 2]}
+!1 = !{[2 x i32] [i32 1, i32 2]}
+"#;
+    let mut module = parse_module(source).expect("parse aggregate metadata values");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write aggregate metadata values");
+    let read = read_bitcode(&bytes).expect("read aggregate metadata values");
+    assert_eq!(before, print_module(&read));
 }

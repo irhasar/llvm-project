@@ -9,7 +9,7 @@ use crate::inst::{
     LandingPadClause,
 };
 use crate::linkage::Linkage;
-use crate::module::{Global, GlobalKind, Module};
+use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
 use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
 
@@ -39,12 +39,12 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             ConstKind::BlockAddress { function, block } => {
                 verify_block_address(module, constant.ty, *function, *block, &mut errors);
             }
-            ConstKind::InlineAsm { fn_ty, .. } => {
+            ConstKind::InlineAsm(data) => {
                 if !matches!(module.types.get(constant.ty), Type::Pointer(_)) {
                     errors.push(Error::verify("inline asm type is not a pointer"));
                 }
-                if !module.types.is_valid(*fn_ty)
-                    || !matches!(module.types.get(*fn_ty), Type::Function { .. })
+                if !module.types.is_valid(data.fn_ty)
+                    || !matches!(module.types.get(data.fn_ty), Type::Function { .. })
                 {
                     errors.push(Error::verify("inline asm type is not a function type"));
                 }
@@ -188,14 +188,14 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
             continue;
         };
-        if params.len() != function.params.len() {
+        if params.len() != function.param_count() {
             errors.push(Error::verify(format!(
                 "function @{} parameter count does not match its type",
                 module.name(function.name)
             )));
         } else {
-            for (index, param) in function.params.iter().enumerate() {
-                if param.ty != params[index] {
+            for (index, expected) in params.iter().enumerate() {
+                if function.local_type(index as u32) != *expected {
                     errors.push(Error::verify(format!(
                         "parameter {index} of @{} does not match the function type",
                         module.name(function.name)
@@ -203,7 +203,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                 }
             }
         }
-        if let Some(comdat) = function.comdat {
+        if let Some(comdat) = function.comdat() {
             if module.comdat_named(comdat).is_none() {
                 errors.push(Error::verify(format!(
                     "function @{} uses undefined comdat `${}`",
@@ -214,7 +214,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
         }
         verify_function_attributes(module, function, &mut errors);
         if function.is_declaration {
-            if function.comdat.is_some() {
+            if function.comdat().is_some() {
                 errors.push(Error::verify(format!(
                     "declaration @{} may not be in a comdat",
                     module.name(function.name)
@@ -222,7 +222,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             }
             continue;
         }
-        if function.entry.is_none() {
+        if function.entry().is_none() {
             errors.push(Error::verify(format!(
                 "function @{} has a body but no entry block",
                 module.name(function.name)
@@ -231,6 +231,8 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
         verify_function(module, function, ret, &mut errors);
     }
 
+    verify_metadata(module, &mut errors);
+
     if errors.is_empty() {
         Ok(())
     } else {
@@ -238,11 +240,61 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
     }
 }
 
+fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
+    for (id, metadata) in module.metadata.iter() {
+        match metadata {
+            Metadata::Placeholder => {
+                errors.push(Error::verify(format!(
+                    "metadata !{id:?} has an unresolved definition"
+                )));
+            }
+            Metadata::Value { ty, value } => {
+                if !module.types.is_valid(*ty) {
+                    errors.push(Error::verify("metadata value type is invalid"));
+                } else if module.constant(*value).ty != *ty {
+                    errors.push(Error::verify(
+                        "metadata value type does not match its constant",
+                    ));
+                }
+            }
+            Metadata::Node { operands, .. } => {
+                for operand in operands {
+                    let referenced = match operand {
+                        MetadataOperand::Null => continue,
+                        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *id,
+                    };
+                    match module.metadata.try_get(referenced) {
+                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                            "metadata node references an unresolved definition",
+                        )),
+                        Some(_) => {}
+                        None => {
+                            errors.push(Error::verify("metadata node references an unknown entry"))
+                        }
+                    }
+                }
+            }
+            Metadata::String(_) => {}
+        }
+    }
+    for (name, nodes) in &module.named_metadata {
+        for id in nodes {
+            match module.metadata.try_get(*id) {
+                Some(Metadata::Node { .. }) => {}
+                _ => errors.push(Error::verify(format!(
+                    "named metadata `!{}` references a non-node entry",
+                    module.name(*name)
+                ))),
+            }
+        }
+    }
+}
+
 fn verify_function_attributes(module: &Module, function: &Function, errors: &mut Vec<VerifyError>) {
     verify_attribute_set(
         module,
         &function.attrs,
-        function.params.len(),
+        function.param_count(),
         function,
         None,
         errors,
@@ -463,9 +515,9 @@ fn verify_function(
     errors: &mut Vec<VerifyError>,
 ) {
     for (index, local) in function.locals.iter().enumerate() {
-        if !local.is_param && local.def.is_none() {
+        if !local.is_param() && local.def().is_none() {
             let name = local
-                .name
+                .name()
                 .map(|name| module.name(name).to_string())
                 .unwrap_or_else(|| index.to_string());
             errors.push(Error::verify(format!(
@@ -474,7 +526,7 @@ fn verify_function(
         }
     }
     if !function.is_declaration
-        && function.personality.is_none()
+        && function.personality().is_none()
         && function.insts.iter().any(|(_, inst)| {
             matches!(
                 inst.kind,
@@ -494,7 +546,7 @@ fn verify_function(
     }
     for (_, block) in function.blocks.iter() {
         if block.insts.is_empty() {
-            let label = block.name.map(|name| module.name(name)).unwrap_or("0");
+            let label = block.name().map(|name| module.name(name)).unwrap_or("0");
             errors.push(Error::verify(format!(
                 "block %{label} in @{} has no terminator",
                 module.name(function.name)
@@ -516,20 +568,27 @@ fn verify_function(
                     module.name(function.name)
                 )));
             }
-            if let Some(result) = inst.result {
+            if let Some(result) = function.inst_result(inst_id) {
                 if result as usize >= function.locals.len() {
                     errors.push(Error::verify(format!(
                         "instruction result in @{} is out of range",
                         module.name(function.name)
                     )));
-                } else if function.local(result).def != Some(inst_id) {
+                } else if function.local(result).def() != Some(inst_id) {
                     errors.push(Error::verify(format!(
                         "instruction result in @{} does not point back to the instruction",
                         module.name(function.name)
                     )));
                 }
             }
-            verify_instruction(module, function, inst, ret, errors);
+            verify_instruction(
+                module,
+                function,
+                inst,
+                function.inst_result(inst_id),
+                ret,
+                errors,
+            );
         }
     }
 }
@@ -538,12 +597,16 @@ fn verify_instruction(
     module: &Module,
     function: &Function,
     inst: &Instruction,
+    result: Option<LocalId>,
     ret: crate::ty::TypeId,
     errors: &mut Vec<VerifyError>,
 ) {
-    let result_ty = inst
-        .result
-        .and_then(|local| function.locals.get(local as usize).map(|local| local.ty));
+    let result_ty = result.and_then(|local| {
+        function
+            .locals
+            .get(local as usize)
+            .map(|_| function.local_type(local))
+    });
     match &inst.kind {
         InstKind::Binary { lhs, rhs, .. } => {
             check_operand(module, function, *lhs, errors, "operand");
@@ -737,6 +800,7 @@ fn verify_instruction(
                 ..
             } = &**data;
             check_operand(module, function, *callee, errors, "call callee");
+            check_callee_pointer(module, *callee, errors, "call callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "call argument");
             }
@@ -759,14 +823,11 @@ fn verify_instruction(
                     );
                 }
             }
-            if let OperandKind::Function(id) = callee.kind {
+            if let OperandKind::Function(id) = callee.kind() {
                 if let Some(function_ref) = module.functions.try_get(id) {
                     if module.types.is_valid(function_ref.ty) {
                         if let Some((_, params, varargs)) = module.function_type(id) {
-                            if !varargs
-                                && params.len() != args.len()
-                                && !missing_metadata_params(module, &params, args.len())
-                            {
+                            if !varargs && params.len() != args.len() {
                                 errors.push(Error::verify(format!(
                                     "call to @{} has the wrong number of arguments",
                                     module.name(function_ref.name)
@@ -789,6 +850,7 @@ fn verify_instruction(
                 ..
             } = &**data;
             check_operand(module, function, *callee, errors, "callbr callee");
+            check_callee_pointer(module, *callee, errors, "callbr callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "callbr argument");
             }
@@ -835,7 +897,7 @@ fn verify_instruction(
                     errors.push(Error::verify("callbr has a duplicate indirect destination"));
                 }
             }
-            match callee.kind {
+            match callee.kind() {
                 OperandKind::Const(id)
                     if module.constants.try_get(id).is_some_and(|constant| {
                         matches!(constant.kind, ConstKind::InlineAsm { .. })
@@ -843,7 +905,7 @@ fn verify_instruction(
                 _ => errors.push(Error::verify("callbr callee is not inline asm")),
             }
             for arg in args {
-                let OperandKind::Const(id) = arg.kind else {
+                let OperandKind::Const(id) = arg.kind() else {
                     continue;
                 };
                 let Some(ConstKind::BlockAddress {
@@ -865,8 +927,8 @@ fn verify_instruction(
                     ));
                     continue;
                 }
-                match function.block_named(*block) {
-                    Some(destination) if indirect_dests.contains(&destination) => {}
+                match function.blocks.try_get(*block) {
+                    Some(_) if indirect_dests.contains(block) => {}
                     _ => errors.push(Error::verify(
                         "callbr label argument does not match an indirect destination",
                     )),
@@ -885,6 +947,7 @@ fn verify_instruction(
                 ..
             } = &**data;
             check_operand(module, function, *callee, errors, "invoke callee");
+            check_callee_pointer(module, *callee, errors, "invoke callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "invoke argument");
             }
@@ -901,13 +964,12 @@ fn verify_instruction(
             }
             check_block(function, *normal_dest, errors, "invoke normal destination");
             check_block(function, *unwind_dest, errors, "invoke unwind destination");
-            if let OperandKind::Function(id) = callee.kind
+            if let OperandKind::Function(id) = callee.kind()
                 && let Some(function_ref) = module.functions.try_get(id)
                 && module.types.is_valid(function_ref.ty)
                 && let Some((_, params, varargs)) = module.function_type(id)
                 && !varargs
                 && params.len() != args.len()
-                && !missing_metadata_params(module, &params, args.len())
             {
                 errors.push(Error::verify(format!(
                     "invoke of @{} has the wrong number of arguments",
@@ -941,11 +1003,10 @@ fn verify_instruction(
         InstKind::Resume { value } => {
             check_operand(module, function, *value, errors, "resume value");
         }
-        InstKind::CatchSwitch {
-            parent_pad,
-            handlers,
-            unwind_dest,
-        } => {
+        InstKind::CatchSwitch { data } => {
+            let parent_pad = &data.parent_pad;
+            let handlers = &data.handlers;
+            let unwind_dest = &data.unwind_dest;
             if let Some(parent_pad) = parent_pad {
                 check_token_operand(
                     module,
@@ -1010,7 +1071,7 @@ fn verify_instruction(
             }
         }
         InstKind::Phi { incoming } => {
-            let expected = inst.result.map(|local| function.local_type(local));
+            let expected = result.map(|local| function.local_type(local));
             for (value, block) in incoming {
                 check_operand(module, function, *value, errors, "phi value");
                 check_block(function, *block, errors, "phi predecessor");
@@ -1198,14 +1259,11 @@ fn verify_instruction(
                 "shufflevector second vector",
             );
             check_operand(module, function, *mask, errors, "shufflevector mask");
-            if !matches!(mask.kind, OperandKind::Const(_)) {
+            if !matches!(mask.kind(), OperandKind::Const(_)) {
                 errors.push(Error::verify("shufflevector mask is not a constant"));
             }
             match module.types.vector_info(first.ty) {
                 Some((elem, _, scalable)) => {
-                    if scalable {
-                        errors.push(Error::verify("scalable shufflevector is not supported"));
-                    }
                     if second.ty != first.ty {
                         errors.push(Error::verify(
                             "shufflevector operands must have the same type",
@@ -1213,9 +1271,9 @@ fn verify_instruction(
                     }
                     match module.types.vector_info(mask.ty) {
                         Some((mask_elem, mask_len, mask_scalable)) => {
-                            if mask_scalable {
+                            if scalable != mask_scalable {
                                 errors.push(Error::verify(
-                                    "scalable shufflevector masks are not supported",
+                                    "shufflevector operands and mask must agree on scalability",
                                 ));
                             }
                             if !matches!(module.types.get(mask_elem), Type::Int(32)) {
@@ -1224,7 +1282,7 @@ fn verify_instruction(
                                 ));
                             }
                             if result_ty.and_then(|id| module.types.vector_info(id))
-                                != Some((elem, mask_len, false))
+                                != Some((elem, mask_len, mask_scalable))
                             {
                                 errors.push(Error::verify(
                                     "shufflevector result type does not match the mask",
@@ -1325,12 +1383,10 @@ fn verify_const_expr(
         ConstExpr::InsertElement { .. }
         | ConstExpr::ShuffleVector { .. }
         | ConstExpr::Ptrauth { .. } => {}
-        ConstExpr::Gep {
-            source_ty,
-            ptr,
-            indices,
-            ..
-        } => {
+        ConstExpr::Gep(gep) => {
+            let source_ty = gep.source_ty;
+            let ptr = gep.ptr;
+            let indices = &gep.indices;
             if !module.types.is_valid(result_ty) {
                 errors.push(Error::verify(
                     "getelementptr constant expression has an invalid result type",
@@ -1346,7 +1402,7 @@ fn verify_const_expr(
                     "getelementptr constant expression does not produce a pointer",
                 ));
             }
-            if !module.types.is_valid(*source_ty) {
+            if !module.types.is_valid(source_ty) {
                 errors.push(Error::verify(
                     "getelementptr constant expression has an invalid source type",
                 ));
@@ -1366,7 +1422,7 @@ fn verify_const_expr(
                     "getelementptr constant expression base is not a pointer",
                 ));
             }
-            check_const_operand(module, *ptr, errors, "getelementptr constant base");
+            check_const_operand(module, ptr, errors, "getelementptr constant base");
             for index in indices {
                 if !module.types.is_valid(index.ty) {
                     errors.push(Error::verify(
@@ -1405,7 +1461,7 @@ fn check_const_operand(
     errors: &mut Vec<VerifyError>,
     what: &str,
 ) {
-    match operand.kind {
+    match operand.kind() {
         OperandKind::Const(id) => match module.constants.try_get(id) {
             Some(constant) if constant.ty == operand.ty => {}
             Some(_) => errors.push(Error::verify(format!(
@@ -1431,6 +1487,26 @@ fn check_const_operand(
         OperandKind::Local(_) => {
             errors.push(Error::verify(format!("{what} is a local value")));
         }
+        OperandKind::Metadata(_) => {
+            errors.push(Error::verify(format!("{what} is metadata")));
+        }
+    }
+}
+
+fn check_callee_pointer(
+    module: &Module,
+    callee: Operand,
+    errors: &mut Vec<VerifyError>,
+    what: &str,
+) {
+    let ty = match callee.kind() {
+        // Symbol operands carry their value type; the operand itself is an
+        // address, so only local and constant callees need a pointer check.
+        OperandKind::Function(_) | OperandKind::Global(_) => return,
+        _ => callee.ty,
+    };
+    if module.types.is_valid(ty) && !matches!(module.types.get(ty), Type::Pointer(_)) {
+        errors.push(Error::verify(format!("{what} must have pointer type")));
     }
 }
 
@@ -1441,7 +1517,7 @@ fn check_operand(
     errors: &mut Vec<VerifyError>,
     what: &str,
 ) {
-    match operand.kind {
+    match operand.kind() {
         OperandKind::Local(id) => {
             if id as usize >= function.locals.len() {
                 errors.push(Error::verify(format!("{what} local value is out of range")));
@@ -1451,7 +1527,7 @@ fn check_operand(
                 )));
             } else {
                 let local = function.local(id);
-                if !local.is_param && local.def.is_none() {
+                if !local.is_param() && local.def().is_none() {
                     errors.push(Error::verify(format!(
                         "{what} refers to a local value that is never defined"
                     )));
@@ -1480,6 +1556,15 @@ fn check_operand(
             ))),
             None => errors.push(Error::verify(format!("{what} function is out of range"))),
         },
+        OperandKind::Metadata(id) => {
+            if module.metadata.try_get(id).is_none() {
+                errors.push(Error::verify(format!("{what} metadata is out of range")));
+            } else if !matches!(module.types.get(operand.ty), Type::Metadata) {
+                errors.push(Error::verify(format!(
+                    "{what} metadata has a non-metadata type"
+                )));
+            }
+        }
     }
 }
 
@@ -1548,7 +1633,7 @@ fn resolver_function(
             .filter(|global| global.kind == GlobalKind::Alias)
             .and_then(|global| global.init)
             .and_then(|init| resolver_function(module, init, depth + 1)),
-        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind {
+        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind() {
             OperandKind::Const(id) => resolver_function(module, id, depth + 1),
             _ => None,
         },
@@ -1574,11 +1659,11 @@ fn aliasee_is_definition(module: &Module, id: crate::constant::ConstId, depth: u
             .functions
             .try_get(*function)
             .is_some_and(|function| !function.is_declaration),
-        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind {
+        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind() {
             OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
             _ => false,
         },
-        ConstKind::Expr(ConstExpr::Gep { ptr, .. }) => match ptr.kind {
+        ConstKind::Expr(ConstExpr::Gep(gep)) => match gep.ptr.kind() {
             OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
             _ => false,
         },
@@ -1590,7 +1675,7 @@ fn verify_block_address(
     module: &Module,
     ty: crate::ty::TypeId,
     function_id: crate::function::FuncId,
-    block: llvm_rust_support::Symbol,
+    block: crate::function::BlockId,
     errors: &mut Vec<VerifyError>,
 ) {
     if !matches!(module.types.get(ty), Type::Pointer(_)) {
@@ -1600,11 +1685,11 @@ fn verify_block_address(
         errors.push(Error::verify("blockaddress function is undefined"));
         return;
     };
-    let Some(block_id) = function.block_named(block) else {
+    if function.blocks.try_get(block).is_none() {
         errors.push(Error::verify("blockaddress block is undefined"));
         return;
-    };
-    if !function.block_order().contains(&block_id) {
+    }
+    if !function.is_block_defined(block) {
         errors.push(Error::verify("blockaddress block is not defined"));
     }
 }
@@ -1648,13 +1733,6 @@ fn constant_is_valid(module: &Module, id: crate::constant::ConstId) -> bool {
 #[allow(dead_code)]
 fn local_is_defined(function: &Function, id: LocalId) -> bool {
     (id as usize) < function.locals.len()
-}
-
-fn missing_metadata_params(module: &Module, params: &[TypeId], args: usize) -> bool {
-    params.len() > args
-        && params[args..]
-            .iter()
-            .all(|param| matches!(module.types.get(*param), Type::Metadata))
 }
 
 fn scalar_and_scalable(module: &Module, ty: TypeId) -> (TypeId, bool) {

@@ -1,5 +1,6 @@
 use llvm_rust_ir::{
-    ParseOptions, parse_module, parse_module_with_options, print_module, verify_module,
+    InstKind, Metadata, Operand, ParseOptions, Type, parse_module, parse_module_with_options,
+    print_module, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -17,6 +18,81 @@ fn roundtrip(source: &str) -> String {
     let printed_again = print_module(&reparsed);
     assert_eq!(printed, printed_again, "printer is not idempotent");
     printed
+}
+
+#[test]
+fn verifier_rejects_nonpointer_call_callee() {
+    let mut module = parse_module(
+        r#"
+define void @f() {
+entry:
+  call void @f()
+  ret void
+}
+"#,
+    )
+    .expect("parse call module");
+    let i32_ty = module.types.intern(Type::Int(32));
+    let constant = module.const_int(i32_ty, 0);
+    let mut rewrote = false;
+    for function in module.functions.values_mut() {
+        for instruction in function.insts.values_mut() {
+            if let InstKind::Call { data, .. } = &mut instruction.kind {
+                data.callee = Operand::constant(i32_ty, constant);
+                rewrote = true;
+            }
+        }
+    }
+    assert!(rewrote, "expected a call instruction");
+    let errors = verify_module(&module).expect_err("non-pointer call callee");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("callee") && error.message.contains("pointer")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn verifier_rejects_nonpointer_invoke_callee() {
+    let mut module = parse_module(
+        r#"
+declare i32 @may_throw()
+declare i32 @__gxx_personality_v0(...)
+
+define i32 @f() personality ptr @__gxx_personality_v0 {
+entry:
+  %r = invoke i32 @may_throw() to label %normal unwind label %lpad
+
+normal:
+  ret i32 %r
+
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup catch ptr null filter [0 x ptr] zeroinitializer
+  resume { ptr, i32 } %lp
+}
+"#,
+    )
+    .expect("parse invoke module");
+    let i32_ty = module.types.intern(Type::Int(32));
+    let constant = module.const_int(i32_ty, 0);
+    let mut rewrote = false;
+    for function in module.functions.values_mut() {
+        for instruction in function.insts.values_mut() {
+            if let InstKind::Invoke { data, .. } = &mut instruction.kind {
+                data.callee = Operand::constant(i32_ty, constant);
+                rewrote = true;
+            }
+        }
+    }
+    assert!(rewrote, "expected an invoke instruction");
+    let errors = verify_module(&module).expect_err("non-pointer invoke callee");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("callee") && error.message.contains("pointer")),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -2065,4 +2141,651 @@ entry:\n\
 }\n";
     let error = parse_module(source).expect_err("oversized pointer width must fail");
     assert!(error.to_string().contains("pointer size"), "{error}");
+}
+
+#[test]
+fn module_metadata_roundtrip() {
+    let source = r#"
+!llvm.module.flags = !{!0, !1}
+!llvm.ident = !{!2}
+!rust.metadata = !{!3}
+
+!0 = !{i32 2, !"Debug Info Version", i32 3}
+!1 = !{i32 8, !"PIC Level", i32 2}
+!2 = !{!"llvm-rust"}
+!3 = !{i8 7, i64 -1, !"nested", null}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("!llvm.module.flags = !{!0, !1}"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!0 = !{i32 2, !\"Debug Info Version\", i32 3}"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!3 = !{i8 7, i64 -1, !\"nested\", null}"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn metadata_forward_reference_and_distinct_node() {
+    let source = r#"
+!rust.metadata = !{!0, !1}
+
+!0 = distinct !{!1, !"later"}
+!1 = !{i32 1}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("!0 = distinct !{!1, !\"later\"}"),
+        "{printed}"
+    );
+    assert!(printed.contains("!1 = !{i32 1}"), "{printed}");
+}
+
+#[test]
+fn undefined_metadata_reference_is_an_error() {
+    let source = "!rust.metadata = !{!0}\n";
+    let error = parse_module(source).expect_err("undefined metadata must fail");
+    assert!(
+        error.to_string().contains("referenced but never defined"),
+        "{error}"
+    );
+}
+
+#[test]
+fn duplicate_named_metadata_is_an_error() {
+    let source = "!rust.metadata = !{}\n!rust.metadata = !{}\n";
+    let error = parse_module(source).expect_err("duplicate named metadata must fail");
+    assert!(error.to_string().contains("redefinition"), "{error}");
+}
+
+#[test]
+fn metadata_only_named_struct_definition_is_printed() {
+    let source = r#"
+%S = type { i32 }
+!root = !{!0}
+!0 = !{%S zeroinitializer}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%S = type { i32 }"), "{printed}");
+    assert!(printed.contains("!0 = !{%S zeroinitializer}"), "{printed}");
+}
+
+#[test]
+fn escaped_metadata_names_are_decoded_and_reencoded() {
+    let source = r#"
+!llvm\2Emodule.flags = !{!0}
+!llvm\20flags = !{!1}
+!\31foo = !{!2}
+!0 = !{i32 1}
+!1 = !{i32 2}
+!2 = !{i32 3}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!llvm.module.flags = !{!0}"), "{printed}");
+    assert!(printed.contains(r"!llvm\20flags = !{!1}"), "{printed}");
+    assert!(printed.contains(r"!\31foo = !{!2}"), "{printed}");
+}
+
+#[test]
+fn metadata_strings_preserve_arbitrary_bytes() {
+    let source = r#"
+!root = !{!0}
+!0 = !{!"\FF", !"\00", !"ascii"}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains(r#"!"\FF""#), "{printed}");
+    assert!(printed.contains(r#"!"\00""#), "{printed}");
+    assert!(printed.contains(r#"!"ascii""#), "{printed}");
+}
+
+#[test]
+fn multiline_metadata_is_accepted() {
+    let source = r#"
+!root = !{
+  !0,
+  !1
+}
+!0 = !{
+  i32 1,
+  !"x"
+}
+!1 = !{null}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!root = !{!0, !1}"), "{printed}");
+    assert!(printed.contains("!0 = !{i32 1, !\"x\"}"), "{printed}");
+}
+
+#[test]
+fn metadata_numbering_is_depth_first_from_named_roots() {
+    let source = r#"
+!a = !{!1}
+!b = !{!0}
+!0 = !{i32 0}
+!1 = !{i32 1}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!a = !{!0}"), "{printed}");
+    assert!(printed.contains("!b = !{!1}"), "{printed}");
+    assert!(printed.contains("!0 = !{i32 1}"), "{printed}");
+    assert!(printed.contains("!1 = !{i32 0}"), "{printed}");
+}
+
+#[test]
+fn quoted_metadata_call_arguments_are_consumed() {
+    let source = r#"
+declare i1 @llvm.type.test(ptr, metadata)
+
+define i1 @f(ptr %p) {
+entry:
+  %a = call i1 @llvm.type.test(ptr %p, metadata !"vtable1")
+  %b = call i1 @llvm.type.test(ptr %p, metadata !"\FF")
+  %c = and i1 %a, %b
+  ret i1 %c
+}
+"#;
+    let module = parse_module(source).expect("parse quoted metadata call arguments");
+    verify_module(&module).expect("verify quoted metadata call arguments");
+    let printed = print_module(&module);
+    parse_module(&printed).expect("reparse printed calls");
+}
+
+#[test]
+fn repeated_inline_metadata_strings_share_one_value() {
+    let source = r#"
+declare i1 @llvm.type.test(ptr, metadata)
+
+define i1 @f(ptr %p) {
+entry:
+  %a = call i1 @llvm.type.test(ptr %p, metadata !"vtable")
+  %b = call i1 @llvm.type.test(ptr %p, metadata !"vtable")
+  %c = and i1 %a, %b
+  ret i1 %c
+}
+"#;
+    let module = parse_module(source).expect("parse repeated metadata strings");
+    let strings = module
+        .metadata
+        .iter()
+        .filter(|(_, metadata)| matches!(metadata, Metadata::String(_)))
+        .count();
+    assert_eq!(strings, 1, "identical metadata strings must be uniqued");
+    let printed = print_module(&module);
+    assert_eq!(
+        printed.matches(r#"metadata !"vtable""#).count(),
+        2,
+        "{printed}"
+    );
+}
+
+#[test]
+fn trailing_metadata_commas_are_rejected() {
+    let cases = [
+        "!0 = !{i32 12,}\n",
+        "!0 = !{\n  i32 12,\n}\n",
+        "!root = !{!0,}\n!0 = !{i32 1}\n",
+        "!root = !{\n  !0,\n}\n!0 = !{i32 1}\n",
+    ];
+    for source in cases {
+        assert!(
+            parse_module(source).is_err(),
+            "trailing comma accepted in:\n{source}"
+        );
+    }
+    parse_module("!root = !{}\n!0 = !{}\n").expect("empty metadata lists");
+}
+
+#[test]
+fn unrooted_metadata_keeps_record_order() {
+    let source = r#"
+!0 = !{!2}
+!1 = distinct !{i32 1}
+!2 = distinct !{i32 2}
+"#;
+    let printed = roundtrip(source);
+    let first = printed.find("!0 = !{!2}").expect("!0 definition");
+    let second = printed
+        .find("!1 = distinct !{i32 1}")
+        .expect("!1 definition");
+    let third = printed
+        .find("!2 = distinct !{i32 2}")
+        .expect("!2 definition");
+    assert!(first < second && second < third, "{printed}");
+}
+
+#[test]
+fn inline_metadata_tuples_are_numbered() {
+    let source = r#"
+!root = !{!0}
+!0 = !{!{i32 1}, !{i32 2}}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!0 = !{!1, !2}"), "{printed}");
+    assert!(printed.contains("!1 = !{i32 1}"), "{printed}");
+    assert!(printed.contains("!2 = !{i32 2}"), "{printed}");
+}
+
+#[test]
+fn identical_metadata_nodes_are_uniqued() {
+    let source = r#"
+!named = !{!0, !1, !2}
+!0 = !{i32 1}
+!1 = !{i32 1}
+!2 = distinct !{i32 1}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!named = !{!0, !0, !1}"), "{printed}");
+    assert_eq!(
+        printed.matches("!{i32 1}").count(),
+        2,
+        "one uniqued node plus one distinct node: {printed}"
+    );
+    assert!(printed.contains("!0 = !{i32 1}"), "{printed}");
+    assert!(printed.contains("!1 = distinct !{i32 1}"), "{printed}");
+}
+
+#[test]
+fn repeated_metadata_definition_lines_are_uniqued() {
+    let source = r#"
+!named = !{!0, !1, !2, !3}
+!0 = !{i32 1, !"dbg"}
+!1 = !{i32 1, !"dbg"}
+!2 = !{i32 1, !"dbg"}
+!3 = !{i32 1, !"dbg"}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!named = !{!0, !0, !0, !0}"), "{printed}");
+    assert_eq!(
+        printed.matches("!{i32 1, !\"dbg\"}").count(),
+        1,
+        "repeated definition lines must share one node: {printed}"
+    );
+}
+
+#[test]
+fn multiline_metadata_suffixes_are_not_line_cached() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !{i32 1,
+  i32 2}
+!1 = !{i32 1,
+  i32 3}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("i32 3"), "{printed}");
+}
+
+#[test]
+fn metadata_number_with_letter_is_an_error() {
+    assert!(parse_module("!0abc = !{i32 1}\n").is_err());
+}
+
+#[test]
+fn repeated_metadata_number_is_an_error() {
+    let source = r#"
+!0 = !{i32 1}
+!0 = !{i32 1}
+"#;
+    assert!(parse_module(source).is_err());
+}
+
+#[test]
+fn nested_identical_metadata_nodes_are_uniqued() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !{!{i32 1}}
+!1 = !{!{i32 1}}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!named = !{!0, !0}"), "{printed}");
+    assert_eq!(
+        printed.matches("!{i32 1}").count(),
+        1,
+        "nested node must be uniqued: {printed}"
+    );
+}
+
+#[test]
+fn unrooted_inline_metadata_tuples_are_numbered() {
+    let source = r#"
+!0 = !{!{i32 1}}
+!1 = distinct !{i32 2}
+"#;
+    let printed = roundtrip(source);
+    let first = printed.find("!0 = !{!2}").expect("!0 definition");
+    let second = printed
+        .find("!1 = distinct !{i32 2}")
+        .expect("!1 definition");
+    let third = printed.find("!2 = !{i32 1}").expect("inline definition");
+    assert!(first < second && second < third, "{printed}");
+}
+
+#[test]
+fn nested_inline_metadata_tuples_are_numbered() {
+    let source = r#"
+!root = !{!0}
+!0 = !{!{!{i32 1}}}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!0 = !{!1}"), "{printed}");
+    assert!(printed.contains("!1 = !{!2}"), "{printed}");
+    assert!(printed.contains("!2 = !{i32 1}"), "{printed}");
+}
+
+#[test]
+fn missing_metadata_call_argument_is_rejected() {
+    let source = r#"
+declare i1 @llvm.type.test(ptr, metadata)
+
+define i1 @f(ptr %p) {
+entry:
+  %a = call i1 @llvm.type.test(ptr %p)
+  ret i1 %a
+}
+"#;
+    let module = parse_module(source).expect("parse missing metadata argument");
+    let errors = verify_module(&module).expect_err("missing metadata argument must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("wrong number of arguments")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn function_local_metadata_call_argument_is_rejected() {
+    let source = r#"
+declare void @g(metadata)
+
+define void @f(i32 %x) {
+entry:
+  call void @g(metadata i32 %x)
+  ret void
+}
+"#;
+    let error = parse_module(source).expect_err("local metadata argument must fail");
+    assert!(
+        error.to_string().contains("function-local metadata"),
+        "{error}"
+    );
+}
+
+#[test]
+fn numbered_metadata_call_argument_prints_as_reference() {
+    let source = r#"
+declare void @g(metadata)
+
+!0 = !{i32 1}
+
+define void @f() {
+entry:
+  call void @g(metadata !0)
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("call void @g(metadata !0)"), "{printed}");
+}
+
+#[test]
+fn metadata_cache_does_not_span_newline_after_equals() {
+    let source = r#"
+!named = !{!0, !1}
+!0 =
+!{i32 1}
+!1 =
+!{i32 2}
+"#;
+    let module = parse_module(source).expect("parse split metadata definitions");
+    let roots = &module.named_metadata[0].1;
+    assert_ne!(roots[0], roots[1], "split definitions must stay separate");
+    let printed = print_module(&module);
+    assert!(printed.contains("i32 1"), "{printed}");
+    assert!(printed.contains("i32 2"), "{printed}");
+}
+
+#[test]
+fn metadata_cache_ignores_closing_braces_in_comments() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !{i32 1, ; }
+  i32 2}
+!1 = !{i32 1, ; }
+  i32 3}
+"#;
+    let module = parse_module(source).expect("parse commented metadata bodies");
+    let printed = print_module(&module);
+    assert!(printed.contains("i32 2"), "{printed}");
+    assert!(printed.contains("i32 3"), "{printed}");
+}
+
+#[test]
+fn punctuation_adjacent_distinct_metadata_is_not_cached() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = distinct!{i32 1}
+!1 = distinct!{i32 1}
+"#;
+    let module = parse_module(source).expect("parse distinct metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_ne!(roots[0], roots[1], "distinct nodes must keep separate ids");
+    for root in roots {
+        assert!(
+            matches!(
+                module.metadata(*root),
+                Metadata::Node { distinct: true, .. }
+            ),
+            "distinct flag lost"
+        );
+    }
+}
+
+#[test]
+fn cyclic_metadata_keeps_shared_and_separate_nodes() {
+    let source = r#"
+!n = !{!1, !0, !2}
+!0 = !{!0, !1}
+!1 = !{!0, !2}
+!2 = !{!0, !2}
+"#;
+    let module = parse_module(source).expect("parse cyclic metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[2], "equivalent cyclic parents must merge");
+    assert_ne!(roots[0], roots[1], "the middle root must stay separate");
+}
+
+#[test]
+fn self_referential_metadata_keeps_its_identity() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !{!0}
+!1 = !{!0}
+"#;
+    let module = parse_module(source).expect("parse self-referential metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_ne!(
+        roots[0], roots[1],
+        "wrapping tuple must not absorb the cycle"
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[0]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "self-referential node must become distinct"
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("distinct"), "{printed}");
+}
+
+#[test]
+fn numbered_metadata_strings_are_uniqued() {
+    let source = r#"
+!named = !{!0}
+!0 = !{!1, !2}
+!1 = !"same"
+!2 = !"same"
+"#;
+    let module = parse_module(source).expect("parse numbered metadata strings");
+    let strings = module
+        .metadata
+        .iter()
+        .filter(|(_, metadata)| matches!(metadata, Metadata::String(_)))
+        .count();
+    assert_eq!(strings, 1, "one metadata string expected");
+}
+
+#[test]
+fn identical_aggregate_metadata_values_are_uniqued() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !{[2 x i32] [i32 1, i32 2]}
+!1 = !{[2 x i32] [i32 1, i32 2]}
+"#;
+    let module = parse_module(source).expect("parse aggregate metadata values");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1], "identical aggregate tuples must merge");
+}
+
+#[test]
+fn inline_and_numbered_children_use_the_same_parent_key() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !{!{i32 1}}
+!1 = !{!2}
+!2 = !{i32 1}
+"#;
+    let module = parse_module(source).expect("parse inline and numbered children");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(
+        roots[0], roots[1],
+        "parents with equivalent children must merge"
+    );
+}
+
+#[test]
+fn escaped_string_does_not_reserve_the_rest_of_the_file() {
+    let mut source = String::from("@s = private constant [2 x i8] c\"a\\00\"\n");
+    for index in 0..2000 {
+        source.push_str(&format!("@g{index} = global i32 {index}\n"));
+    }
+    let module = parse_module(&source).expect("parse escaped string");
+    let (_, constant) = module
+        .constants
+        .iter()
+        .find(|(_, constant)| matches!(constant.kind, llvm_rust_ir::ConstKind::String(_)))
+        .expect("string constant");
+    let llvm_rust_ir::ConstKind::String(bytes) = &constant.kind else {
+        unreachable!();
+    };
+    assert_eq!(bytes.as_slice(), b"a\0");
+    assert!(
+        bytes.capacity() < 64,
+        "escaped string capacity {} reserves the file tail",
+        bytes.capacity()
+    );
+}
+
+#[test]
+fn long_metadata_chain_does_not_overflow_the_stack() {
+    let links = 30_000;
+    let mut source = String::from("!named = !{!0}\n");
+    for index in 0..links {
+        source.push_str(&format!("!{index} = !{{!{}}}\n", index + 1));
+    }
+    source.push_str(&format!("!{links} = !{{i32 0}}\n"));
+    let thread = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let module = parse_module(&source).expect("parse long metadata chain");
+            let printed = print_module(&module);
+            assert!(printed.contains("i32 0"), "terminal metadata missing");
+        })
+        .expect("spawn parser thread");
+    thread.join().expect("long metadata chain panicked");
+}
+
+#[test]
+fn call_arg_attrs_have_one_slot_per_argument() {
+    let source = r#"
+declare void @g(i32, metadata)
+
+define void @f() {
+entry:
+  call void @g(i32 1, metadata !"tag")
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("parse call argument attributes");
+    let function = module
+        .functions
+        .iter()
+        .find_map(|(_, function)| (module.name(function.name) == "f").then_some(function))
+        .expect("function f");
+    let call = function
+        .insts
+        .iter()
+        .find_map(|(_, inst)| match &inst.kind {
+            llvm_rust_ir::InstKind::Call { data, .. } => Some(data),
+            _ => None,
+        })
+        .expect("call instruction");
+    assert_eq!(call.arg_attrs.len(), call.args.len());
+}
+
+#[test]
+fn numbered_metadata_strings_roundtrip() {
+    let source = r#"
+!named = !{!0}
+!0 = !{!1, !2}
+!1 = !"same"
+!2 = !"same"
+"#;
+    let printed = roundtrip(source);
+    assert_eq!(printed.matches(r#"!"same""#).count(), 1, "{printed}");
+}
+
+#[test]
+fn small_function_does_not_keep_a_large_body_arena() {
+    let mut source = String::from("define void @large() {\nentry:\n");
+    for index in 0..2000 {
+        source.push_str(&format!("  %v{index} = add i32 {index}, 1\n"));
+    }
+    source.push_str("  ret void\n}\n\ndefine void @small() {\nentry:\n  ret void\n}\n");
+    let module = parse_module(&source).expect("parse alternating function sizes");
+    let small = module
+        .functions
+        .iter()
+        .find_map(|(_, function)| (module.name(function.name) == "small").then_some(function))
+        .expect("small function");
+    assert!(
+        small.insts.capacity() < 64,
+        "small function retained {} instruction slots",
+        small.insts.capacity()
+    );
+}
+
+#[test]
+fn separates_function_and_module_metadata_without_attribute_groups() {
+    let source = r#"
+define void @f() {
+entry:
+  ret void
+}
+
+!llvm.ident = !{!0}
+!0 = !{!"example"}
+"#;
+    let module = parse_module(source).expect("parse metadata module");
+    let text = print_module(&module);
+    assert!(
+        text.contains("}\n\n!llvm.ident = !{!0}"),
+        "missing blank line before metadata: {text}"
+    );
 }

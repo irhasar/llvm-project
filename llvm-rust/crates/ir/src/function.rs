@@ -1,12 +1,13 @@
 //! Functions, parameters, basic blocks, and local value slots.
 
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, Instruction};
 use crate::linkage::{Linkage, Visibility};
-use crate::ty::TypeId;
+use crate::ty::{INVALID_TYPE, TypeId};
 use crate::value::Operand;
 
 /// Handle to a function in the module arena.
@@ -21,26 +22,202 @@ pub type LocalId = u32;
 /// A parameter or instruction result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {
-    pub name: Option<Symbol>,
-    pub ty: TypeId,
-    pub def: Option<InstId>,
-    pub is_param: bool,
+    def_and_param: u32,
+    name_and_ty: u32,
 }
 
-/// A function parameter.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Param {
-    pub name: Option<Symbol>,
-    pub ty: TypeId,
-    pub attrs: Arc<Vec<Attribute>>,
+const PARAM_FLAG: u32 = 1 << 31;
+const NO_DEF: u32 = PARAM_FLAG - 1;
+const NO_RESULT: u16 = u16::MAX;
+const NO_ENTRY: u32 = u32::MAX;
+
+const LOCAL_TYPE_BITS: u32 = 12;
+const LOCAL_TYPE_MASK: u32 = (1 << LOCAL_TYPE_BITS) - 1;
+const LOCAL_TYPE_OVERFLOW: u32 = LOCAL_TYPE_MASK;
+const LOCAL_NAME_MASK: u32 = (1 << (32 - LOCAL_TYPE_BITS)) - 1;
+const LOCAL_OVERFLOW: u32 = (LOCAL_NAME_MASK << LOCAL_TYPE_BITS) | LOCAL_TYPE_OVERFLOW;
+
+impl Local {
+    fn pack_common(name: Option<Symbol>, ty: TypeId) -> Option<u32> {
+        let ty = if ty == INVALID_TYPE {
+            LOCAL_TYPE_OVERFLOW
+        } else {
+            if ty >= LOCAL_TYPE_OVERFLOW {
+                return None;
+            }
+            ty
+        };
+        let name = match name {
+            Some(name) => {
+                let name = name.raw().checked_add(1)?;
+                if name >= LOCAL_NAME_MASK {
+                    return None;
+                }
+                name
+            }
+            None => 0,
+        };
+        Some((name << LOCAL_TYPE_BITS) | ty)
+    }
+
+    fn from_packed(name_and_ty: u32) -> Self {
+        Self {
+            def_and_param: NO_DEF,
+            name_and_ty,
+        }
+    }
+
+    #[inline(always)]
+    fn is_overflow(&self) -> bool {
+        self.name_and_ty == LOCAL_OVERFLOW
+    }
+
+    #[inline(always)]
+    fn common_name(&self) -> Option<Symbol> {
+        if self.is_overflow() {
+            return None;
+        }
+        let name = self.name_and_ty >> LOCAL_TYPE_BITS;
+        (name != 0).then(|| Symbol::from_raw(name - 1))
+    }
+
+    #[inline(always)]
+    fn common_type(&self) -> TypeId {
+        let ty = self.name_and_ty & LOCAL_TYPE_MASK;
+        if ty == LOCAL_TYPE_OVERFLOW {
+            INVALID_TYPE
+        } else {
+            ty
+        }
+    }
+
+    /// Returns the local's name when it is stored inline.
+    #[inline]
+    pub fn name(&self) -> Option<Symbol> {
+        self.common_name()
+    }
+
+    /// Returns the instruction defining this local, if any.
+    #[inline]
+    pub fn def(&self) -> Option<InstId> {
+        let def = self.def_and_param & !PARAM_FLAG;
+        (def != NO_DEF).then(|| InstId::from_raw(def))
+    }
+
+    /// Sets the defining instruction.
+    ///
+    /// Instruction indices at or above [`NO_DEF`] cannot be represented and
+    /// would read back as parameters or as a missing definition.
+    #[inline]
+    pub fn set_def(&mut self, def: Option<InstId>) {
+        let def = def.map_or(NO_DEF, InstId::raw);
+        debug_assert!(def < NO_DEF, "instruction index collides with the sentinel");
+        self.def_and_param = (self.def_and_param & PARAM_FLAG) | def;
+    }
+
+    /// Returns true for function parameters.
+    #[inline]
+    pub fn is_param(&self) -> bool {
+        self.def_and_param & PARAM_FLAG != 0
+    }
+
+    fn mark_param(&mut self) {
+        self.def_and_param |= PARAM_FLAG;
+    }
 }
+
+const BLOCK_NAME_MASK: u32 = u32::MAX >> 1;
+const BLOCK_SLOT_BIT: u32 = 1 << 31;
+const BLOCK_ORDER_UNDEFINED: u32 = u32::MAX;
 
 /// A basic block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-    pub name: Option<Symbol>,
-    pub name_is_slot: bool,
+    name_and_slot: u32,
+    order: u32,
     pub insts: Vec<InstId>,
+}
+
+impl Block {
+    /// Returns the block label.
+    #[inline]
+    pub fn name(&self) -> Option<Symbol> {
+        let name = self.name_and_slot & BLOCK_NAME_MASK;
+        (name != 0).then(|| Symbol::from_raw(name - 1))
+    }
+
+    /// Sets the block label without updating the function name index.
+    #[inline]
+    pub fn set_name(&mut self, name: Option<Symbol>) {
+        let slot = self.name_and_slot & BLOCK_SLOT_BIT;
+        let name = match name {
+            Some(name) => {
+                let raw = name.raw().checked_add(1).expect("symbol index exhausted");
+                assert!(
+                    raw <= BLOCK_NAME_MASK,
+                    "symbol index exceeds block encoding"
+                );
+                raw
+            }
+            None => 0,
+        };
+        self.name_and_slot = slot | name;
+    }
+
+    /// Returns true when the block label is an unnamed slot.
+    #[inline]
+    pub fn name_is_slot(&self) -> bool {
+        self.name_and_slot & BLOCK_SLOT_BIT != 0
+    }
+
+    /// Marks the block label as an unnamed slot.
+    #[inline]
+    pub fn set_name_is_slot(&mut self, is_slot: bool) {
+        if is_slot {
+            self.name_and_slot |= BLOCK_SLOT_BIT;
+        } else {
+            self.name_and_slot &= BLOCK_NAME_MASK;
+        }
+    }
+
+    #[inline]
+    fn is_defined(&self) -> bool {
+        self.order != BLOCK_ORDER_UNDEFINED
+    }
+}
+
+/// Rare function fields kept out of the hot `Function` layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FunctionExtras {
+    local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
+    param_attrs: FastHashMap<LocalId, Arc<Vec<Attribute>>>,
+    inst_result_overflow: FastHashMap<InstId, LocalId>,
+    block_order: Vec<BlockId>,
+    align: Option<u64>,
+    comdat: Option<Symbol>,
+    section: Option<Rc<str>>,
+    gc: Option<String>,
+    attr_group: Option<u32>,
+    personality: Option<Operand>,
+    prefix: Option<Operand>,
+    prologue: Option<Operand>,
+}
+
+impl FunctionExtras {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.local_overflow.is_empty()
+            && self.param_attrs.is_empty()
+            && self.block_order.is_empty()
+            && self.align.is_none()
+            && self.comdat.is_none()
+            && self.section.is_none()
+            && self.gc.is_none()
+            && self.attr_group.is_none()
+            && self.personality.is_none()
+            && self.prefix.is_none()
+            && self.prologue.is_none()
+    }
 }
 
 /// One LLVM function or declaration.
@@ -53,29 +230,248 @@ pub struct Function {
     pub dso_local: bool,
     pub unnamed_addr: bool,
     pub local_unnamed_addr: bool,
-    pub align: Option<u64>,
-    pub comdat: Option<Symbol>,
-    pub section: Option<String>,
-    pub gc: Option<String>,
     pub calling_conv: u32,
     pub addrspace: u32,
     pub is_declaration: bool,
+    /// True when the parser inferred this function from a forward reference.
+    pub is_placeholder: bool,
     pub ret_attrs: Arc<Vec<Attribute>>,
     pub attrs: Arc<Vec<Attribute>>,
-    pub attr_group: Option<u32>,
-    pub personality: Option<Operand>,
-    pub prefix: Option<Operand>,
-    pub prologue: Option<Operand>,
-    pub params: Vec<Param>,
+    extras: Option<Box<FunctionExtras>>,
     pub locals: Vec<Local>,
+    param_count: u32,
     pub blocks: Arena<Block>,
     pub insts: Arena<Instruction>,
-    pub entry: Option<BlockId>,
-    block_order: Vec<BlockId>,
-    block_names: FastHashMap<Symbol, BlockId>,
+    inst_results: Vec<u16>,
+    entry: u32,
+    defined_blocks: u32,
+    blocks_reordered: bool,
+    block_inst_capacity: u32,
+}
+
+/// Returns a shared empty attribute list.
+pub fn empty_attributes() -> Arc<Vec<Attribute>> {
+    static EMPTY: OnceLock<Arc<Vec<Attribute>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+/// Converts an attribute list, reusing the shared empty list when possible.
+pub fn into_attributes(attrs: Vec<Attribute>) -> Arc<Vec<Attribute>> {
+    if attrs.is_empty() {
+        empty_attributes()
+    } else {
+        Arc::new(attrs)
+    }
+}
+
+/// Iterator over defined blocks in source order.
+pub struct BlocksInOrder<'a> {
+    function: &'a Function,
+    index: usize,
+}
+
+impl<'a> Iterator for BlocksInOrder<'a> {
+    type Item = (BlockId, &'a Block);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let id = self.function.block_at(self.index)?;
+        self.index += 1;
+        Some((id, &self.function.blocks[id]))
+    }
 }
 
 impl Function {
+    #[inline]
+    fn extras_mut(&mut self) -> &mut FunctionExtras {
+        self.extras
+            .get_or_insert_with(|| Box::new(FunctionExtras::default()))
+    }
+
+    #[inline]
+    fn drop_empty_extras(&mut self) {
+        if self.extras.as_ref().is_some_and(|extras| extras.is_empty()) {
+            self.extras = None;
+        }
+    }
+
+    #[inline]
+    fn extra<T: Copy>(&self, slot: impl FnOnce(&FunctionExtras) -> Option<T>) -> Option<T> {
+        self.extras.as_deref().and_then(slot)
+    }
+
+    #[inline]
+    fn set_extra<T>(
+        &mut self,
+        value: Option<T>,
+        slot: impl FnOnce(&mut FunctionExtras) -> &mut Option<T>,
+    ) {
+        if let Some(value) = value {
+            *slot(self.extras_mut()) = Some(value);
+        } else if let Some(extras) = self.extras.as_mut() {
+            *slot(extras) = None;
+            self.drop_empty_extras();
+        }
+    }
+
+    /// Returns the function alignment.
+    #[inline]
+    pub fn align(&self) -> Option<u64> {
+        self.extra(|extras| extras.align)
+    }
+
+    /// Sets the function alignment.
+    #[inline]
+    pub fn set_align(&mut self, align: Option<u64>) {
+        self.set_extra(align, |extras| &mut extras.align);
+    }
+
+    /// Returns the COMDAT symbol.
+    #[inline]
+    pub fn comdat(&self) -> Option<Symbol> {
+        self.extra(|extras| extras.comdat)
+    }
+
+    /// Sets the COMDAT symbol.
+    #[inline]
+    pub fn set_comdat(&mut self, comdat: Option<Symbol>) {
+        self.set_extra(comdat, |extras| &mut extras.comdat);
+    }
+
+    /// Returns the section name.
+    #[inline]
+    pub fn section(&self) -> Option<&Rc<str>> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.section.as_ref())
+    }
+
+    /// Sets the section name.
+    #[inline]
+    pub fn set_section(&mut self, section: Option<Rc<str>>) {
+        self.set_extra(section, |extras| &mut extras.section);
+    }
+
+    /// Returns the GC name.
+    #[inline]
+    pub fn gc(&self) -> Option<&String> {
+        self.extras.as_ref().and_then(|extras| extras.gc.as_ref())
+    }
+
+    /// Sets the GC name.
+    #[inline]
+    pub fn set_gc(&mut self, gc: Option<String>) {
+        self.set_extra(gc, |extras| &mut extras.gc);
+    }
+
+    /// Returns the attribute group number.
+    #[inline]
+    pub fn attr_group(&self) -> Option<u32> {
+        self.extra(|extras| extras.attr_group)
+    }
+
+    /// Sets the attribute group number.
+    #[inline]
+    pub fn set_attr_group(&mut self, attr_group: Option<u32>) {
+        self.set_extra(attr_group, |extras| &mut extras.attr_group);
+    }
+
+    /// Returns the personality operand.
+    #[inline]
+    pub fn personality(&self) -> Option<Operand> {
+        self.extra(|extras| extras.personality)
+    }
+
+    /// Returns mutable access to the personality operand.
+    #[inline]
+    pub fn personality_mut(&mut self) -> Option<&mut Operand> {
+        self.extras
+            .as_mut()
+            .and_then(|extras| extras.personality.as_mut())
+    }
+
+    /// Sets the personality operand.
+    #[inline]
+    pub fn set_personality(&mut self, personality: Option<Operand>) {
+        self.set_extra(personality, |extras| &mut extras.personality);
+    }
+
+    /// Returns the prefix operand.
+    #[inline]
+    pub fn prefix(&self) -> Option<Operand> {
+        self.extra(|extras| extras.prefix)
+    }
+
+    /// Returns mutable access to the prefix operand.
+    #[inline]
+    pub fn prefix_mut(&mut self) -> Option<&mut Operand> {
+        self.extras
+            .as_mut()
+            .and_then(|extras| extras.prefix.as_mut())
+    }
+
+    /// Sets the prefix operand.
+    #[inline]
+    pub fn set_prefix(&mut self, prefix: Option<Operand>) {
+        self.set_extra(prefix, |extras| &mut extras.prefix);
+    }
+
+    /// Returns the prologue operand.
+    #[inline]
+    pub fn prologue(&self) -> Option<Operand> {
+        self.extra(|extras| extras.prologue)
+    }
+
+    /// Returns mutable access to the prologue operand.
+    #[inline]
+    pub fn prologue_mut(&mut self) -> Option<&mut Operand> {
+        self.extras
+            .as_mut()
+            .and_then(|extras| extras.prologue.as_mut())
+    }
+
+    /// Sets the prologue operand.
+    #[inline]
+    pub fn set_prologue(&mut self, prologue: Option<Operand>) {
+        self.set_extra(prologue, |extras| &mut extras.prologue);
+    }
+
+    /// Creates an empty function with room for a typical body.
+    pub fn with_capacity(
+        name: Symbol,
+        ty: TypeId,
+        params: usize,
+        locals: usize,
+        blocks: usize,
+        insts: usize,
+    ) -> Self {
+        let mut function = Self::new(name, ty);
+        function.locals = Vec::with_capacity(locals.max(params));
+        function.blocks = Arena::with_capacity(blocks);
+        function.insts = Arena::with_capacity(insts);
+        function.inst_results = Vec::with_capacity(insts);
+        // A dense function must not reserve its per-block average for every
+        // short block in the next function.
+        function.block_inst_capacity = insts.div_ceil(blocks.max(1)).clamp(4, 64) as u32;
+        function
+    }
+
+    /// Releases speculative capacity after the body has been parsed.
+    pub fn shrink_to_fit(&mut self) {
+        self.locals.shrink_to_fit();
+        self.blocks.shrink_to_fit();
+        self.insts.shrink_to_fit();
+        self.inst_results.shrink_to_fit();
+        for block in self.blocks.values_mut() {
+            block.insts.shrink_to_fit();
+        }
+        if let Some(extras) = &mut self.extras {
+            extras.local_overflow.shrink_to_fit();
+            extras.param_attrs.shrink_to_fit();
+            extras.inst_result_overflow.shrink_to_fit();
+            extras.block_order.shrink_to_fit();
+        }
+    }
+
     /// Creates an empty function.
     pub fn new(name: Symbol, ty: TypeId) -> Self {
         Self {
@@ -86,27 +482,27 @@ impl Function {
             dso_local: false,
             unnamed_addr: false,
             local_unnamed_addr: false,
-            align: None,
-            comdat: None,
-            section: None,
-            gc: None,
             calling_conv: 0,
             addrspace: 0,
             is_declaration: true,
-            ret_attrs: Arc::new(Vec::new()),
-            attrs: Arc::new(Vec::new()),
-            attr_group: None,
-            personality: None,
-            prefix: None,
-            prologue: None,
-            params: Vec::new(),
+            is_placeholder: false,
+            ret_attrs: empty_attributes(),
+            attrs: empty_attributes(),
+            extras: None,
             locals: Vec::new(),
+            param_count: 0,
             blocks: Arena::new(),
             insts: Arena::new(),
-            entry: None,
-            block_order: Vec::new(),
-            block_names: FastHashMap::default(),
+            inst_results: Vec::new(),
+            entry: NO_ENTRY,
+            defined_blocks: 0,
+            blocks_reordered: false,
+            block_inst_capacity: 16,
         }
+    }
+
+    fn block_insts(&self) -> Vec<InstId> {
+        Vec::with_capacity(self.block_inst_capacity as usize)
     }
 
     /// Adds a parameter and its local slot.
@@ -117,29 +513,61 @@ impl Function {
         attrs: impl Into<Arc<Vec<Attribute>>>,
     ) -> LocalId {
         let id = u32::try_from(self.locals.len()).expect("too many locals");
-        self.locals.push(Local {
-            name,
-            ty,
-            def: None,
-            is_param: true,
-        });
-        self.params.push(Param {
-            name,
-            ty,
-            attrs: attrs.into(),
-        });
+        let mut local = self.make_local(id, name, ty);
+        local.mark_param();
+        self.locals.push(local);
+        self.param_count += 1;
+        let attrs = attrs.into();
+        if !attrs.is_empty() {
+            self.extras
+                .get_or_insert_with(Default::default)
+                .param_attrs
+                .insert(id, attrs);
+        }
         id
+    }
+
+    /// Returns the number of function parameters.
+    #[inline]
+    pub fn param_count(&self) -> usize {
+        self.param_count as usize
+    }
+
+    /// Returns the attributes of parameter `index`.
+    pub fn param_attrs(&self, index: usize) -> &[Attribute] {
+        self.param_attrs_arc(index).map_or(&[], |attrs| attrs)
+    }
+
+    /// Returns the shared attribute list of parameter `index`.
+    pub fn param_attrs_arc(&self, index: usize) -> Option<&Arc<Vec<Attribute>>> {
+        let index = u32::try_from(index).ok()?;
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.param_attrs.get(&index))
+    }
+
+    /// Replaces the attributes of parameter `index`.
+    pub fn set_param_attrs(&mut self, index: usize, attrs: Arc<Vec<Attribute>>) {
+        let index = u32::try_from(index).expect("parameter index exceeds u32");
+        assert!(index < self.param_count, "parameter index out of range");
+        if attrs.is_empty() {
+            if let Some(extras) = &mut self.extras {
+                extras.param_attrs.remove(&index);
+            }
+            return;
+        }
+        self.extras
+            .get_or_insert_with(Default::default)
+            .param_attrs
+            .insert(index, attrs);
     }
 
     /// Adds an instruction result slot.
     pub fn add_local(&mut self, name: Option<Symbol>, ty: TypeId, def: InstId) -> LocalId {
         let id = u32::try_from(self.locals.len()).expect("too many locals");
-        self.locals.push(Local {
-            name,
-            ty,
-            def: Some(def),
-            is_param: false,
-        });
+        let mut local = self.make_local(id, name, ty);
+        local.set_def(Some(def));
+        self.locals.push(local);
         id
     }
 
@@ -151,20 +579,94 @@ impl Function {
     /// Reserves a local slot without a name.
     pub fn reserve_local(&mut self, name: Option<Symbol>, ty: TypeId) -> LocalId {
         let id = u32::try_from(self.locals.len()).expect("too many locals");
-        self.locals.push(Local {
-            name,
-            ty,
-            def: None,
-            is_param: false,
-        });
+        let local = self.make_local(id, name, ty);
+        self.locals.push(local);
         id
     }
 
     /// Defines a previously reserved local slot.
     pub fn define_local(&mut self, id: LocalId, ty: TypeId, def: InstId) {
+        self.set_local_type(id, ty);
+        self.locals[id as usize].set_def(Some(def));
+    }
+
+    fn make_local(&mut self, id: LocalId, name: Option<Symbol>, ty: TypeId) -> Local {
+        match Local::pack_common(name, ty) {
+            Some(packed) => Local::from_packed(packed),
+            None => {
+                self.extras
+                    .get_or_insert_with(Default::default)
+                    .local_overflow
+                    .insert(id, (name, ty));
+                Local::from_packed(LOCAL_OVERFLOW)
+            }
+        }
+    }
+
+    /// Replaces the type of a local slot.
+    #[inline]
+    pub fn set_local_type(&mut self, id: LocalId, ty: TypeId) {
         let local = &mut self.locals[id as usize];
-        local.ty = ty;
-        local.def = Some(def);
+        if !local.is_overflow()
+            && let Some(packed) = Local::pack_common(local.common_name(), ty)
+        {
+            local.name_and_ty = packed;
+            return;
+        }
+        self.set_local_type_slow(id, ty);
+    }
+
+    #[cold]
+    fn set_local_type_slow(&mut self, id: LocalId, ty: TypeId) {
+        if self.locals[id as usize].is_overflow() {
+            self.extras
+                .as_mut()
+                .expect("overflow local without extras")
+                .local_overflow
+                .get_mut(&id)
+                .expect("missing overflow local")
+                .1 = ty;
+            return;
+        }
+        let name = self.locals[id as usize].common_name();
+        self.extras
+            .get_or_insert_with(Default::default)
+            .local_overflow
+            .insert(id, (name, ty));
+        self.locals[id as usize].name_and_ty = LOCAL_OVERFLOW;
+    }
+
+    /// Replaces the name of a local slot.
+    #[inline]
+    pub fn set_local_name(&mut self, id: LocalId, name: Option<Symbol>) {
+        let local = &mut self.locals[id as usize];
+        if !local.is_overflow()
+            && let Some(packed) = Local::pack_common(name, local.common_type())
+        {
+            local.name_and_ty = packed;
+            return;
+        }
+        self.set_local_name_slow(id, name);
+    }
+
+    #[cold]
+    fn set_local_name_slow(&mut self, id: LocalId, name: Option<Symbol>) {
+        if self.locals[id as usize].is_overflow() {
+            self.extras
+                .as_mut()
+                .expect("overflow local without extras")
+                .local_overflow
+                .get_mut(&id)
+                .expect("missing overflow local")
+                .0 = name;
+            return;
+        }
+        let ty = self.locals[id as usize].common_type();
+        self.extras
+            .get_or_insert_with(Default::default)
+            .local_overflow
+            .insert(id, (name, ty));
+        self.locals[id as usize].name_and_ty = LOCAL_OVERFLOW;
     }
 
     /// Returns a local slot.
@@ -173,29 +675,73 @@ impl Function {
     }
 
     /// Returns the type of a local slot.
+    #[inline(always)]
     pub fn local_type(&self, id: LocalId) -> TypeId {
-        self.locals[id as usize].ty
+        let local = &self.locals[id as usize];
+        if !local.is_overflow() {
+            return local.common_type();
+        }
+        self.local_type_slow(id)
+    }
+
+    #[cold]
+    fn local_type_slow(&self, id: LocalId) -> TypeId {
+        self.extras
+            .as_ref()
+            .expect("overflow local without extras")
+            .local_overflow
+            .get(&id)
+            .expect("missing overflow local")
+            .1
     }
 
     /// Returns the name of a local slot.
+    #[inline(always)]
     pub fn local_name(&self, id: LocalId) -> Option<Symbol> {
-        self.locals[id as usize].name
+        let local = &self.locals[id as usize];
+        if !local.is_overflow() {
+            return local.common_name();
+        }
+        self.local_name_slow(id)
+    }
+
+    #[cold]
+    fn local_name_slow(&self, id: LocalId) -> Option<Symbol> {
+        self.extras
+            .as_ref()
+            .expect("overflow local without extras")
+            .local_overflow
+            .get(&id)
+            .expect("missing overflow local")
+            .0
+    }
+
+    /// Returns the entry block.
+    #[inline]
+    pub fn entry(&self) -> Option<BlockId> {
+        (self.entry != NO_ENTRY).then(|| BlockId::from_raw(self.entry))
+    }
+
+    /// Sets the entry block.
+    #[inline]
+    pub fn set_entry(&mut self, entry: Option<BlockId>) {
+        self.entry = entry.map_or(NO_ENTRY, BlockId::raw);
     }
 
     /// Adds a basic block with an optional name.
+    #[inline]
     pub fn add_block(&mut self, name: Option<Symbol>) -> BlockId {
-        let id = self.blocks.alloc(Block {
-            name,
-            name_is_slot: false,
-            insts: Vec::new(),
-        });
-        if let Some(name) = name {
-            self.block_names.insert(name, id);
+        let mut block = Block {
+            name_and_slot: 0,
+            order: BLOCK_ORDER_UNDEFINED,
+            insts: self.block_insts(),
+        };
+        block.set_name(name);
+        let id = self.blocks.alloc(block);
+        if self.entry == NO_ENTRY {
+            self.entry = id.raw();
         }
-        if self.entry.is_none() {
-            self.entry = Some(id);
-        }
-        self.block_order.push(id);
+        self.define_block(id);
         id
     }
 
@@ -203,60 +749,178 @@ impl Function {
     ///
     /// Forward branches are resolved by this placeholder and filled in when
     /// the label is parsed.
+    #[inline]
     pub fn block_or_insert(&mut self, name: Symbol) -> BlockId {
-        if let Some(&id) = self.block_names.get(&name) {
+        if let Some(id) = self.block_lookup(name) {
             return id;
         }
-        let id = self.blocks.alloc(Block {
-            name: Some(name),
-            name_is_slot: false,
-            insts: Vec::new(),
-        });
-        self.block_names.insert(name, id);
-        if self.entry.is_none() {
-            self.entry = Some(id);
+        let mut block = Block {
+            name_and_slot: 0,
+            order: BLOCK_ORDER_UNDEFINED,
+            insts: self.block_insts(),
+        };
+        block.set_name(Some(name));
+        let id = self.blocks.alloc(block);
+        if self.entry == NO_ENTRY {
+            self.entry = id.raw();
         }
         id
     }
 
     /// Records that a block was defined in the function body.
     pub fn mark_block_defined(&mut self, id: BlockId) {
-        if !self.block_order.contains(&id) {
-            self.block_order.push(id);
-        }
+        self.define_block(id);
     }
 
-    /// Returns the blocks in source/definition order.
-    pub fn block_order(&self) -> &[BlockId] {
-        &self.block_order
+    fn define_block(&mut self, id: BlockId) {
+        if self.blocks[id].is_defined() {
+            return;
+        }
+        let order = self.defined_blocks;
+        self.blocks[id].order = order;
+        if !self.blocks_reordered && id.index() != order as usize {
+            self.blocks_reordered = true;
+            let mut ids: Vec<BlockId> = self
+                .blocks
+                .iter()
+                .filter(|(_, block)| block.is_defined())
+                .map(|(id, _)| id)
+                .collect();
+            ids.sort_unstable_by_key(|id| self.blocks[*id].order);
+            self.extras.get_or_insert_with(Default::default).block_order = ids;
+        } else if self.blocks_reordered {
+            self.extras
+                .as_mut()
+                .expect("reordered blocks without extras")
+                .block_order
+                .push(id);
+        }
+        self.defined_blocks += 1;
+    }
+
+    /// Returns the definition-order position of a defined block.
+    pub fn block_position(&self, id: BlockId) -> Option<usize> {
+        if let Some(extras) = &self.extras
+            && self.blocks_reordered
+        {
+            return extras.block_order.iter().position(|block| *block == id);
+        }
+        (id.index() < self.defined_blocks as usize).then_some(id.index())
+    }
+
+    /// Returns a block by definition-order position.
+    pub fn block_at(&self, index: usize) -> Option<BlockId> {
+        if let Some(extras) = &self.extras
+            && self.blocks_reordered
+        {
+            return extras.block_order.get(index).copied();
+        }
+        (index < self.defined_blocks as usize).then(|| BlockId::from_raw(index as u32))
+    }
+
+    /// Returns true when a block was defined in the function body.
+    pub fn is_block_defined(&self, id: BlockId) -> bool {
+        self.blocks.try_get(id).is_some_and(Block::is_defined)
     }
 
     /// Iterates over blocks in definition order.
-    pub fn blocks_in_order(&self) -> impl Iterator<Item = (BlockId, &Block)> {
-        self.block_order
-            .iter()
-            .map(move |id| (*id, &self.blocks[*id]))
+    pub fn blocks_in_order(&self) -> BlocksInOrder<'_> {
+        BlocksInOrder {
+            function: self,
+            index: 0,
+        }
     }
 
     /// Looks up an existing block by name.
     pub fn block_named(&self, name: Symbol) -> Option<BlockId> {
-        self.block_names.get(&name).copied()
+        self.block_lookup(name)
     }
 
-    /// Sets a block name and keeps the name index in sync.
+    #[inline]
+    fn block_lookup(&self, name: Symbol) -> Option<BlockId> {
+        self.blocks
+            .iter()
+            .find(|(_, block)| block.name() == Some(name))
+            .map(|(id, _)| id)
+    }
+
+    /// Sets a block name.
     pub fn set_block_name(&mut self, id: BlockId, name: Symbol) {
-        if let Some(old) = self.blocks[id].name {
-            self.block_names.remove(&old);
-        }
-        self.blocks[id].name = Some(name);
-        self.block_names.insert(name, id);
+        self.blocks[id].set_name(Some(name));
     }
 
     /// Adds an instruction to a block and returns its handle.
+    #[inline]
     pub fn add_inst(&mut self, block: BlockId, instruction: Instruction) -> InstId {
         let id = self.insts.alloc(instruction);
+        self.inst_results.push(NO_RESULT);
         self.blocks[block].insts.push(id);
         id
+    }
+
+    /// Reserves room for instruction bodies and their result slots.
+    pub fn reserve_insts(&mut self, additional: usize) {
+        self.insts.reserve(additional);
+        self.inst_results.reserve(additional);
+    }
+
+    /// Returns the local slot defined by an instruction.
+    #[inline]
+    pub fn inst_result(&self, id: InstId) -> Option<LocalId> {
+        let raw = self.inst_results[id.index()];
+        if raw != NO_RESULT {
+            return Some(u32::from(raw));
+        }
+        self.inst_result_overflow(id)
+    }
+
+    /// Returns true when an instruction defines a local slot.
+    #[inline]
+    pub fn has_inst_result(&self, id: InstId) -> bool {
+        self.inst_results[id.index()] != NO_RESULT || self.inst_result_overflow(id).is_some()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn inst_result_overflow(&self, id: InstId) -> Option<LocalId> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.inst_result_overflow.get(&id))
+            .copied()
+    }
+
+    /// Sets the local slot defined by an instruction.
+    #[inline]
+    pub fn set_inst_result(&mut self, id: InstId, result: Option<LocalId>) {
+        let index = id.index();
+        let Some(result) = result else {
+            self.inst_results[index] = NO_RESULT;
+            self.clear_inst_result_overflow(id);
+            return;
+        };
+        if result < u32::from(NO_RESULT) {
+            self.inst_results[index] = result as u16;
+        } else {
+            self.inst_results[index] = NO_RESULT;
+            self.set_inst_result_overflow(id, result);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_inst_result_overflow(&mut self, id: InstId) {
+        if let Some(extras) = &mut self.extras {
+            extras.inst_result_overflow.remove(&id);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_inst_result_overflow(&mut self, id: InstId, result: LocalId) {
+        self.extras
+            .get_or_insert_with(Default::default)
+            .inst_result_overflow
+            .insert(id, result);
     }
 
     /// Returns the number of basic blocks.
@@ -271,6 +935,48 @@ mod tests {
     use crate::inst::InstKind;
 
     #[test]
+    fn rare_function_fields_allocate_lazily() {
+        let mut function = Function::new(Symbol::default(), 0);
+        assert!(function.extras.is_none());
+        function.set_align(Some(16));
+        assert_eq!(function.align(), Some(16));
+        assert!(function.extras.is_some());
+        function.set_align(None);
+        assert_eq!(function.align(), None);
+        assert!(function.extras.is_none());
+    }
+
+    #[test]
+    fn entry_block_can_be_set_explicitly() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let first = function.add_block(None);
+        let second = function.add_block(None);
+        assert_eq!(function.entry(), Some(first));
+        function.set_entry(Some(second));
+        assert_eq!(function.entry(), Some(second));
+        function.set_entry(None);
+        assert_eq!(function.entry(), None);
+    }
+    #[test]
+    fn instruction_results_use_compact_slots() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let entry = function.add_block(None);
+        let inst = function.add_inst(
+            entry,
+            Instruction {
+                kind: InstKind::Unreachable,
+            },
+        );
+        let local = function.add_local(None, 2, inst);
+        function.set_inst_result(inst, Some(local));
+        assert_eq!(function.inst_result(inst), Some(local));
+        let overflow = 100_000;
+        function.set_inst_result(inst, Some(overflow));
+        assert_eq!(function.inst_result(inst), Some(overflow));
+        function.set_inst_result(inst, None);
+        assert_eq!(function.inst_result(inst), None);
+    }
+    #[test]
     fn locals_and_blocks_are_stable() {
         let mut function = Function::new(Symbol::default(), 0);
         let param = function.add_param(None, 1, Vec::new());
@@ -279,78 +985,210 @@ mod tests {
         let inst = function.add_inst(
             entry,
             Instruction {
-                result: None,
                 kind: InstKind::Unreachable,
             },
         );
         let local = function.add_local(None, 2, inst);
+        function.set_inst_result(inst, Some(local));
+        assert_eq!(function.inst_result(inst), Some(local));
         assert_eq!(function.local_type(local), 2);
         assert_eq!(function.block_count(), 1);
+        assert_eq!(core::mem::size_of::<Local>(), 8);
+        assert_eq!(core::mem::size_of::<Block>(), 32);
+        assert_eq!(core::mem::size_of::<Function>(), 160);
+    }
+
+    #[test]
+    fn invalid_local_type_stays_inline() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let local = function.reserve_local(Some(Symbol::from_raw(7)), INVALID_TYPE);
+        assert_eq!(function.local_type(local), INVALID_TYPE);
+        assert_eq!(function.local_name(local), Some(Symbol::from_raw(7)));
+        assert!(function.extras.is_none());
+    }
+
+    #[test]
+    fn local_overflow_preserves_name_and_type() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let name = Symbol::from_raw((1 << 20) + 7);
+        let ty = 5000;
+        let local = function.reserve_local(Some(name), ty);
+        assert_eq!(function.local_name(local), Some(name));
+        assert_eq!(function.local_type(local), ty);
+        function.set_local_type(local, 9);
+        assert_eq!(function.local_type(local), 9);
+        assert_eq!(function.local_name(local), Some(name));
+        function.set_local_name(local, None);
+        assert_eq!(function.local_name(local), None);
+        assert_eq!(function.local_type(local), 9);
+    }
+
+    #[test]
+    fn block_order_falls_back_when_arena_order_differs() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let first = function.add_block(Some(Symbol::from_raw(1)));
+        let later = function.block_or_insert(Symbol::from_raw(3));
+        let middle = function.add_block(Some(Symbol::from_raw(2)));
+        function.mark_block_defined(later);
+        let order: Vec<_> = function.blocks_in_order().map(|(id, _)| id).collect();
+        assert_eq!(order, vec![first, middle, later]);
+        assert_eq!(function.block_position(later), Some(2));
+        assert_eq!(function.block_at(2), Some(later));
+        assert!(function.is_block_defined(later));
+    }
+    #[test]
+    fn block_order_uses_arena_order_without_forward_labels() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let first = function.add_block(Some(Symbol::from_raw(1)));
+        let second = function.add_block(Some(Symbol::from_raw(2)));
+        let order: Vec<_> = function.blocks_in_order().map(|(id, _)| id).collect();
+        assert_eq!(order, vec![first, second]);
+        assert_eq!(function.block_position(second), Some(1));
+        assert_eq!(function.block_at(1), Some(second));
+    }
+    #[test]
+    fn block_name_slot_shares_one_word() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let block = function.add_block(Some(Symbol::from_raw(7)));
+        assert_eq!(function.blocks[block].name(), Some(Symbol::from_raw(7)));
+        assert!(!function.blocks[block].name_is_slot());
+        function.blocks[block].set_name_is_slot(true);
+        assert_eq!(function.blocks[block].name(), Some(Symbol::from_raw(7)));
+        assert!(function.blocks[block].name_is_slot());
+        function.blocks[block].set_name(Some(Symbol::from_raw(9)));
+        assert!(function.blocks[block].name_is_slot());
+        assert_eq!(function.blocks[block].name(), Some(Symbol::from_raw(9)));
+    }
+    #[test]
+    fn block_lookup_scans_current_names() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let first = function.add_block(Some(Symbol::from_raw(1)));
+        let second = function.add_block(Some(Symbol::from_raw(2)));
+        assert_eq!(function.block_named(Symbol::from_raw(1)), Some(first));
+        assert_eq!(function.block_named(Symbol::from_raw(2)), Some(second));
+        function.set_block_name(first, Symbol::from_raw(3));
+        assert_eq!(function.block_named(Symbol::from_raw(1)), None);
+        assert_eq!(function.block_named(Symbol::from_raw(3)), Some(first));
+    }
+
+    #[test]
+    fn parameters_share_local_slots() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let attrs = Arc::new(vec![Attribute("align 8".to_string())]);
+        let param = function.add_param(Some(Symbol::from_raw(5)), 3, Arc::clone(&attrs));
+        assert_eq!(param, 0);
+        assert_eq!(function.param_count(), 1);
+        assert_eq!(function.local_name(param), Some(Symbol::from_raw(5)));
+        assert_eq!(function.local_type(param), 3);
+        assert_eq!(function.param_attrs(0), attrs.as_slice());
+        assert!(Arc::ptr_eq(
+            function.param_attrs_arc(0).expect("param attrs"),
+            &attrs
+        ));
+        function.set_param_attrs(0, empty_attributes());
+        assert!(function.param_attrs(0).is_empty());
+        assert!(function.param_attrs_arc(0).is_none());
+    }
+
+    #[test]
+    fn local_slots_keep_name_def_and_param() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let name = Symbol::from_raw(7);
+        let param = function.add_param(Some(name), 1, Vec::new());
+        assert_eq!(function.local_name(param), Some(name));
+        assert!(function.local(param).is_param());
+        assert_eq!(function.local(param).def(), None);
+
+        let entry = function.add_block(None);
+        let inst = function.add_inst(
+            entry,
+            Instruction {
+                kind: InstKind::Unreachable,
+            },
+        );
+        let local = function.add_local(None, 2, inst);
+        assert_eq!(function.inst_result(inst), None);
+        assert_eq!(function.local_name(local), None);
+        assert!(!function.local(local).is_param());
+        assert_eq!(function.local(local).def(), Some(inst));
+
+        function.set_local_name(local, Some(name));
+        assert_eq!(function.local_name(local), Some(name));
     }
 }
 
-/// Returns the textual spelling of a calling convention, or `None` for `ccc`.
-pub fn calling_conv_name(id: u32) -> Option<&'static str> {
-    Some(match id {
-        0 => return None,
-        8 => "fastcc",
-        9 => "coldcc",
-        10 => "ghccc",
-        13 => "anyregcc",
-        14 => "preserve_mostcc",
-        15 => "preserve_allcc",
-        16 => "swiftcc",
-        17 => "cxx_fast_tlscc",
-        18 => "tailcc",
-        19 => "cfguard_checkcc",
-        20 => "swifttailcc",
-        21 => "preserve_nonecc",
-        64 => "x86_stdcallcc",
-        65 => "x86_fastcallcc",
-        66 => "arm_apcscc",
-        67 => "arm_aapcscc",
-        68 => "arm_aapcs_vfpcc",
-        69 => "msp430_intrcc",
-        70 => "x86_thiscallcc",
-        71 => "ptx_kernel",
-        72 => "ptx_device",
-        75 => "spir_func",
-        76 => "spir_kernel",
-        77 => "intel_ocl_bicc",
-        78 => "x86_64_sysvcc",
-        79 => "win64cc",
-        80 => "x86_vectorcallcc",
-        81 => "hhvmcc",
-        82 => "hhvm_ccc",
-        83 => "x86_intrcc",
-        84 => "avr_intrcc",
-        85 => "avr_signalcc",
-        87 => "amdgpu_vs",
-        88 => "amdgpu_gs",
-        89 => "amdgpu_ps",
-        90 => "amdgpu_cs",
-        91 => "amdgpu_kernel",
-        92 => "x86_regcallcc",
-        93 => "amdgpu_hs",
-        94 => "msp430_builtin",
-        95 => "amdgpu_ls",
-        96 => "amdgpu_es",
-        97 => "aarch64_vector_pcs",
-        98 => "aarch64_sve_vector_pcs",
-        99 => "wasm_emscripten_invoke",
-        100 => "amdgpu_gfx",
-        102 => "aarch64_sme_preservemost_from_x0",
-        103 => "aarch64_sme_preservemost_from_x2",
-        104 => "amdgpu_cs_chain",
-        105 => "amdgpu_cs_chain_preserve",
-        106 => "m68k_rtdcc",
-        107 => "graalcc",
-        110 => "riscv_vector_cc",
-        _ => return None,
-    })
+macro_rules! calling_convs {
+    ($(($id:literal, $name:literal)),* $(,)?) => {
+        /// Returns the textual spelling of a calling convention, or `None` for `ccc`.
+        pub fn calling_conv_name(id: u32) -> Option<&'static str> {
+            match id {
+                $( $id => Some($name), )*
+                _ => None,
+            }
+        }
+
+        /// Parses a textual calling convention name.
+        pub fn parse_calling_conv(name: &str) -> Option<u32> {
+            match name {
+                $( $name => Some($id), )*
+                _ => None,
+            }
+        }
+    };
 }
 
-/// Parses a textual calling convention name.
-pub fn parse_calling_conv(name: &str) -> Option<u32> {
-    (0..=110).find(|id| calling_conv_name(*id) == Some(name))
+calling_convs! {
+    (8, "fastcc"),
+    (9, "coldcc"),
+    (10, "ghccc"),
+    (13, "anyregcc"),
+    (14, "preserve_mostcc"),
+    (15, "preserve_allcc"),
+    (16, "swiftcc"),
+    (17, "cxx_fast_tlscc"),
+    (18, "tailcc"),
+    (19, "cfguard_checkcc"),
+    (20, "swifttailcc"),
+    (21, "preserve_nonecc"),
+    (64, "x86_stdcallcc"),
+    (65, "x86_fastcallcc"),
+    (66, "arm_apcscc"),
+    (67, "arm_aapcscc"),
+    (68, "arm_aapcs_vfpcc"),
+    (69, "msp430_intrcc"),
+    (70, "x86_thiscallcc"),
+    (71, "ptx_kernel"),
+    (72, "ptx_device"),
+    (75, "spir_func"),
+    (76, "spir_kernel"),
+    (77, "intel_ocl_bicc"),
+    (78, "x86_64_sysvcc"),
+    (79, "win64cc"),
+    (80, "x86_vectorcallcc"),
+    (81, "hhvmcc"),
+    (82, "hhvm_ccc"),
+    (83, "x86_intrcc"),
+    (84, "avr_intrcc"),
+    (85, "avr_signalcc"),
+    (87, "amdgpu_vs"),
+    (88, "amdgpu_gs"),
+    (89, "amdgpu_ps"),
+    (90, "amdgpu_cs"),
+    (91, "amdgpu_kernel"),
+    (92, "x86_regcallcc"),
+    (93, "amdgpu_hs"),
+    (94, "msp430_builtin"),
+    (95, "amdgpu_ls"),
+    (96, "amdgpu_es"),
+    (97, "aarch64_vector_pcs"),
+    (98, "aarch64_sve_vector_pcs"),
+    (99, "wasm_emscripten_invoke"),
+    (100, "amdgpu_gfx"),
+    (102, "aarch64_sme_preservemost_from_x0"),
+    (103, "aarch64_sme_preservemost_from_x2"),
+    (104, "amdgpu_cs_chain"),
+    (105, "amdgpu_cs_chain_preserve"),
+    (106, "m68k_rtdcc"),
+    (107, "graalcc"),
+    (110, "riscv_vector_cc"),
 }
