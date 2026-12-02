@@ -1,6 +1,6 @@
 //! LLVM bitcode reader for the Track B IR subset.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -238,6 +238,7 @@ pub fn read_bitcode_with_release(
         defined_functions: Vec::with_capacity((bytes.len() / 512).clamp(4, 1 << 20)),
         next_body: 0,
         attr_groups: FastHashMap::default(),
+        attr_group_texts: HashMap::default(),
         attr_lists: Vec::new(),
         attr_budget: bytes.len().saturating_mul(8).saturating_add(4096),
         metadata_budget: bytes.len().saturating_mul(8).saturating_add(4096),
@@ -269,6 +270,8 @@ pub fn read_bitcode_with_release(
     Ok(reader.module)
 }
 
+type AttributeList = Arc<Vec<(u32, Arc<Vec<Attribute>>)>>;
+
 struct Reader {
     module: Module,
     strtab: Vec<u8>,
@@ -284,7 +287,10 @@ struct Reader {
     defined_functions: Vec<FuncId>,
     next_body: usize,
     attr_groups: FastHashMap<u64, (u32, Arc<Vec<Attribute>>)>,
-    attr_lists: Vec<Arc<Vec<(u32, Arc<Vec<Attribute>>)>>>,
+    /// Attribute text comes from untrusted bitcode. RandomState prevents an
+    /// input from choosing colliding bodies for every group.
+    attr_group_texts: HashMap<String, u32>,
+    attr_lists: Vec<AttributeList>,
     attr_budget: usize,
     metadata_budget: usize,
     operand_bundle_tags: Vec<String>,
@@ -304,14 +310,14 @@ impl Reader {
         // so AArch64 memory-target upgrades are decoded correctly.
         if self.module.target_triple.is_none() {
             for item in &block.items {
-                if let Item::Record(record) = item {
-                    if record.code == MODULE_TRIPLE {
-                        self.module.target_triple =
-                            Some(bytes_to_utf8(&record.operands).ok_or_else(|| {
-                                Error::bitcode("target triple is not valid UTF-8")
-                            })?);
-                        break;
-                    }
+                if let Item::Record(record) = item
+                    && record.code == MODULE_TRIPLE
+                {
+                    self.module.target_triple = Some(
+                        bytes_to_utf8(&record.operands)
+                            .ok_or_else(|| Error::bitcode("target triple is not valid UTF-8"))?,
+                    );
+                    break;
                 }
             }
         }
@@ -452,21 +458,17 @@ impl Reader {
             .map(|attr| attr.0.trim())
             .collect::<Vec<_>>()
             .join(" ");
-        if let Some((group, _)) = self
-            .module
-            .attr_groups
-            .iter()
-            .find(|(_, existing)| *existing == text)
-        {
+        if let Some(group) = self.attr_group_texts.get(&text) {
             return Ok(*group);
         }
-        let group = u32::try_from(self.module.attr_groups.len())
+        let group = u32::try_from(self.module.attr_groups().len())
             .map_err(|_| Error::bitcode("too many attribute groups"))?;
-        self.module.attr_groups.push((group, text));
+        self.module.push_attr_group(group, text.clone());
+        self.attr_group_texts.insert(text, group);
         Ok(group)
     }
 
-    fn attribute_list(&self, id: u64) -> Result<Arc<Vec<(u32, Arc<Vec<Attribute>>)>>> {
+    fn attribute_list(&self, id: u64) -> Result<AttributeList> {
         if id == 0 {
             return Ok(Arc::new(Vec::new()));
         }
@@ -1895,11 +1897,7 @@ impl Reader {
         if let Some(symbol) = cache[index] {
             return symbol;
         }
-        let name = if block {
-            format!("\u{1}{slot}")
-        } else {
-            slot.to_string()
-        };
+        let name = format!("{}{slot}", llvm_rust_ir::LOCAL_SLOT_PREFIX);
         let symbol = self.module.intern(&name);
         cache[index] = Some(symbol);
         symbol
@@ -1922,6 +1920,7 @@ impl Reader {
                 let symbol = self.slot_symbol(slot, false);
                 let function = &mut self.module.functions[id];
                 function.set_local_name(index as u32, Some(symbol));
+                function.set_local_name_is_slot(index as u32, true);
                 slot = slot
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1951,6 +1950,7 @@ impl Reader {
                 if self.module.functions[id].local_name(local).is_none() {
                     let symbol = self.slot_symbol(slot, false);
                     self.module.functions[id].set_local_name(local, Some(symbol));
+                    self.module.functions[id].set_local_name_is_slot(local, true);
                     slot = slot
                         .checked_add(1)
                         .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1991,9 +1991,7 @@ impl Reader {
                             let symbol = self.intern_value_name(&record.operands[1..])?;
                             let function = &mut self.module.functions[state.id];
                             function.set_local_name(local, Some(symbol));
-                            if (local as usize) < function.param_count() {
-                                function.set_local_name(local, Some(symbol));
-                            }
+                            function.set_local_name_is_slot(local, false);
                         }
                     }
                 }
@@ -2691,7 +2689,8 @@ impl Reader {
                 } else {
                     Some(self.attribute_group(&call_attrs)?)
                 };
-                let mut arg_attrs = vec![Arc::new(Vec::new()); args.len()];
+                let empty_attrs = Arc::new(Vec::new());
+                let mut arg_attrs = vec![empty_attrs; args.len()];
                 for (index, attrs) in arg_attr_entries {
                     let slot = index
                         .checked_sub(1)
@@ -2828,7 +2827,8 @@ impl Reader {
                 } else {
                     Some(self.attribute_group(&call_attrs)?)
                 };
-                let mut arg_attrs = vec![Arc::new(Vec::new()); args.len()];
+                let empty_attrs = Arc::new(Vec::new());
+                let mut arg_attrs = vec![empty_attrs; args.len()];
                 for (index, attrs) in arg_attr_entries {
                     let slot = index
                         .checked_sub(1)
@@ -2945,7 +2945,8 @@ impl Reader {
                 } else {
                     Some(self.attribute_group(&call_attrs)?)
                 };
-                let mut arg_attrs = vec![Arc::new(Vec::new()); args.len()];
+                let empty_attrs = Arc::new(Vec::new());
+                let mut arg_attrs = vec![empty_attrs; args.len()];
                 for (index, attrs) in arg_attr_entries {
                     let slot = index
                         .checked_sub(1)
@@ -3711,6 +3712,31 @@ fn decode_cast_op(code: u64) -> Option<CastOp> {
     })
 }
 
+fn read_vbr6(bytes: &[u8], bit: &mut usize) -> Result<u64> {
+    let mut value = 0u64;
+    let mut shift = 0;
+    loop {
+        if *bit + 6 > bytes.len() * 8 {
+            return Err(Error::bitcode("truncated VBR value"));
+        }
+        let mut chunk = 0u64;
+        for index in 0..6 {
+            let byte = bytes[*bit / 8];
+            let bit_value = (byte >> (*bit % 8)) & 1;
+            chunk |= u64::from(bit_value) << index;
+            *bit += 1;
+        }
+        if shift >= 64 {
+            return Err(Error::bitcode("VBR value is too large"));
+        }
+        value |= (chunk & 0x1f) << shift;
+        if chunk & 0x20 == 0 {
+            return Ok(value);
+        }
+        shift += 5;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3735,6 +3761,7 @@ mod tests {
             defined_functions: Vec::new(),
             next_body: 0,
             attr_groups,
+            attr_group_texts: HashMap::default(),
             attr_lists: Vec::new(),
             attr_budget: 4096,
             metadata_budget: 4096,
@@ -3879,6 +3906,20 @@ mod tests {
             reader.attr_groups[&1].1.as_ref(),
             &[attr("memory(inaccessiblemem: read)")]
         );
+    }
+
+    #[test]
+    fn identical_decoded_groups_share_one_printed_group() {
+        let mut reader = test_reader(vec![
+            (1, u32::MAX, vec![attr("nounwind")]),
+            (2, u32::MAX, vec![attr("nounwind")]),
+        ]);
+        let first = Arc::clone(&reader.attr_groups[&1].1);
+        let second = Arc::clone(&reader.attr_groups[&2].1);
+        let first_group = reader.attribute_group(&first).expect("first group");
+        let second_group = reader.attribute_group(&second).expect("second group");
+        assert_eq!(first_group, second_group);
+        assert_eq!(reader.module.attr_groups().len(), 1);
     }
 
     #[test]
@@ -4225,30 +4266,5 @@ mod tests {
             .expect("decode");
         assert!(calls > 0);
         assert_eq!(decoded.functions.len(), 1);
-    }
-}
-
-fn read_vbr6(bytes: &[u8], bit: &mut usize) -> Result<u64> {
-    let mut value = 0u64;
-    let mut shift = 0;
-    loop {
-        if *bit + 6 > bytes.len() * 8 {
-            return Err(Error::bitcode("truncated VBR value"));
-        }
-        let mut chunk = 0u64;
-        for index in 0..6 {
-            let byte = bytes[*bit / 8];
-            let bit_value = (byte >> (*bit % 8)) & 1;
-            chunk |= u64::from(bit_value) << index;
-            *bit += 1;
-        }
-        if shift >= 64 {
-            return Err(Error::bitcode("VBR value is too large"));
-        }
-        value |= (chunk & 0x1f) << shift;
-        if chunk & 0x20 == 0 {
-            return Ok(value);
-        }
-        shift += 5;
     }
 }

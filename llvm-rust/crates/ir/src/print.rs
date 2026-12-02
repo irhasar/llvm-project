@@ -1,12 +1,13 @@
 //! Deterministic textual LLVM IR printer.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use llvm_rust_support::{FastHashMap, FastHashSet};
 use std::sync::Arc;
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
-use crate::function::{BlockId, FuncId, Function, LocalId};
+use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, InsertValueData, InstKind,
     Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
@@ -172,21 +173,29 @@ fn print_module_into(
 
     let mut group_map = FastHashMap::default();
     let mut inline_groups: FastHashMap<FuncId, u32> = FastHashMap::default();
-    let mut group_texts: Vec<String> = Vec::with_capacity(module.attr_groups.len());
-    for (index, (raw, text)) in module.attr_groups.iter().enumerate() {
+    let groups = module.attr_groups();
+    let mut group_texts: Vec<String> = Vec::with_capacity(groups.len());
+    // Attribute text comes from untrusted IR. RandomState prevents an input
+    // from choosing colliding bodies for every group.
+    let mut group_positions: HashMap<String, u32> = HashMap::with_capacity(groups.len());
+    for (index, (raw, text)) in groups.iter().enumerate() {
         group_map.insert(*raw, index as u32);
-        group_texts.push(group_body_text(text));
+        let text = group_body_text(text);
+        group_positions.entry(text.clone()).or_insert(index as u32);
+        group_texts.push(text);
     }
     for id in module.ordered_functions() {
         let function = &module.functions[id];
         if function.attr_group().is_none() {
             let text = inline_group_text(function);
             if !text.is_empty() {
-                let group = match group_texts.iter().position(|existing| *existing == text) {
-                    Some(position) => position as u32,
+                let group = match group_positions.get(&text) {
+                    Some(group) => *group,
                     None => {
+                        let group = group_texts.len() as u32;
+                        group_positions.insert(text.clone(), group);
                         group_texts.push(text);
-                        (group_texts.len() - 1) as u32
+                        group
                     }
                 };
                 inline_groups.insert(id, group);
@@ -202,7 +211,7 @@ fn print_module_into(
             out.push('\n');
         }
         first_function = false;
-        if let Some(text) = function_attr_text(module, function) {
+        if let Some(text) = function_attr_text(module, function, &group_map) {
             let _ = writeln!(out, "; Function Attrs: {text}");
         }
         print_function(
@@ -275,7 +284,7 @@ fn print_metadata(
                     out.push('!');
                     write_u64(out, u64::from(*number));
                 }
-                None => write_metadata_inline(module, *id, &ids, out),
+                None => write_metadata_inline(module, *id, ids, out),
             }
         }
         out.push_str("}\n");
@@ -293,7 +302,7 @@ fn print_metadata(
                 if *distinct {
                     out.push_str("distinct ");
                 }
-                write_metadata_node(module, *id, &ids, out);
+                write_metadata_node(module, *id, ids, out);
             }
             Metadata::String(text) => {
                 out.push('!');
@@ -426,10 +435,14 @@ fn parse_group_ref(text: &str) -> Option<u32> {
     text.trim().strip_prefix('#')?.parse().ok()
 }
 
-fn function_attr_text(module: &Module, function: &Function) -> Option<String> {
+fn function_attr_text(
+    module: &Module,
+    function: &Function,
+    group_map: &FastHashMap<u32, u32>,
+) -> Option<String> {
     if let Some(group) = function.attr_group() {
-        let (_, text) = module.attr_groups.iter().find(|(id, _)| *id == group)?;
-        return Some(text.clone());
+        let index = *group_map.get(&group)? as usize;
+        return Some(module.attr_groups()[index].1.clone());
     }
     let text = inline_group_text(function);
     let has_group = function
@@ -442,8 +455,8 @@ fn function_attr_text(module: &Module, function: &Function) -> Option<String> {
     let mut parts = Vec::new();
     for attr in function.attrs.iter() {
         if let Some(group) = parse_group_ref(&attr.0) {
-            let (_, text) = module.attr_groups.iter().find(|(id, _)| *id == group)?;
-            parts.push(text.clone());
+            let index = *group_map.get(&group)? as usize;
+            parts.push(module.attr_groups()[index].1.clone());
         } else if is_group_attribute(&attr.0) {
             parts.push(attr.0.trim().to_string());
         }
@@ -885,9 +898,9 @@ fn print_function(
             out.push(' ');
             out.push_str(&attr.0);
         }
-        if let Some(name) = function.local_name(index as u32) {
+        if function.local_name(index as u32).is_some() {
             out.push_str(" %");
-            let _ = write_name(out, module.name(name));
+            write_local_name(out, module, function, index as u32);
         }
     }
     if varargs {
@@ -964,7 +977,7 @@ fn print_function(
     }
     out.push_str(" {\n");
     let predecessors = block_predecessors(function);
-    let block_positions = block_slot_numbers(module, function);
+    let block_positions = block_slot_numbers(function);
     for (index, (block_id, block)) in function.blocks_in_order().enumerate() {
         if index > 0 {
             out.push('\n');
@@ -1006,12 +1019,8 @@ fn print_function(
             out.push_str("  ");
             let inst = &function.insts[inst_id];
             if let Some(result) = function.inst_result(inst_id) {
-                let name = function
-                    .local_name(result)
-                    .map(|name| module.name(name))
-                    .unwrap_or("0");
                 out.push('%');
-                let _ = write_name(out, name);
+                write_local_name(out, module, function, result);
                 out.push_str(" = ");
             }
             write_instruction(
@@ -1019,7 +1028,6 @@ fn print_function(
                 function,
                 inst,
                 function.inst_result(inst_id),
-                block_id,
                 &block_positions,
                 metadata_ids,
                 out,
@@ -1030,14 +1038,30 @@ fn print_function(
     out.push_str("}\n");
 }
 
-fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>> {
+fn write_local_name(out: &mut String, module: &Module, function: &Function, id: LocalId) {
+    let Some(name) = function.local_name(id) else {
+        out.push('0');
+        return;
+    };
+    let text = module.name(name);
+    if function.local_name_is_slot(id) {
+        let _ = write_name(out, text.strip_prefix(LOCAL_SLOT_PREFIX).unwrap_or(text));
+    } else if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        out.push('"');
+        out.push_str(text);
+        out.push('"');
+    } else {
+        let _ = write_name(out, text);
+    }
+}
+
+fn block_slot_numbers(function: &Function) -> Vec<Option<usize>> {
     let mut slots = vec![None; function.blocks.len()];
     let mut next = 0;
-    let unnamed = |name: Option<llvm_rust_support::Symbol>| {
-        name.is_none_or(|name| module.name(name).bytes().all(|byte| byte.is_ascii_digit()))
-    };
+    let unnamed =
+        |id: LocalId| function.local_name(id).is_none() || function.local_name_is_slot(id);
     for index in 0..function.param_count() {
-        if unnamed(function.local_name(index as u32)) {
+        if unnamed(index as u32) {
             next += 1;
         }
     }
@@ -1048,7 +1072,7 @@ fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>
         }
         for inst_id in &block.insts {
             if let Some(result) = function.inst_result(*inst_id)
-                && unnamed(function.local_name(result))
+                && unnamed(result)
             {
                 next += 1;
             }
@@ -1154,11 +1178,10 @@ fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
                     }
                 }
                 InstKind::CatchRet { successor, .. } => add(*successor),
-                InstKind::CleanupRet { unwind_dest, .. } => {
-                    if let Some(dest) = unwind_dest {
-                        add(*dest);
-                    }
-                }
+                InstKind::CleanupRet {
+                    unwind_dest: Some(dest),
+                    ..
+                } => add(*dest),
                 _ => {}
             }
         }
@@ -1174,7 +1197,6 @@ fn write_instruction(
     function: &Function,
     inst: &Instruction,
     result: Option<LocalId>,
-    _block: BlockId,
     positions: &[Option<usize>],
     metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
@@ -1931,12 +1953,8 @@ fn write_callee(
             write_global_name(out, module, id);
         }
         OperandKind::Local(id) => {
-            let name = function
-                .local_name(id)
-                .map(|name| module.name(name))
-                .unwrap_or("0");
             out.push('%');
-            let _ = write_name(out, name);
+            write_local_name(out, module, function, id);
         }
         OperandKind::Const(id) => write_constant(module, id, out),
         OperandKind::Metadata(id) => write_metadata_operand(module, id, metadata_ids, out),
@@ -2027,12 +2045,8 @@ fn write_value(
 ) {
     match operand.kind() {
         OperandKind::Local(id) => {
-            let name = function
-                .local_name(id)
-                .map(|name| module.name(name))
-                .unwrap_or("0");
             out.push('%');
-            let _ = write_name(out, name);
+            write_local_name(out, module, function, id);
         }
         OperandKind::Const(id) => write_constant(module, id, out),
         OperandKind::Global(id) => {
@@ -2114,7 +2128,7 @@ fn write_constant_cached(
             {
                 let positions = block_slot_cache
                     .entry(*function)
-                    .or_insert_with(|| block_slot_numbers(module, target));
+                    .or_insert_with(|| block_slot_numbers(target));
                 write_block_label(out, module, target, *block, positions);
             } else {
                 out.push_str("<invalid-block>");
@@ -2220,7 +2234,7 @@ fn write_const_expr(
                 indices,
             } = &**gep;
             out.push_str("getelementptr ");
-            write_gep_flags(u32::from(*flags), out);
+            write_gep_flags(*flags, out);
             if let Some((lower, upper)) = inrange {
                 out.push_str("inrange(");
                 write_i128(out, *lower);

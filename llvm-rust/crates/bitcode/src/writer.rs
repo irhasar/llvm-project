@@ -1663,9 +1663,7 @@ impl<'a> Writer<'a> {
             Type::Float(llvm_rust_ir::FloatKind::Float) => Ok(vec![bits & 0xffff_ffff]),
             Type::Float(llvm_rust_ir::FloatKind::Double) => Ok(vec![bits]),
             Type::Float(llvm_rust_ir::FloatKind::Fp128)
-            | Type::Float(llvm_rust_ir::FloatKind::PpcFp128) => {
-                Ok(vec![bits & 0xffff_ffff_ffff_ffff, 0])
-            }
+            | Type::Float(llvm_rust_ir::FloatKind::PpcFp128) => Ok(vec![bits, 0]),
             Type::Float(llvm_rust_ir::FloatKind::X86Fp80) => Ok(vec![bits]),
             _ => Err(Error::bitcode("float constant with a non-float type")),
         }
@@ -1768,11 +1766,12 @@ impl<'a> Writer<'a> {
     }
 
     fn write_function_vst(&mut self, function: &Function) -> Result<()> {
-        let has_names = (0..function.locals.len())
-            .any(|local| function.local_name(local as u32).is_some())
-            || function
-                .blocks_in_order()
-                .any(|(_, block)| block.name().is_some() && !block.name_is_slot());
+        let has_names = (0..function.locals.len()).any(|local| {
+            function.local_name(local as u32).is_some()
+                && !function.local_name_is_slot(local as u32)
+        }) || function
+            .blocks_in_order()
+            .any(|(_, block)| block.name().is_some() && !block.name_is_slot());
         if !has_names {
             return Ok(());
         }
@@ -1781,11 +1780,11 @@ impl<'a> Writer<'a> {
         let entry_abbrev = FIRST_APPLICATION_ABBREV;
         let bb_abbrev = FIRST_APPLICATION_ABBREV + 1;
         for (local_id, _local) in function.locals.iter().enumerate() {
+            if function.local_name_is_slot(local_id as u32) {
+                continue;
+            }
             if let Some(name) = function.local_name(local_id as u32) {
                 let name = self.module.name(name);
-                if is_unnamed_slot(name) {
-                    continue;
-                }
                 let value = self
                     .local_values
                     .get(local_id)
@@ -2601,10 +2600,6 @@ fn unnamed_addr_code(unnamed: bool, local: bool) -> u64 {
     }
 }
 
-fn is_unnamed_slot(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
-}
-
 fn parse_type_attribute(text: &str) -> Option<(&str, Option<&str>)> {
     let text = text.trim();
     for name in [
@@ -2618,10 +2613,10 @@ fn parse_type_attribute(text: &str) -> Option<(&str, Option<&str>)> {
         if text == name {
             return Some((name, None));
         }
-        if let Some(rest) = text.strip_prefix(name) {
-            if let Some(inner) = rest.strip_prefix('(').and_then(|v| v.strip_suffix(')')) {
-                return Some((name, Some(inner)));
-            }
+        if let Some(rest) = text.strip_prefix(name)
+            && let Some(inner) = rest.strip_prefix('(').and_then(|v| v.strip_suffix(')'))
+        {
+            return Some((name, Some(inner)));
         }
     }
     None

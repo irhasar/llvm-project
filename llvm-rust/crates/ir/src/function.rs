@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
+use llvm_rust_support::{Arena, FastHashMap, FastHashSet, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, Instruction};
 use crate::linkage::{Linkage, Visibility};
@@ -18,6 +18,11 @@ pub type BlockId = Idx<Block>;
 
 /// Index into [`Function::locals`].
 pub type LocalId = u32;
+
+/// Marks a local symbol as an unnamed numbered slot rather than a quoted name.
+///
+/// LLVM distinguishes `%0` from `%"0"`; both intern as the text `0` otherwise.
+pub const LOCAL_SLOT_PREFIX: char = '\u{1}';
 
 /// A parameter or instruction result.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +195,7 @@ impl Block {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FunctionExtras {
     local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
+    local_slots: FastHashSet<LocalId>,
     param_attrs: FastHashMap<LocalId, Arc<Vec<Attribute>>>,
     inst_result_overflow: FastHashMap<InstId, LocalId>,
     block_order: Vec<BlockId>,
@@ -207,7 +213,9 @@ impl FunctionExtras {
     #[inline]
     fn is_empty(&self) -> bool {
         self.local_overflow.is_empty()
+            && self.local_slots.is_empty()
             && self.param_attrs.is_empty()
+            && self.inst_result_overflow.is_empty()
             && self.block_order.is_empty()
             && self.align.is_none()
             && self.comdat.is_none()
@@ -695,6 +703,27 @@ impl Function {
             .1
     }
 
+    /// Returns true when a local is an unnamed numbered slot.
+    #[inline]
+    pub fn local_name_is_slot(&self, id: LocalId) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|extras| extras.local_slots.contains(&id))
+    }
+
+    /// Marks a local as an unnamed numbered slot, independently of its text.
+    #[inline]
+    pub fn set_local_name_is_slot(&mut self, id: LocalId, is_slot: bool) {
+        if is_slot {
+            self.extras_mut().local_slots.insert(id);
+            return;
+        }
+        if let Some(extras) = self.extras.as_mut() {
+            extras.local_slots.remove(&id);
+        }
+        self.drop_empty_extras();
+    }
+
     /// Returns the name of a local slot.
     #[inline(always)]
     pub fn local_name(&self, id: LocalId) -> Option<Symbol> {
@@ -976,6 +1005,25 @@ mod tests {
         function.set_inst_result(inst, None);
         assert_eq!(function.inst_result(inst), None);
     }
+    #[test]
+    fn clearing_a_slot_flag_keeps_overflow_result_mappings() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let entry = function.add_block(None);
+        let inst = function.add_inst(
+            entry,
+            Instruction {
+                kind: InstKind::Unreachable,
+            },
+        );
+        let overflow = u32::from(u16::MAX);
+        function.set_inst_result(inst, Some(overflow));
+        assert_eq!(function.inst_result(inst), Some(overflow));
+
+        function.set_local_name_is_slot(overflow, false);
+        assert_eq!(function.inst_result(inst), Some(overflow));
+        assert!(function.extras.is_some());
+    }
+
     #[test]
     fn locals_and_blocks_are_stable() {
         let mut function = Function::new(Symbol::default(), 0);

@@ -2596,7 +2596,10 @@ fn cyclic_metadata_keeps_shared_and_separate_nodes() {
 "#;
     let module = parse_module(source).expect("parse cyclic metadata");
     let roots = &module.named_metadata[0].1;
-    assert_eq!(roots[0], roots[2], "equivalent cyclic parents must merge");
+    assert_ne!(
+        roots[0], roots[2],
+        "self-referential nodes must stay separate"
+    );
     assert_ne!(roots[0], roots[1], "the middle root must stay separate");
 }
 
@@ -2622,6 +2625,50 @@ fn self_referential_metadata_keeps_its_identity() {
     );
     let printed = print_module(&module);
     assert!(printed.contains("distinct"), "{printed}");
+}
+
+#[test]
+fn self_referencing_tuple_with_operands_is_distinct() {
+    let source = r#"
+!named = !{!0}
+!0 = !{!0, i32 1}
+"#;
+    let module = parse_module(source).expect("parse self-referential tuple");
+    let root = module.named_metadata[0].1[0];
+    assert!(
+        matches!(module.metadata(root), Metadata::Node { distinct: true, .. }),
+        "any directly self-referential tuple must become distinct"
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!0 = distinct !{!0, i32 1}"), "{printed}");
+    let reparsed = parse_module(&printed).expect("reparse distinct tuple");
+    assert!(matches!(
+        reparsed.metadata(reparsed.named_metadata[0].1[0]),
+        Metadata::Node { distinct: true, .. }
+    ));
+}
+
+#[test]
+fn forward_phi_reference_does_not_consume_implicit_slot() {
+    let source = r#"
+declare i32 @g()
+
+define i32 @f(i1 %c) {
+entry:
+  br label %loop
+loop:
+  %0 = phi i32 [ 0, %entry ], [ %1, %loop ]
+  call i32 @g()
+  br label %loop
+}
+"#;
+    let module = parse_module(source).expect("parse forward phi reference");
+    assert!(verify_module(&module).is_ok());
+    let printed = print_module(&module);
+    assert!(printed.contains("%1 = call i32 @g()"), "{printed}");
+    let reparsed = parse_module(&printed).expect("reparse printed module");
+    assert!(verify_module(&reparsed).is_ok());
+    assert_eq!(printed, print_module(&reparsed));
 }
 
 #[test]
