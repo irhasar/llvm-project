@@ -91,9 +91,8 @@ Build only the Rust workspace and the specific C++ oracle tool needed.
 
 ## Measurement policy
 
-- Differential oracle preference: LLVM 23+ is authoritative. Use LLVM 19 only
-  for fixtures the newer oracle rejects, and never normalize away target-memory
-  spelling to make a comparison pass.
+- Differential oracle: LLVM 23+ only. Do not add an LLVM 19 fallback, and never
+  normalize away target-memory spelling to make a comparison pass.
 - Compare Rust against the same C++ LLVM revision and the same input corpus.
 - Record compile wall/user/sys, peak RSS, artifact size, and runtime.
 - Use `taskset -c 0`, warmup, and at least five runs; report median and min-max.
