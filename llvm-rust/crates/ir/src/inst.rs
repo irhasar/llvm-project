@@ -716,6 +716,14 @@ pub struct MetadataAttachment {
     pub node: MetadataId,
 }
 
+/// Appends an attachment, preserving repeated kinds on global objects.
+pub fn append_metadata_attachment(
+    attachments: &mut Vec<MetadataAttachment>,
+    attachment: MetadataAttachment,
+) {
+    attachments.push(attachment);
+}
+
 /// Inserts an attachment, replacing an earlier node for the same kind.
 pub fn set_metadata_attachment(
     attachments: &mut Vec<MetadataAttachment>,
@@ -731,7 +739,8 @@ pub fn set_metadata_attachment(
     }
 }
 
-/// Merges attachments with last-wins semantics for repeated kinds.
+/// Merges attachments with last-wins semantics for repeated kinds, matching
+/// `Instruction::setMetadata` in LLVM.
 pub fn merge_metadata_attachments(
     attachments: &mut Vec<MetadataAttachment>,
     new: impl IntoIterator<Item = MetadataAttachment>,

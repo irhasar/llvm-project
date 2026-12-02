@@ -3320,6 +3320,409 @@ define void @f() {
 }
 
 #[test]
+fn self_referential_tuple_stays_separate_from_forward_twin() {
+    let source = r#"
+!n = !{!1, !2, !3, !4}
+!1 = !{!4, !2}
+!2 = !{!3, !2}
+!3 = !{}
+!4 = !{}
+"#;
+    let module = parse_module(source).expect("parse self-referential metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_ne!(roots[0], roots[1], "self-referential tuple was merged");
+    assert_eq!(roots[2], roots[3], "identical empty tuples should share");
+    assert!(
+        matches!(
+            module.metadata(roots[1]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[1])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !2, !1, !1}"), "{printed}");
+}
+
+#[test]
+fn shared_cyclic_metadata_survives_earlier_substitution() {
+    let source = r#"
+!n = !{!0, !1, !2, !3}
+!0 = !{}
+!1 = !{!2, !3}
+!2 = !{}
+!3 = !{!2, !3}
+"#;
+    let module = parse_module(source).expect("parse shared cyclic metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[2], "empty tuples should share");
+    assert_eq!(
+        roots[1], roots[3],
+        "tuple should share across an earlier substitution"
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[1]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[1])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !1, !0, !1}"), "{printed}");
+    assert!(printed.contains("!1 = distinct !{!0, !1}"), "{printed}");
+}
+
+#[test]
+fn forward_wrappers_share_the_distinct_cycle() {
+    let source = r#"
+!n = !{!0, !1, !2}
+!0 = !{!2}
+!1 = !{!2}
+!2 = !{!2}
+"#;
+    let module = parse_module(source).expect("parse forward wrappers around a cycle");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(
+        roots[0], roots[1],
+        "identical forward wrappers should share"
+    );
+    assert_eq!(
+        roots[0], roots[2],
+        "the cycle should reuse the first wrapper"
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[0]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[0])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0, !0}"), "{printed}");
+    assert!(printed.contains("!0 = distinct !{!0}"), "{printed}");
+}
+
+#[test]
+fn late_substitution_does_not_merge_a_separate_wrapper() {
+    let source = r#"
+!n = !{!0, !1, !2, !3}
+!0 = !{}
+!1 = !{!0, !2}
+!2 = !{!3, !2}
+!3 = !{}
+"#;
+    let module = parse_module(source).expect("parse late metadata substitution");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[3], "late empty tuple should share");
+    assert_ne!(
+        roots[1], roots[2],
+        "wrapper must stay separate from the cycle"
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[1]),
+            Metadata::Node {
+                distinct: false,
+                ..
+            }
+        ),
+        "{:?}",
+        module.metadata(roots[1])
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[2]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[2])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !1, !2, !0}"), "{printed}");
+    assert!(printed.contains("!2 = distinct !{!0, !2}"), "{printed}");
+}
+
+#[test]
+fn shared_forward_tuples_are_identical_before_the_cycle() {
+    let source = r#"
+!n = !{!0, !1, !2, !3, !4}
+!0 = !{!4}
+!1 = !{!4}
+!2 = !{!1, !3}
+!3 = !{!0, !3}
+!4 = !{}
+"#;
+    let module = parse_module(source).expect("parse shared forward tuples around a cycle");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1], "forward twins should share");
+    assert_eq!(roots[2], roots[3], "cycle should reuse the wrapper");
+    assert!(
+        matches!(
+            module.metadata(roots[2]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[2])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0, !2, !2, !1}"), "{printed}");
+    assert!(printed.contains("!2 = distinct !{!0, !2}"), "{printed}");
+}
+
+#[test]
+fn out_of_order_traversal_keeps_separate_wrapper() {
+    let source = r#"
+!n = !{!3, !0, !1, !2, !4}
+!0 = !{!4}
+!1 = !{!0, !2}
+!2 = !{!3, !2}
+!3 = !{!4}
+!4 = !{}
+"#;
+    let module = parse_module(source).expect("parse out-of-order metadata roots");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1], "forward twins should share");
+    assert_ne!(
+        roots[2], roots[3],
+        "wrapper must stay separate from the cycle"
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[2]),
+            Metadata::Node {
+                distinct: false,
+                ..
+            }
+        ),
+        "{:?}",
+        module.metadata(roots[2])
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[3]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[3])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0, !2, !3, !1}"), "{printed}");
+    assert!(printed.contains("!3 = distinct !{!0, !3}"), "{printed}");
+}
+
+#[test]
+fn three_forward_twins_share_before_the_last_is_defined() {
+    let source = r#"
+!n = !{!4, !0, !1, !2, !3, !5}
+!0 = !{!5}
+!1 = !{!5}
+!2 = !{!0, !3}
+!3 = !{!1, !3}
+!4 = !{!5}
+!5 = !{}
+"#;
+    let module = parse_module(source).expect("parse three forward twins");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1], "first two twins should share");
+    assert_eq!(
+        roots[0], roots[2],
+        "the last twin should share the same node"
+    );
+    assert_eq!(roots[3], roots[4], "cycle should reuse the wrapper");
+    assert!(
+        matches!(
+            module.metadata(roots[3]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[3])
+    );
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!n = !{!0, !0, !0, !2, !2, !1}"),
+        "{printed}"
+    );
+    assert!(printed.contains("!2 = distinct !{!0, !2}"), "{printed}");
+}
+
+#[test]
+fn redirect_and_historical_group_agree_on_the_cycle_representative() {
+    let source = r#"
+!n = !{!1, !0, !2, !3, !4}
+!0 = !{!4}
+!1 = !{!4}
+!2 = !{!0, !3}
+!3 = !{!1, !3}
+!4 = !{}
+"#;
+    let module = parse_module(source).expect("parse redirect/group cycle");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1], "forward twins should share");
+    assert_eq!(roots[2], roots[3], "cycle should reuse the wrapper");
+    assert!(
+        matches!(
+            module.metadata(roots[2]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[2])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0, !2, !2, !1}"), "{printed}");
+    assert!(printed.contains("!2 = distinct !{!0, !2}"), "{printed}");
+}
+
+#[test]
+fn equal_definition_and_inline_orders_share_the_cycle() {
+    let source = r#"
+!0 = !{!{!6}}
+!1 = distinct !{}
+!2 = !{!6}
+!3 = !{!6}
+!4 = !{!2, !5}
+!5 = !{!3, !5}
+!6 = !{}
+!n = !{!0, !1, !2, !3, !4, !5, !6}
+"#;
+    let module = parse_module(source).expect("parse equal metadata orders");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[2], roots[3], "forward twins should share");
+    assert_eq!(roots[4], roots[5], "cyclic aliases should share");
+    assert!(
+        matches!(
+            module.metadata(roots[4]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[4])
+    );
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!n = !{!0, !3, !1, !1, !4, !4, !2}"),
+        "{printed}"
+    );
+    assert!(printed.contains("!4 = distinct !{!1, !4}"), "{printed}");
+}
+
+#[test]
+fn large_forward_metadata_group_parses() {
+    const N: usize = 1000;
+    let mut source = String::new();
+    for i in 0..N {
+        source.push_str(&format!("!{i} = !{{!{}}}\n", 2 * N));
+    }
+    for i in 0..N {
+        source.push_str(&format!("!{} = !{{!{i}, i32 {i}}}\n", N + i));
+    }
+    source.push_str(&format!("!{} = !{{}}\n", 2 * N));
+    source.push_str("!n = !{");
+    for i in 0..N {
+        if i != 0 {
+            source.push_str(", ");
+        }
+        source.push_str(&format!("!{}", N + i));
+    }
+    source.push_str("}\n");
+
+    let module = parse_module(&source).expect("parse large forward metadata group");
+    assert_eq!(module.named_metadata[0].1.len(), N);
+}
+
+#[test]
+fn repeated_global_and_function_attachments_are_preserved() {
+    let source = r#"
+@v = constant i8 0, !type !0, !type !1
+define void @f() !type !0 !type !1 {
+  ret void
+}
+declare !type !0 !type !1 void @g()
+!0 = !{i32 1}
+!1 = !{i32 2}
+"#;
+    let module = parse_module(source).expect("parse repeated attachments");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("@v = constant i8 0, !type !0, !type !1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("define void @f() !type !0 !type !1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("declare !type !0 !type !1 void @g()"),
+        "{printed}"
+    );
+    roundtrip(source);
+}
+
+#[test]
+fn duplicate_function_singleton_metadata_is_rejected() {
+    for kind in ["prof", "kcfi_type"] {
+        let source = format!(
+            r#"
+define void @f() !{kind} !0 !{kind} !1 {{
+  ret void
+}}
+!0 = !{{i32 1}}
+!1 = !{{i32 2}}
+"#
+        );
+        let module = parse_module(&source).expect("parse duplicate singleton attachment");
+        let errors = verify_module(&module).expect_err("duplicate singleton must fail");
+        assert!(
+            errors.iter().any(|error| format!("{error}")
+                .contains(&format!("function must have a single !{kind} attachment"))),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_type_metadata_on_function_stays_valid() {
+    let source = r#"
+define void @f() !type !0 !type !1 {
+  ret void
+}
+!0 = !{i32 1}
+!1 = !{i32 2}
+"#;
+    let module = parse_module(source).expect("parse repeated !type attachments");
+    verify_module(&module).expect("repeated !type attachments are allowed");
+}
+
+#[test]
+fn repeated_attribute_group_collapses_stale_keys() {
+    let source = r#"
+declare ptr @alloc(i64) #0
+attributes #0 = { allocsize(0) allocsize(1) }
+attributes #0 = { allocsize(0) }
+"#;
+    let module = parse_module(source).expect("parse repeated attribute group");
+    assert_eq!(module.attr_group_text(0), Some("allocsize(0)"));
+    verify_module(&module).expect("verify repeated attribute group");
+    roundtrip(source);
+}
+
+#[test]
+fn quoted_attribute_value_keeps_alignment_text() {
+    let source = r#"
+define void @f() #0 {
+  ret void
+}
+attributes #0 = { "custom"="keep align 16 here" }
+"#;
+    let module = parse_module(source).expect("parse quoted alignment text");
+    assert_eq!(
+        module.attr_group_text(0),
+        Some(r#""custom"="keep align 16 here""#)
+    );
+    roundtrip(source);
+}
+
+#[test]
 fn numbered_metadata_strings_are_uniqued() {
     let source = r#"
 !named = !{!0}
