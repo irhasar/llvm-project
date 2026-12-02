@@ -1,6 +1,7 @@
 //! LLVM bitcode writer for the Track B IR subset.
 
 use llvm_rust_ir::inst::alignment_value;
+use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
     FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred, InlineAsmData,
@@ -10,9 +11,10 @@ use llvm_rust_ir::{
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 use std::fs::File;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::attrs::{
-    PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, encode_attribute, expand_attributes,
+    PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, encode_attribute_into, expand_attributes,
     expand_function_attributes, function_attr_index,
 };
 use crate::bitstream::{AbbrevOp, BitWriter, FIRST_APPLICATION_ABBREV, Operands};
@@ -28,12 +30,17 @@ const TYPE_BLOCK: u32 = 17;
 const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
 const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
 const METADATA_BLOCK: u32 = 15;
+const METADATA_ATTACHMENT_BLOCK: u32 = 16;
+const METADATA_KIND_BLOCK: u32 = 22;
 const METADATA_STRING_OLD: u32 = 1;
 const METADATA_VALUE: u32 = 2;
 const METADATA_NODE: u32 = 3;
 const METADATA_NAME: u32 = 4;
 const METADATA_DISTINCT_NODE: u32 = 5;
 const METADATA_NAMED_NODE: u32 = 10;
+const METADATA_ATTACHMENT: u32 = 11;
+const METADATA_KIND: u32 = 6;
+const METADATA_GLOBAL_DECL_ATTACHMENT: u32 = 36;
 const STRTAB_BLOCK: u32 = 23;
 
 const DEFERRED_GLOBALS: u32 = 1;
@@ -241,6 +248,21 @@ fn intern_shared(
     offset
 }
 
+fn intern_shared_bytes(
+    strtab: &mut Vec<u8>,
+    offsets: &mut FastHashMap<Rc<str>, u32>,
+    text: Rc<str>,
+) -> u32 {
+    if let Some(offset) = offsets.get(&*text) {
+        return *offset;
+    }
+    let offset = strtab.len() as u32;
+    strtab.extend_from_slice(&llvm_rust_ir::encode_name_bytes(&text));
+    strtab.push(0);
+    offsets.insert(text, offset);
+    offset
+}
+
 fn intern_section(
     sections: &mut Vec<Rc<str>>,
     section_ids: &mut FastHashMap<Rc<str>, u32>,
@@ -324,6 +346,8 @@ struct Writer<'a> {
     type_ids: Vec<u32>,
     metadata_ids: Vec<u64>,
     metadata_order: Vec<MetadataId>,
+    metadata_kinds: Vec<String>,
+    metadata_kind_ids: FastHashMap<String, u32>,
     constants: Vec<ConstId>,
     const_ids: Vec<u32>,
     global_ids: Vec<GlobalId>,
@@ -335,6 +359,7 @@ struct Writer<'a> {
     base_local: u32,
     strtab: Vec<u8>,
     str_offsets: FastHashMap<Rc<str>, u32>,
+    partition_offsets: FastHashMap<Rc<str>, u32>,
     i32_one: Option<ConstId>,
     token_none: Option<ConstId>,
     sections: Vec<Rc<str>>,
@@ -348,10 +373,14 @@ struct Writer<'a> {
     function_aligns: FastHashMap<FuncId, u64>,
     group_attr_lists: FastHashMap<(u32, bool), (u32, Option<u64>)>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
-    paramattr_groups: Vec<(u32, Vec<Attribute>)>,
-    paramattr_group_ids: FastHashMap<(u32, Vec<Attribute>), u64>,
-    paramattr_lists: Vec<Vec<u64>>,
-    paramattr_list_ids: FastHashMap<Vec<u64>, u32>,
+    type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
+    encoded_attr_cache: std::cell::RefCell<FastHashMap<String, Vec<u64>>>,
+    attr_entries: Vec<(u32, Arc<Vec<Attribute>>)>,
+    attr_groups: Vec<u64>,
+    paramattr_groups: Vec<(u32, Arc<Vec<Attribute>>)>,
+    paramattr_group_ids: FastHashMap<(u32, Arc<Vec<Attribute>>), u64>,
+    paramattr_lists: Vec<Arc<[u64]>>,
+    paramattr_list_ids: FastHashMap<Arc<[u64]>, u32>,
     local_values: Vec<u32>,
     function_blockinfo_count: Option<usize>,
     llvm19_compat: bool,
@@ -436,6 +465,7 @@ impl<'a> Writer<'a> {
         });
         let mut strtab = Vec::new();
         let mut str_offsets = FastHashMap::default();
+        let mut partition_offsets = FastHashMap::default();
         for id in &used_comdats {
             if let Some(comdat) = module.comdat_at(*id) {
                 intern_shared(
@@ -499,6 +529,21 @@ impl<'a> Writer<'a> {
                 intern_section(&mut sections, &mut section_ids, Rc::clone(section));
             }
         }
+        for &id in &global_ids {
+            if let Some(partition) = &module.globals[id].partition {
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+            }
+        }
+        for &id in &alias_ids {
+            if let Some(partition) = &module.globals[id].partition {
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+            }
+        }
+        for &id in &ifunc_ids {
+            if let Some(partition) = &module.globals[id].partition {
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+            }
+        }
         let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
         let mut operand_bundle_tags = Vec::new();
         let mut operand_bundle_ids = FastHashMap::default();
@@ -538,12 +583,53 @@ impl<'a> Writer<'a> {
             .map(|(index, name)| (name.clone(), index as u64))
             .collect();
         let (metadata_ids, metadata_order) = enumerate_metadata_ids(module);
+        let mut metadata_kinds = Vec::new();
+        let mut metadata_kind_ids = FastHashMap::default();
+        for &id in &global_ids {
+            for attachment in module.globals[id].metadata() {
+                intern_metadata_kind(
+                    &attachment.kind,
+                    &mut metadata_kinds,
+                    &mut metadata_kind_ids,
+                );
+            }
+        }
+        for &id in &ifunc_ids {
+            for attachment in module.globals[id].metadata() {
+                intern_metadata_kind(
+                    &attachment.kind,
+                    &mut metadata_kinds,
+                    &mut metadata_kind_ids,
+                );
+            }
+        }
+        for &id in &function_ids {
+            let function = &module.functions[id];
+            for attachment in function.metadata() {
+                intern_metadata_kind(
+                    &attachment.kind,
+                    &mut metadata_kinds,
+                    &mut metadata_kind_ids,
+                );
+            }
+            for (_, inst) in function.insts.iter() {
+                for attachment in inst.metadata() {
+                    intern_metadata_kind(
+                        &attachment.kind,
+                        &mut metadata_kinds,
+                        &mut metadata_kind_ids,
+                    );
+                }
+            }
+        }
         Self {
             module,
             stream,
             type_ids,
             metadata_ids,
             metadata_order,
+            metadata_kinds,
+            metadata_kind_ids,
             constants,
             const_ids,
             global_ids,
@@ -555,6 +641,7 @@ impl<'a> Writer<'a> {
             base_local,
             strtab,
             str_offsets,
+            partition_offsets,
             i32_one,
             token_none,
             sections,
@@ -568,6 +655,10 @@ impl<'a> Writer<'a> {
             function_aligns: FastHashMap::default(),
             group_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
+            type_text_cache: std::cell::RefCell::new(FastHashMap::default()),
+            encoded_attr_cache: std::cell::RefCell::new(FastHashMap::default()),
+            attr_entries: Vec::new(),
+            attr_groups: Vec::new(),
             paramattr_groups: Vec::new(),
             paramattr_group_ids: FastHashMap::default(),
             paramattr_lists: Vec::new(),
@@ -623,6 +714,7 @@ impl<'a> Writer<'a> {
         self.write_functions()?;
         self.write_aliases()?;
         self.write_constants()?;
+        self.write_metadata_kinds();
         self.write_metadata()?;
         self.write_operand_bundle_tags();
         self.write_sync_scope_names();
@@ -849,6 +941,12 @@ impl<'a> Writer<'a> {
 
     fn write_attributes(&mut self) -> Result<()> {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let group_hint = functions.len().saturating_mul(4).min(262_144);
+        self.paramattr_groups.reserve(group_hint);
+        self.paramattr_group_ids.reserve(group_hint);
+        let list_hint = functions.len().min(262_144);
+        self.paramattr_lists.reserve(list_hint);
+        self.paramattr_list_ids.reserve(list_hint);
         for function_id in functions {
             if !self
                 .module
@@ -868,10 +966,16 @@ impl<'a> Writer<'a> {
         }
 
         self.stream.enter_subblock(PARAMATTR_GROUP_BLOCK, 3);
+        let mut encoded = Vec::with_capacity(16);
+        let mut operands = Vec::with_capacity(16);
         for (index, (attr_index, attrs)) in self.paramattr_groups.iter().enumerate() {
-            let mut operands = vec![(index + 1) as u64, *attr_index as u64];
-            for attr in attrs {
-                operands.extend(self.encode_attribute(attr)?);
+            operands.clear();
+            operands.push((index + 1) as u64);
+            operands.push(*attr_index as u64);
+            for attr in attrs.iter() {
+                encoded.clear();
+                self.push_attribute(attr, &mut encoded)?;
+                operands.extend_from_slice(&encoded);
             }
             self.stream
                 .emit_record(PARAMATTR_GRP_CODE_ENTRY as u32, &operands);
@@ -880,28 +984,70 @@ impl<'a> Writer<'a> {
 
         self.stream.enter_subblock(PARAMATTR_BLOCK, 3);
         for groups in &self.paramattr_lists {
-            self.stream.emit_record(PARAMATTR_CODE_ENTRY as u32, groups);
+            self.stream
+                .emit_record(PARAMATTR_CODE_ENTRY as u32, groups.as_ref());
         }
         self.stream.exit_block();
         Ok(())
     }
 
-    fn encode_attribute(&self, attr: &Attribute) -> Result<Vec<u64>> {
+    fn push_attribute(&self, attr: &Attribute, operands: &mut Vec<u64>) -> Result<()> {
+        let text = attr.0.trim();
+        let cacheable = text.len() <= 16;
+        if cacheable && let Some(cached) = self.encoded_attr_cache.borrow().get(text) {
+            operands.extend_from_slice(cached);
+            return Ok(());
+        }
+        let start = operands.len();
+        self.encode_attribute_uncached(attr, operands)?;
+        if cacheable {
+            let mut cache = self.encoded_attr_cache.borrow_mut();
+            if cache.len() < 1024 {
+                cache.insert(text.to_string(), operands[start..].to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_attribute_uncached(&self, attr: &Attribute, operands: &mut Vec<u64>) -> Result<()> {
         if let Some((name, ty_text)) = parse_type_attribute(&attr.0) {
             let code = type_attribute_code(name)?;
-            return match ty_text {
-                Some(text) => Ok(vec![6, code, self.resolve_type_text(text)? as u64]),
-                None => Ok(vec![5, code]),
-            };
+            match ty_text {
+                Some(text) => {
+                    operands.extend_from_slice(&[
+                        6,
+                        code,
+                        u64::from(self.resolve_type_text(text)?),
+                    ]);
+                }
+                None => operands.extend_from_slice(&[5, code]),
+            }
+            return Ok(());
         }
-        encode_attribute(attr)
+        encode_attribute_into(attr, operands)
     }
 
     fn resolve_type_text(&self, text: &str) -> Result<u32> {
         let needle = text.trim();
+        if let Some(id) = self.type_text_cache.borrow().get(needle) {
+            return Ok(*id);
+        }
         for (id, _) in self.module.types.iter() {
             if self.module.types.display(id).to_string() == needle {
-                return self.type_index(id);
+                let index = self.type_index(id)?;
+                self.type_text_cache
+                    .borrow_mut()
+                    .insert(needle.to_string(), index);
+                return Ok(index);
+            }
+            let mut canonical = String::new();
+            write_type(&mut canonical, &self.module.types, id);
+            if canonical == needle {
+                let index = self.type_index(id)?;
+                self.type_text_cache
+                    .borrow_mut()
+                    .insert(needle.to_string(), index);
+                return Ok(index);
             }
         }
         if !needle.contains('"') {
@@ -916,7 +1062,11 @@ impl<'a> Writer<'a> {
                     .filter(|ch| !ch.is_whitespace())
                     .collect();
                 if candidate == compact {
-                    return self.type_index(id);
+                    let index = self.type_index(id)?;
+                    self.type_text_cache
+                        .borrow_mut()
+                        .insert(needle.to_string(), index);
+                    return Ok(index);
                 }
             }
         }
@@ -925,26 +1075,27 @@ impl<'a> Writer<'a> {
         )))
     }
 
-    #[allow(unused_mut)]
-    fn add_attr_list(&mut self, mut entries: Vec<(u32, Vec<Attribute>)>) -> u32 {
+    fn add_attr_list(&mut self, entries: &mut Vec<(u32, Arc<Vec<Attribute>>)>) -> u32 {
         #[cfg(test)]
         if self.split_attr_slots {
             let mut split = Vec::new();
-            for (index, attrs) in entries {
+            for (index, attrs) in entries.drain(..) {
                 if index != function_attr_index() && attrs.len() > 1 {
-                    for attr in attrs {
-                        split.push((index, vec![attr]));
+                    for attr in attrs.iter() {
+                        split.push((index, Arc::new(vec![attr.clone()])));
                     }
                 } else {
                     split.push((index, attrs));
                 }
             }
-            entries = split;
+            *entries = split;
         }
-        let mut groups = Vec::new();
+        let mut groups = std::mem::take(&mut self.attr_groups);
+        groups.clear();
+        groups.reserve(entries.len());
         #[cfg(test)]
         let mut function_group = None;
-        for (index, attrs) in entries {
+        for (index, attrs) in entries.drain(..) {
             if attrs.is_empty() {
                 continue;
             }
@@ -952,9 +1103,9 @@ impl<'a> Writer<'a> {
             let group = if let Some(id) = self.paramattr_group_ids.get(&key) {
                 *id
             } else {
-                self.paramattr_groups.push(key.clone());
-                let id = self.paramattr_groups.len() as u64;
-                self.paramattr_group_ids.insert(key, id);
+                let id = self.paramattr_groups.len() as u64 + 1;
+                self.paramattr_group_ids.insert(key.clone(), id);
+                self.paramattr_groups.push(key);
                 id
             };
             #[cfg(test)]
@@ -970,14 +1121,17 @@ impl<'a> Writer<'a> {
             groups.push(group);
         }
         if groups.is_empty() {
+            self.attr_groups = groups;
             return 0;
         }
-        if let Some(id) = self.paramattr_list_ids.get(&groups) {
+        let list: Arc<[u64]> = Arc::from(groups.as_slice());
+        self.attr_groups = groups;
+        if let Some(id) = self.paramattr_list_ids.get(&list) {
             return *id;
         }
-        self.paramattr_lists.push(groups.clone());
-        let id = self.paramattr_lists.len() as u32;
-        self.paramattr_list_ids.insert(groups, id);
+        let id = self.paramattr_lists.len() as u32 + 1;
+        self.paramattr_list_ids.insert(Arc::clone(&list), id);
+        self.paramattr_lists.push(list);
         id
     }
 
@@ -1002,6 +1156,8 @@ impl<'a> Writer<'a> {
             None
         };
         let target_memory = !self.llvm19_compat;
+        let mut entries = std::mem::take(&mut self.attr_entries);
+        entries.clear();
         let cached = group_key
             .and_then(|number| self.group_attr_lists.get(&(number, target_memory)).copied());
         if let Some((list, function_align)) = cached {
@@ -1012,15 +1168,17 @@ impl<'a> Writer<'a> {
                 self.function_attr_lists.insert(function_id, list);
             }
         } else {
-            let mut entries = Vec::new();
+            entries.reserve(6);
             let ret_attrs = expand_attributes(self.module, &function.ret_attrs)?;
             if !ret_attrs.is_empty() {
                 entries.push((0, ret_attrs));
             }
             for index in 0..function.param_count() {
-                let attrs = expand_attributes(self.module, function.param_attrs(index))?;
-                if !attrs.is_empty() {
-                    entries.push((index as u32 + 1, attrs));
+                if let Some(attrs) = function.param_attrs_arc(index) {
+                    let attrs = expand_attributes(self.module, attrs)?;
+                    if !attrs.is_empty() {
+                        entries.push((index as u32 + 1, attrs));
+                    }
                 }
             }
             let mut function_attrs =
@@ -1038,9 +1196,9 @@ impl<'a> Writer<'a> {
                 self.function_aligns.insert(function_id, value);
             }
             if !function_attrs.is_empty() {
-                entries.push((function_attr_index(), function_attrs));
+                entries.push((function_attr_index(), Arc::new(function_attrs)));
             }
-            let list = self.add_attr_list(entries);
+            let list = self.add_attr_list(&mut entries);
             if list != 0 {
                 self.function_attr_lists.insert(function_id, list);
             }
@@ -1057,7 +1215,7 @@ impl<'a> Writer<'a> {
                 | InstKind::Invoke { data, .. } => (&data.ret_attrs, &data.attrs, &data.arg_attrs),
                 _ => continue,
             };
-            let mut entries = Vec::new();
+            entries.clear();
             let ret_attrs = expand_attributes(self.module, ret_attrs)?;
             if !ret_attrs.is_empty() {
                 entries.push((0, ret_attrs));
@@ -1070,13 +1228,14 @@ impl<'a> Writer<'a> {
             }
             let attrs = expand_function_attributes(self.module, attrs, !self.llvm19_compat)?;
             if !attrs.is_empty() {
-                entries.push((function_attr_index(), attrs));
+                entries.push((function_attr_index(), Arc::new(attrs)));
             }
-            let list = self.add_attr_list(entries);
+            let list = self.add_attr_list(&mut entries);
             if list != 0 {
                 self.call_attr_lists.insert((function_id, inst_id), list);
             }
         }
+        self.attr_entries = entries;
         Ok(())
     }
 
@@ -1101,6 +1260,10 @@ impl<'a> Writer<'a> {
                 externally_initialized,
                 comdat,
                 dso_local,
+                partition_offset,
+                partition_len,
+                sanitizer_mask,
+                code_model,
             ) = {
                 let global = &self.module.globals[global_id];
                 let (name_offset, name_len) = self.interned_name(global.name, unnamed)?;
@@ -1112,6 +1275,20 @@ impl<'a> Writer<'a> {
                         .ok_or_else(|| Error::bitcode("global section was not interned"))?
                         as u64,
                     None => 0,
+                };
+                let (partition_offset, partition_len) = match global.partition.as_deref() {
+                    Some(partition) => {
+                        let offset = self
+                            .partition_offsets
+                            .get(partition)
+                            .copied()
+                            .ok_or_else(|| Error::bitcode("global partition was not interned"))?;
+                        (
+                            u64::from(offset),
+                            llvm_rust_ir::encode_name_bytes(partition).len() as u64,
+                        )
+                    }
+                    None => (0, 0),
                 };
                 (
                     name_offset,
@@ -1129,6 +1306,10 @@ impl<'a> Writer<'a> {
                     global.externally_initialized,
                     global.comdat,
                     global.dso_local,
+                    partition_offset,
+                    partition_len,
+                    global.sanitizer_mask(),
+                    global.code_model.bitcode_code(),
                 )
             };
             let type_id = self.type_index(ty)? as u64;
@@ -1153,10 +1334,10 @@ impl<'a> Writer<'a> {
                 self.comdat_bitcode_id(comdat),
                 0,
                 dso_local as u64,
-                0,
-                0,
-                0,
-                0,
+                partition_offset,
+                partition_len,
+                u64::from(sanitizer_mask),
+                code_model,
             ];
             self.stream.emit_record(MODULE_GLOBALVAR, &operands);
         }
@@ -1193,6 +1374,20 @@ impl<'a> Writer<'a> {
             llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
             _ => alias.addrspace,
         };
+        let (partition_offset, partition_len) = match alias.partition.as_deref() {
+            Some(partition) => {
+                let offset = self
+                    .partition_offsets
+                    .get(partition)
+                    .copied()
+                    .ok_or_else(|| Error::bitcode("alias partition was not interned"))?;
+                (
+                    u64::from(offset),
+                    llvm_rust_ir::encode_name_bytes(partition).len() as u64,
+                )
+            }
+            None => (0, 0),
+        };
         let ifunc = alias.kind == GlobalKind::IFunc;
         let mut operands = vec![
             name_offset,
@@ -1205,15 +1400,15 @@ impl<'a> Writer<'a> {
         ];
         if ifunc {
             operands.push(alias.dso_local as u64);
-            operands.extend([0, 0]);
+            operands.extend([partition_offset, partition_len]);
         } else {
             operands.extend([
                 0,
                 alias.tls_model.bitcode_code(),
                 unnamed_addr_code(alias.unnamed_addr, alias.local_unnamed_addr),
                 alias.dso_local as u64,
-                0,
-                0,
+                partition_offset,
+                partition_len,
             ]);
         }
         let code = if ifunc { MODULE_IFUNC } else { MODULE_ALIAS };
@@ -1307,6 +1502,131 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn write_metadata_kinds(&mut self) {
+        if self.metadata_kinds.is_empty() {
+            return;
+        }
+        self.stream.enter_subblock(METADATA_KIND_BLOCK, 3);
+        for (id, name) in self.metadata_kinds.iter().enumerate() {
+            let name = llvm_rust_ir::encode_name_bytes(name);
+            let mut operands = Vec::with_capacity(name.len() + 1);
+            operands.push(id as u64);
+            operands.extend(name.into_iter().map(u64::from));
+            self.stream.emit_record(METADATA_KIND, &operands);
+        }
+        self.stream.exit_block();
+    }
+
+    fn write_function_metadata_attachments(&mut self, function: &Function) -> Result<()> {
+        let has_attachments = !function.metadata().is_empty()
+            || function
+                .insts
+                .iter()
+                .any(|(_, inst)| !inst.metadata().is_empty());
+        if !has_attachments {
+            return Ok(());
+        }
+        self.stream.enter_subblock(METADATA_ATTACHMENT_BLOCK, 3);
+        if !function.metadata().is_empty() {
+            let mut record = Vec::with_capacity(function.metadata().len() * 2);
+            for attachment in function.metadata() {
+                self.push_attachment_pair(&mut record, attachment)?;
+            }
+            self.stream.emit_record(METADATA_ATTACHMENT, &record);
+        }
+        let mut record = Vec::new();
+        let mut ordinal = 0u64;
+        for (_, block) in function.blocks_in_order() {
+            for inst_id in &block.insts {
+                let inst = function.insts.get(*inst_id);
+                if inst.metadata().is_empty() {
+                    ordinal += 1;
+                    continue;
+                }
+                record.push(ordinal);
+                for attachment in inst.metadata() {
+                    self.push_attachment_pair(&mut record, attachment)?;
+                }
+                self.stream.emit_record(METADATA_ATTACHMENT, &record);
+                record.clear();
+                ordinal += 1;
+            }
+        }
+        self.stream.exit_block();
+        Ok(())
+    }
+
+    fn push_attachment_pair(
+        &mut self,
+        record: &mut Vec<u64>,
+        attachment: &llvm_rust_ir::MetadataAttachment,
+    ) -> Result<()> {
+        let kind = self
+            .metadata_kind_ids
+            .get(&attachment.kind)
+            .copied()
+            .ok_or_else(|| Error::bitcode("metadata attachment kind is missing"))?;
+        let metadata = self
+            .metadata_ids
+            .get(attachment.node.index())
+            .copied()
+            .unwrap_or(0);
+        if metadata == 0 {
+            return Err(Error::bitcode("metadata attachment node is not emitted"));
+        }
+        record.push(u64::from(kind));
+        // Attachment records index the metadata list directly; node operands
+        // use a one-based encoding.
+        record.push(metadata - 1);
+        Ok(())
+    }
+
+    fn write_global_decl_attachment(
+        &mut self,
+        value: u32,
+        attachments: &[llvm_rust_ir::MetadataAttachment],
+    ) -> Result<()> {
+        let mut record = Vec::with_capacity(1 + attachments.len() * 2);
+        record.push(u64::from(value));
+        for attachment in attachments {
+            self.push_attachment_pair(&mut record, attachment)?;
+        }
+        self.stream
+            .emit_record(METADATA_GLOBAL_DECL_ATTACHMENT, &record);
+        Ok(())
+    }
+
+    fn write_global_decl_attachments(&mut self) -> Result<()> {
+        for index in 0..self.function_ids.len() {
+            let id = self.function_ids[index];
+            if !self.module.functions[id].is_declaration {
+                continue;
+            }
+            let attachments = self.module.functions[id].metadata().to_vec();
+            if !attachments.is_empty() {
+                let value = self.functions[id.index()];
+                self.write_global_decl_attachment(value, &attachments)?;
+            }
+        }
+        for index in 0..self.ifunc_ids.len() {
+            let id = self.ifunc_ids[index];
+            let attachments = self.module.globals[id].metadata().to_vec();
+            if !attachments.is_empty() {
+                let value = self.globals[id.index()];
+                self.write_global_decl_attachment(value, &attachments)?;
+            }
+        }
+        for index in 0..self.global_ids.len() {
+            let id = self.global_ids[index];
+            let attachments = self.module.globals[id].metadata().to_vec();
+            if !attachments.is_empty() {
+                let value = self.globals[id.index()];
+                self.write_global_decl_attachment(value, &attachments)?;
+            }
+        }
+        Ok(())
+    }
+
     fn write_metadata(&mut self) -> Result<()> {
         if self.module.metadata.is_empty() && self.module.named_metadata.is_empty() {
             return Ok(());
@@ -1371,6 +1691,7 @@ impl<'a> Writer<'a> {
             }
             self.stream.emit_record(METADATA_NAMED_NODE, &record);
         }
+        self.write_global_decl_attachments()?;
         self.stream.end_deferred_records();
         self.stream.exit_block();
         Ok(())
@@ -1761,6 +2082,7 @@ impl<'a> Writer<'a> {
         }
         self.stream.end_deferred_records();
         self.write_function_vst(function)?;
+        self.write_function_metadata_attachments(function)?;
         self.stream.exit_block();
         Ok(())
     }
@@ -2858,6 +3180,15 @@ fn write_vst_record(stream: &mut BitWriter, abbrev: u32, code: u32, value: u64, 
         operands.extend(name.bytes().map(u64::from));
         stream.emit_record(code, &operands);
     }
+}
+
+fn intern_metadata_kind(name: &str, kinds: &mut Vec<String>, ids: &mut FastHashMap<String, u32>) {
+    if ids.contains_key(name) {
+        return;
+    }
+    let id = kinds.len() as u32;
+    kinds.push(name.to_string());
+    ids.insert(name.to_string(), id);
 }
 
 #[cfg(test)]

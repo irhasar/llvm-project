@@ -82,8 +82,13 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   Empty and unquoted numeric symbol names are canonicalized to LLVM
   unnamed slots (`@0`, `@1`, ...); quoted numeric names such as `@"0"` stay
   named, and slots are renumbered in the printer's global-then-function
-  emission order. Nonzero global and pointer address spaces are rejected
-  explicitly instead of being dropped. Half and bfloat literals round
+  emission order. Global variables and aliases preserve `partition` strings;
+  variables also preserve `code_model` and the LLVM 19 global sanitizer flags
+  (`no_sanitize_address`, `no_sanitize_hwaddress`, `sanitize_memtag`, and
+  `sanitize_address_dyninit`). These properties print in LLVM's canonical
+  section, partition, code model, sanitizer, comdat, then align order. Nonzero
+  global and pointer address spaces are rejected explicitly instead of being
+  dropped. Half and bfloat literals round
   directly from binary64 without narrowing through `f32`; tiny half inputs
   return signed zero instead of shifting by more than 63 bits.
 - `bitcode`: LLVM bitstream writer and reader covering the module, type,
@@ -102,9 +107,12 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   `nounwind`, `noreturn`, `willreturn`, `nofree`, `nosync`, `norecurse`,
   `cold`, `hot`, `optnone`, `alwaysinline`, `noinline`, `inlinehint`, and the
   rest of the legacy enum table); integer attributes (`align`, `alignstack`,
-  `allocsize`, `vscale_range`, `dereferenceable`, `dereferenceable_or_null`);
-  type attributes (`byval`,
-  `byref`, `sret`, `inalloca`, `preallocated`, `elementtype`); string
+  `allocsize`, `allockind`, `allocalign`, `allocptr`, `vscale_range`,
+  `dereferenceable`, `dereferenceable_or_null`); type attributes (`byval`,
+  `byref`, `sret`, `inalloca`, `preallocated`, `elementtype`); LLVM 19
+  `writable`, constant-range `range(iN lo, hi)` up to 128 bits, and
+  constant-range-list `initializes((lo, hi), ...)` parameter attributes;
+  string
   attributes such as `"frame-pointer"="all"` with raw non-UTF-8 bytes; and
   `memory(none|read|write)` plus the legacy
   `readnone`/`readonly`/`writeonly` spellings. Type attributes are parsed as
@@ -190,13 +198,28 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   `METADATA_NODE`, `METADATA_DISTINCT_NODE`, `METADATA_NAME`, and
   `METADATA_NAMED_NODE` records, resolves forward node references, rejects
   corrupt string-count tables, and numbers nodes depth-first from named
-  roots like `CreateMetadataSlot`. Metadata attachments and debug-info
-  records remain out of scope and are rejected rather than dropped.
+  roots like `CreateMetadataSlot`. Instruction metadata attachments parse,
+  print, and round-trip through text and bitcode. Attachment records use
+  LLVM's zero-based metadata IDs even though numbered operands inside metadata
+  nodes are one-based, and attachment nodes are numbered before unrooted
+  definitions so Rust and C++ disassembly agree. Function definitions and
+  global variables also carry metadata attachments through text and bitcode;
+  declaration attachments use LLVM's `METADATA_GLOBAL_DECL_ATTACHMENT`
+  records. Debug-info records remain out of scope and are rejected rather than
+  dropped.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. The bitcode reader and writer
   use LLVM 19 `CE_GEP` and `CE_CAST` records and preserve the GEP `inbounds`
-  flag.
+  flag. `extractelement`, `insertelement`, and `shufflevector` constants fold
+  during parsing exactly as LLVM 19 folds them: literal lanes select or replace
+  elements, `zeroinitializer` produces the scalar zero for integer,
+  floating-point, and pointer elements, `undef` and `poison` propagate lane by
+  lane, and an out-of-range or undefined insertion/extraction index produces
+  poison. A `shufflevector` mask that selects outside the concatenated input
+  is rejected, matching LLVM's verifier. Wide floating-point constants
+  (`fp128`, `x86_fp80`, and `ppc_fp128`) parse from their `0xL`, `0xK`, and
+  `0xM` hexadecimal forms and round-trip through text and bitcode.
 - `tools`: `llvm-as-rust`, `llvm-dis-rust`, and `llvm-rust-bench`.
 
 Half and bfloat conversion handles subnormals, infinities, quiet NaNs, and
@@ -207,12 +230,10 @@ pointer type rather than the function signature. Section, source filename,
 triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
-This slice deliberately does not cover metadata attachments or debug info,
-other integer attributes such as `allockind`, other constant expressions
-(GEPs, casts, and `blockaddress` are supported), scalable vector shuffles,
-sync scopes beyond system and single-thread, or
-`fp128`/`x86_fp80`/`ppc_fp128` constants (wide float records are rejected).
-MC, object, X86, and codegen are still out of scope.
+This slice deliberately does not cover debug-info records or function-local
+metadata. LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
+the parser rejects them instead of silently accepting a legacy form. MC,
+object, X86, and codegen are still out of scope.
 
 ## Commands
 
@@ -271,17 +292,22 @@ python3 tests/bench.py --runs 11 --warmup 3
 Add `--eh` to replace the mixed corpus with 1000 `invoke`/`landingpad`/`resume`
 functions, `--wineh` for 1000 functions using
 `catchswitch`/`catchpad`/`cleanuppad`, `--metadata` for 1000 named
-metadata entries and 1000 metadata nodes, or `--metadata-call` for 1000
-functions with two identical metadata call arguments each.
+metadata entries and 1000 metadata nodes, `--metadata-call` for 1000
+functions with two identical metadata call arguments each, `--attachments`
+for 1000 functions with `!range` plus custom attachments on a load, call, and
+return, or `--object-attachments` for 1000 globals and functions with
+object-level attachments.
 
 ## M1 results
 
-Differential harness: all 78 generic corpus inputs in `tests/corpus/` (76 text
+Differential harness: all 81 generic corpus inputs in `tests/corpus/` (79 text
 modules plus two checked-in bitcode fixtures) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
-target-memory spelling. The latest run against LLVM 19.1.7 (80 PASS, 0 FAIL,
+target-memory spelling. The latest run against LLVM 19.1.7 (83 PASS, 0 FAIL,
 v2 SKIP) covers the metadata writer and reader paths in `metadata`,
-`metadata_call`, `metadata_edge`, and `duplicate_attrs`. The
+`metadata_call`, `metadata_edge`, `metadata_attachments`,
+`metadata_attachments_more`, `object_metadata_attachments`, and
+`duplicate_attrs`. The
 `tests/corpus/aarch64_memory.ll` fixture is checked separately against
 LLVM 19 with `--llvm19`, covering legacy AArch64 memory with differing
 default and inaccessible access. A separate
@@ -349,14 +375,14 @@ select, shufflevector, one atomic load, one atomic store, one `va_arg`, one
 
 | Tool | Median | Min-max | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `llvm-as` (C++) | 67.9 ms | 65.4-71.9 ms | 59.8 MiB |
-| `llvm-as-rust` | 28.4 ms | 27.5-30.2 ms | 14.9 MiB |
-| `llvm-dis` (C++) on C++ bitcode | 67.6 ms | 62.7-74.1 ms | 58.7 MiB |
-| `llvm-dis-rust` on C++ bitcode | 25.0 ms | 23.4-25.8 ms | 14.9 MiB |
+| `llvm-as` (C++) | 75.3 ms | 71.1-83.5 ms | 61.9 MiB |
+| `llvm-as-rust` | 25.0 ms | 24.5-33.0 ms | 15.4 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 61.0 ms | 59.7-64.4 ms | 59.4 MiB |
+| `llvm-dis-rust` on C++ bitcode | 16.9 ms | 16.7-18.3 ms | 15.4 MiB |
 
 Both disassemblers read the same C++-produced bitcode, so the comparison
 isolates decoder work from writer record layout. On this parser/printer/bitcode
-corpus, Rust throughput was about 2.4x the C++ assembler and 2.7x the C++
+corpus, Rust throughput was about 3.0x the C++ assembler and 3.6x the C++
 disassembler, and peak RSS was about 4.0x and 3.9x lower respectively. The
 `blockaddress`/`indirectbr` arm adds a dispatch block per function, so absolute
 times rose with the larger corpus while Rust kept a clear lead. A same-corpus
@@ -536,6 +562,106 @@ for the C++ oracle. The C++ harness reads its input inside the timed loop while
 the Rust benchmark preloads it, but these page-cached reads are below 0.1 ms on
 these inputs. These are parser/printer/bitcode throughput and memory numbers,
 not generated-code quality.
+
+On a separate 408,275-byte corpus with 2000 functions, one `!range` plus three
+custom attachments per function, and 2000 metadata nodes, the same setup
+measured:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 48.7 ms | 46.9-65.8 ms | 59.2 MiB |
+| `llvm-as-rust` | 20.2 ms | 19.8-20.9 ms | 15.4 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 37.1 ms | 35.1-50.7 ms | 55.3 MiB |
+| `llvm-dis-rust` on C++ bitcode | 11.4 ms | 11.2-12.1 ms | 15.4 MiB |
+
+Rust assembly was 2.4x faster and disassembly 3.3x faster, with 3.8x and 3.6x
+lower peak RSS. `tests/bench.py --attachments` regenerates this corpus.
+
+On a 452,705-byte corpus with 2000 globals and 2000 functions, each carrying
+one object-level attachment plus attachments on a load, call, and return, the
+same setup measured:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 51.4 ms | 49.4-57.6 ms | 59.5 MiB |
+| `llvm-as-rust` | 21.7 ms | 21.3-24.4 ms | 15.4 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 38.9 ms | 37.9-45.1 ms | 54.9 MiB |
+| `llvm-dis-rust` on C++ bitcode | 13.8 ms | 13.5-14.2 ms | 15.4 MiB |
+
+Rust assembly was 2.3x faster and disassembly 2.8x faster, with 3.8x and 3.5x
+lower peak RSS. A 5000-function version of the same corpus (1.15 MB) measured
+166.1 ms versus 53.5 ms for assembly (3.1x) and 78.5 ms versus 33.5 ms for
+disassembly (2.3x), with 3.7x lower peak RSS on both sides.
+`tests/bench.py --object-attachments` regenerates this corpus.
+
+The `--allockind` corpus puts `allockind("alloc,zeroed,aligned")` on 2000
+declarations and `allockind("realloc,aligned")` plus `allocsize(0)` on every
+call. At 402,671 bytes:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 37.5 ms | 36.7-38.8 ms | 55.5 MiB |
+| `llvm-as-rust` | 17.1 ms | 16.9-17.7 ms | 15.8 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 31.3 ms | 30.8-32.3 ms | 52.9 MiB |
+| `llvm-dis-rust` on C++ bitcode | 9.7 ms | 9.5-9.9 ms | 15.8 MiB |
+
+Rust is 2.2x faster at assembly and 3.2x faster at disassembly with 3.5x lower
+peak RSS. `tests/bench.py --allockind` regenerates this corpus.
+
+The `--global-props` corpus emits 5000 globals with a unique partition, a
+section, `code_model "large"`, `no_sanitize_address`, `sanitize_memtag`, and
+`align 16`. At 651,670 bytes:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 29.7 ms | 29.4-30.6 ms | 53.7 MiB |
+| `llvm-as-rust` | 11.9 ms | 11.8-13.0 ms | 15.8 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 29.4 ms | 28.6-30.6 ms | 52.9 MiB |
+| `llvm-dis-rust` on C++ bitcode | 7.9 ms | 7.7-11.6 ms | 15.8 MiB |
+
+Rust is 2.5x faster at assembly and 3.7x faster at disassembly with 3.4x lower
+peak RSS. `tests/bench.py --global-props` regenerates this corpus.
+
+The `--llvm19-attrs` corpus emits 5000 declarations with `dead_on_unwind
+writable sret`, `range(i32 ...)`, `initializes(...)`, and `range(i128 ...)`
+parameter attributes. At 779,543 bytes:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 55.8 ms | 54.6-58.0 ms | 58.5 MiB |
+| `llvm-as-rust` | 28.6 ms | 27.9-32.8 ms | 15.6 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 53.8 ms | 52.8-61.8 ms | 57.7 MiB |
+| `llvm-dis-rust` on C++ bitcode | 19.6 ms | 19.4-20.3 ms | 15.6 MiB |
+
+Rust is 1.95x faster at assembly and 2.7x faster at disassembly with 3.7x lower
+peak RSS. Attribute parsing writes directly into the destination string, the
+writer reuses its record and attribute-list scratch buffers, short repeated
+spellings share one encoded operand cache, and duplicate lists deduplicate
+through `Arc` keys. `tests/bench.py --llvm19-attrs` regenerates this corpus.
+
+A later hot-path pass replaced the parser's `VecDeque` token buffer with a
+fixed two-slot ring, stored parameter attributes in a dense vector instead of
+a hash map, wrote integer and type attributes directly into their destination
+strings in both the printer and the bitcode decoder, added an `i64` fast path
+to `i128` decimal formatting, and skipped the acyclic metadata pass when no
+node has a node child. On the 2000-function corpora with 7 timed runs and 3
+warmups (`taskset -c 0`):
+
+| Corpus | Tool | C++ | Rust | Speedup | C++ RSS | Rust RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed, 2.62 MB | `llvm-as` | 133.6 ms | 44.5 ms | 3.00x | 73.7 MiB | 15.6 MiB |
+| Mixed, 2.62 MB | `llvm-dis` | 104.5 ms | 30.8 ms | 3.39x | 68.0 MiB | 15.6 MiB |
+| `--llvm19-attrs`, 309 KB | `llvm-as` | 31.1 ms | 13.7 ms | 2.27x | 54.9 MiB | 15.8 MiB |
+| `--llvm19-attrs`, 309 KB | `llvm-dis` | 29.8 ms | 9.3 ms | 3.20x | 54.4 MiB | 15.8 MiB |
+| `--attachments`, 408 KB | `llvm-as` | 45.9 ms | 18.9 ms | 2.43x | 59.0 MiB | 15.6 MiB |
+| `--attachments`, 408 KB | `llvm-dis` | 34.5 ms | 12.2 ms | 2.83x | 55.1 MiB | 15.6 MiB |
+
+In-process core timings (50 iterations, no process startup) on the same two
+synthetic corpora show Rust ahead on every path: parse 1.73x, bitcode write
+2.80x, bitcode read 1.69x, and print 24.8x on `--llvm19-attrs`; parse 1.73x,
+bitcode write 3.58x, bitcode read 1.92x, and print 17.3x on `--attachments`.
+The C++ side used `tests/cpp-core-bench.c` with LLVM 19.1.7. Peak RSS is
+3.5-4.7x lower at process level.
 
 A scaling check with the `release` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,

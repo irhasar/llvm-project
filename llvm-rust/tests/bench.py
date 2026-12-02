@@ -83,6 +83,21 @@ def main():
         help="generate functions with allocsize and vscale_range attributes",
     )
     mode.add_argument(
+        "--allockind",
+        action="store_true",
+        help="generate declarations and calls with allockind attributes",
+    )
+    mode.add_argument(
+        "--global-props",
+        action="store_true",
+        help="generate globals with partition, code model, and sanitizer properties",
+    )
+    mode.add_argument(
+        "--llvm19-attrs",
+        action="store_true",
+        help="generate declarations with writable, range, and initializes attributes",
+    )
+    mode.add_argument(
         "--metadata",
         action="store_true",
         help="generate a module-level metadata-heavy corpus instead of functions",
@@ -91,6 +106,16 @@ def main():
         "--metadata-call",
         action="store_true",
         help="generate functions with repeated metadata call arguments",
+    )
+    mode.add_argument(
+        "--attachments",
+        action="store_true",
+        help="generate functions with instruction metadata attachments",
+    )
+    mode.add_argument(
+        "--object-attachments",
+        action="store_true",
+        help="generate globals and functions with object metadata attachments",
     )
     mode.add_argument(
         "--numeric",
@@ -181,6 +206,9 @@ def main():
             or args.constants
             or args.scalars
             or args.intattrs
+            or args.allockind
+            or args.global_props
+            or args.llvm19_attrs
             or args.metadata_call
         ):
             with open(source, "w", encoding="utf-8") as out:
@@ -228,6 +256,73 @@ def main():
                     out.write("  indirectbr ptr %target, [label %done]\n\n")
                     out.write("done:\n")
                     out.write("  ret i32 %sum5\n}\n\n")
+
+        if args.attachments:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("declare void @use(i32)\n")
+                out.write("@slot = global i32 0\n\n")
+                for index in range(args.functions):
+                    out.write(f"define i32 @f{index}(i32 %a) {{\nentry:\n")
+                    out.write(
+                        "  %x = load i32, ptr @slot, "
+                        f"!range !{{i32 0, i32 100}}, !custom !{index}\n"
+                    )
+                    out.write(f"  call void @use(i32 %x), !foo !{index}\n")
+                    out.write(f"  ret i32 %x, !bar !{index}\n}}\n\n")
+                for index in range(args.functions):
+                    out.write(f'!{index} = !{{i32 {index}, !"attachment {index}"}}\n')
+
+        if args.object_attachments:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("declare void @use(i32)\n\n")
+                for index in range(args.functions):
+                    out.write(f"@g{index} = global i32 {index}, !g !{index}\n")
+                out.write("\n")
+                for index in range(args.functions):
+                    out.write(f"define i32 @f{index}(i32 %a) !function !{index} {{\nentry:\n")
+                    out.write(
+                        f"  %x = load i32, ptr @g{index}, !inst !{index}\n"
+                    )
+                    out.write(f"  call void @use(i32 %x), !call !{index}\n")
+                    out.write(f"  ret i32 %x, !ret !{index}\n}}\n\n")
+                for index in range(args.functions):
+                    out.write(f'!{index} = !{{i32 {index}, !"attachment {index}"}}\n')
+
+        if args.allockind:
+            with open(source, "w", encoding="utf-8") as out:
+                for index in range(args.functions):
+                    out.write(
+                        f"declare ptr @alloc{index}(i64) "
+                        'allockind("alloc,zeroed,aligned") allocsize(0)\n'
+                    )
+                out.write("\n")
+                for index in range(args.functions):
+                    out.write(f"define ptr @f{index}(i64 %n) {{\nentry:\n")
+                    out.write(
+                        f"  %p = call ptr @alloc{index}(i64 %n) "
+                        'allockind("realloc,aligned") allocsize(0)\n'
+                    )
+                    out.write("  ret ptr %p\n}\n\n")
+
+        if args.global_props:
+            with open(source, "w", encoding="utf-8") as out:
+                for index in range(args.functions):
+                    out.write(
+                        f"@g{index} = global i32 {index}, section \"data\", "
+                        f'partition "part{index}", code_model "large", '
+                        "no_sanitize_address, sanitize_memtag, align 16\n"
+                    )
+
+        if args.llvm19_attrs:
+            with open(source, "w", encoding="utf-8") as out:
+                for index in range(args.functions):
+                    out.write(
+                        f"declare void @f{index}("
+                        "ptr dead_on_unwind writable sret(i32) align 4, "
+                        f"i32 range(i32 0, {index + 10}), "
+                        f"ptr initializes((0, 4), (8, {index + 12})), "
+                        f"i128 range(i128 {-index}, {index + 10}))\n"
+                    )
 
         if args.metadata_call:
             with open(source, "w", encoding="utf-8") as out:
@@ -355,10 +450,20 @@ def main():
             if args.wineh
             else "intattrs"
             if args.intattrs
+            else "allockind"
+            if args.allockind
+            else "global-props"
+            if args.global_props
+            else "llvm19-attrs"
+            if args.llvm19_attrs
             else "metadata"
             if args.metadata
             else "metadata-call"
             if args.metadata_call
+            else "attachments"
+            if args.attachments
+            else "object-attachments"
+            if args.object_attachments
             else "numeric"
             if args.numeric
             else "attr-groups"
@@ -372,6 +477,16 @@ def main():
             if args.metadata
             else "metadata calls"
             if args.metadata_call
+            else "allockind functions"
+            if args.allockind
+            else "global-property globals"
+            if args.global_props
+            else "LLVM 19 attribute declarations"
+            if args.llvm19_attrs
+            else "attachment functions"
+            if args.attachments
+            else "object-attachment functions"
+            if args.object_attachments
             else "globals"
             if args.constants
             else "functions"

@@ -8,11 +8,12 @@ use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
-    ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, FastMath, FcmpPred, FuncId, Function,
-    GepExpr, GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InlineAsmData, InsertValueData,
-    InstId, InstKind, IntFlags, LandingPadClause, Linkage, Metadata, MetadataId, MetadataOperand,
-    Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId,
-    Visibility, decode_name_bytes,
+    CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, FastMath, FcmpPred,
+    FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr, GepIndex, Global, GlobalId, GlobalKind,
+    IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, IntFlags, LandingPadClause,
+    Linkage, Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module, Operand,
+    OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId, Visibility,
+    decode_name_bytes, merge_metadata_attachments,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -34,13 +35,17 @@ const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
 const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
 const METADATA_BLOCK: u32 = 15;
 const METADATA_ATTACHMENT_BLOCK: u32 = 16;
+const METADATA_KIND_BLOCK: u32 = 22;
 const METADATA_STRING_OLD: u64 = 1;
 const METADATA_VALUE: u64 = 2;
 const METADATA_NODE: u64 = 3;
 const METADATA_NAME: u64 = 4;
 const METADATA_DISTINCT_NODE: u64 = 5;
 const METADATA_NAMED_NODE: u64 = 10;
+const METADATA_ATTACHMENT: u64 = 11;
+const METADATA_KIND: u64 = 6;
 const METADATA_STRINGS: u64 = 35;
+const METADATA_GLOBAL_DECL_ATTACHMENT: u64 = 36;
 const METADATA_INDEX_OFFSET: u64 = 38;
 const METADATA_INDEX: u64 = 39;
 
@@ -172,6 +177,7 @@ struct FuncState {
     current_block: usize,
     deferred_phis: Vec<(InstId, Record, u32, TypeId)>,
     pending_bundles: Vec<OperandBundle>,
+    instructions: Vec<InstId>,
 }
 
 /// Options controlling textual memory-effect compatibility while reading.
@@ -245,6 +251,7 @@ pub fn read_bitcode_with_release(
         operand_bundle_tags: Vec::new(),
         sync_scope_names: Vec::new(),
         metadata_ids: Vec::new(),
+        metadata_kinds: FastHashMap::default(),
         next_metadata_id: 0,
         next_unnamed: 0,
         slot_symbols: Vec::new(),
@@ -296,6 +303,7 @@ struct Reader {
     operand_bundle_tags: Vec<String>,
     sync_scope_names: Vec<String>,
     metadata_ids: Vec<Option<MetadataId>>,
+    metadata_kinds: FastHashMap<u64, String>,
     next_metadata_id: u64,
     next_unnamed: u32,
     slot_symbols: Vec<Option<Symbol>>,
@@ -383,6 +391,7 @@ impl Reader {
                 OPERAND_BUNDLE_TAGS_BLOCK => self.read_operand_bundle_tags(child)?,
                 SYNC_SCOPE_NAMES_BLOCK => self.read_sync_scope_names(child)?,
                 METADATA_BLOCK => self.read_metadata_block(child)?,
+                METADATA_KIND_BLOCK => self.read_metadata_kinds(child)?,
                 FUNCTION_BLOCK => self.read_body(child)?,
                 _ => {}
             },
@@ -676,6 +685,18 @@ impl Reader {
         let externally_initialized = record.operands.get(11).copied().unwrap_or(0) != 0;
         let dso_local = record.operands.get(15).copied().unwrap_or(0) != 0;
         let comdat = self.comdat_ref(record.operands.get(13).copied().unwrap_or(0))?;
+        let partition = self.partition_at(
+            record.operands.get(16).copied().unwrap_or(0),
+            record.operands.get(17).copied().unwrap_or(0),
+        )?;
+        let sanitizer = record.operands.get(18).copied().unwrap_or(0);
+        if sanitizer & !u64::from(GLOBAL_SANITIZE_ALL) != 0 {
+            return Err(Error::bitcode(format!(
+                "unsupported global sanitizer mask {sanitizer}"
+            )));
+        }
+        let code_model = CodeModel::from_bitcode(record.operands.get(19).copied().unwrap_or(0))
+            .ok_or_else(|| Error::bitcode("unsupported global code model"))?;
         let symbol = self.module.intern(&name);
         let id = self.module.global_or_insert(symbol);
         self.module.define_global(
@@ -696,7 +717,14 @@ impl Reader {
                 addrspace,
                 align,
                 section,
+                partition,
+                code_model,
+                no_sanitize_address: sanitizer & 1 != 0,
+                no_sanitize_hwaddress: sanitizer & 2 != 0,
+                sanitize_memtag: sanitizer & 4 != 0,
+                sanitize_address_dyninit: sanitizer & 8 != 0,
                 comdat,
+                metadata: None,
             },
         );
         if unnamed {
@@ -743,6 +771,18 @@ impl Reader {
             .copied()
             .unwrap_or(0)
             != 0;
+        let partition = self.partition_at(
+            record
+                .operands
+                .get(if ifunc { 8 } else { 11 })
+                .copied()
+                .unwrap_or(0),
+            record
+                .operands
+                .get(if ifunc { 9 } else { 12 })
+                .copied()
+                .unwrap_or(0),
+        )?;
         let symbol = self.module.intern(&name);
         let id = self.module.global_or_insert(symbol);
         self.module.define_global(
@@ -767,7 +807,14 @@ impl Reader {
                 addrspace,
                 align: None,
                 section: None,
+                partition,
+                code_model: CodeModel::None,
+                no_sanitize_address: false,
+                no_sanitize_hwaddress: false,
+                sanitize_memtag: false,
+                sanitize_address_dyninit: false,
                 comdat: None,
+                metadata: None,
             },
         );
         if unnamed {
@@ -1013,9 +1060,10 @@ impl Reader {
                     }
                     index += 1;
                 }
+                METADATA_GLOBAL_DECL_ATTACHMENT => self.read_global_decl_attachment(record)?,
                 METADATA_INDEX_OFFSET | METADATA_INDEX => {}
                 6 => {}
-                11 | 36 => {
+                11 => {
                     return Err(Error::bitcode(
                         "metadata attachments are not supported in this slice",
                     ));
@@ -1027,6 +1075,119 @@ impl Reader {
                 }
             }
             index += 1;
+        }
+        Ok(())
+    }
+
+    fn decode_attachment_pairs(&mut self, operands: &[u64]) -> Result<Vec<MetadataAttachment>> {
+        if !operands.len().is_multiple_of(2) {
+            return Err(Error::bitcode("invalid metadata attachment record"));
+        }
+        let mut attachments = Vec::with_capacity(operands.len() / 2);
+        for pair in operands.chunks(2) {
+            let kind = self
+                .metadata_kinds
+                .get(&pair[0])
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .ok_or_else(|| Error::bitcode("unknown metadata attachment kind"))?;
+            let raw = pair[1]
+                .checked_add(1)
+                .ok_or_else(|| Error::bitcode("metadata attachment id overflow"))?;
+            let node = self.metadata_slot(raw)?;
+            if !matches!(
+                self.module.metadata(node),
+                Metadata::Node { .. } | Metadata::Placeholder
+            ) {
+                return Err(Error::bitcode(
+                    "metadata attachment must reference a metadata node",
+                ));
+            }
+            llvm_rust_ir::set_metadata_attachment(
+                &mut attachments,
+                MetadataAttachment { kind, node },
+            );
+        }
+        Ok(attachments)
+    }
+
+    fn read_global_decl_attachment(&mut self, record: &Record) -> Result<()> {
+        if record.operands.is_empty() || record.operands.len().is_multiple_of(2) {
+            return Err(Error::bitcode("invalid global metadata attachment record"));
+        }
+        let value = usize::try_from(record.operands[0])
+            .map_err(|_| Error::bitcode("global metadata attachment value is out of range"))?;
+        let target =
+            self.values.get(value).copied().ok_or_else(|| {
+                Error::bitcode("global metadata attachment value is out of range")
+            })?;
+        let attachments = self.decode_attachment_pairs(&record.operands[1..])?;
+        match target {
+            ValueRef::Global(id) => {
+                let mut all = self.module.globals[id].metadata().to_vec();
+                merge_metadata_attachments(&mut all, attachments);
+                self.module.globals[id].set_metadata(all);
+            }
+            ValueRef::Function(id) => {
+                let mut all = self.module.functions[id].metadata().to_vec();
+                merge_metadata_attachments(&mut all, attachments);
+                self.module.functions[id].set_metadata(all);
+            }
+            ValueRef::Constant(_) => {
+                return Err(Error::bitcode(
+                    "metadata attachment target is not a global object",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_metadata_attachments(&mut self, block: &Block, state: &mut FuncState) -> Result<()> {
+        for record in block.records() {
+            if record.code != METADATA_ATTACHMENT {
+                continue;
+            }
+            if record.operands.is_empty() {
+                return Err(Error::bitcode("empty metadata attachment record"));
+            }
+            if record.operands.len().is_multiple_of(2) {
+                let attachments = self.decode_attachment_pairs(&record.operands)?;
+                let mut all = self.module.functions[state.id].metadata().to_vec();
+                merge_metadata_attachments(&mut all, attachments);
+                self.module.functions[state.id].set_metadata(all);
+                continue;
+            }
+            let ordinal = usize::try_from(record.operands[0])
+                .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
+            let inst = *state
+                .instructions
+                .get(ordinal)
+                .ok_or_else(|| Error::bitcode("metadata attachment instruction is out of range"))?;
+            let attachments = self.decode_attachment_pairs(&record.operands[1..])?;
+            let mut all = self.module.functions[state.id].insts[inst]
+                .metadata()
+                .to_vec();
+            merge_metadata_attachments(&mut all, attachments);
+            self.module.functions[state.id].insts[inst].set_metadata(all);
+        }
+        Ok(())
+    }
+
+    fn read_metadata_kinds(&mut self, block: &Block) -> Result<()> {
+        for record in block.records() {
+            if record.code != METADATA_KIND {
+                continue;
+            }
+            if record.operands.len() < 2 {
+                return Err(Error::bitcode("invalid metadata kind record"));
+            }
+            let id = record.operands[0];
+            let mut bytes = Vec::with_capacity(record.operands.len() - 1);
+            for &operand in &record.operands[1..] {
+                bytes.push(operand as u8);
+            }
+            let name = decode_name_bytes(&bytes);
+            self.metadata_kinds.insert(id, name);
         }
         Ok(())
     }
@@ -1762,6 +1923,30 @@ impl Reader {
         self.sections.get((index - 1) as usize).cloned()
     }
 
+    fn partition_at(&self, offset: u64, size: u64) -> Result<Option<Rc<str>>> {
+        if offset == 0 && size == 0 {
+            return Ok(None);
+        }
+        let start =
+            usize::try_from(offset).map_err(|_| Error::bitcode("string table offset overflow"))?;
+        let size =
+            usize::try_from(size).map_err(|_| Error::bitcode("string table size overflow"))?;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| Error::bitcode("string table range overflow"))?;
+        if end > self.strtab.len() {
+            return Err(Error::bitcode(
+                "partition name is out of bounds in the string table",
+            ));
+        }
+        if start == end {
+            return Ok(None);
+        }
+        Ok(Some(Rc::from(
+            decode_name_bytes(&self.strtab[start..end]).as_str(),
+        )))
+    }
+
     fn gc_at(&self, index: u64) -> Option<String> {
         if index == 0 {
             return None;
@@ -1812,6 +1997,7 @@ impl Reader {
             current_block: 0,
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
+            instructions: Vec::new(),
         };
         self.module.functions[id].reserve_insts(inst_count);
         let mut saw_declare_blocks = false;
@@ -1849,9 +2035,7 @@ impl Reader {
                     // LLVM 22 may nest the metadata block in a function block.
                     METADATA_BLOCK => self.read_metadata_block(child)?,
                     METADATA_ATTACHMENT_BLOCK => {
-                        return Err(Error::bitcode(
-                            "metadata attachments are not supported in this slice",
-                        ));
+                        self.read_metadata_attachments(child, &mut state)?;
                     }
                     _ => {}
                 },
@@ -2243,10 +2427,12 @@ impl Reader {
                 block,
                 llvm_rust_ir::Instruction {
                     kind: InstKind::Unreachable,
+                    metadata: None,
                 },
             );
             function.set_inst_result(inst, Some(local));
             function.define_local(local, ty, inst);
+            state.instructions.push(inst);
             state
                 .deferred_phis
                 .push((inst, record.clone(), inst_id, ty));
@@ -2255,7 +2441,8 @@ impl Reader {
         let (kind, result_ty) = self.decode_instruction(record, inst_id, state)?;
         let is_terminator = kind.is_terminator();
         let function = &mut self.module.functions[state.id];
-        let inst = function.add_inst(block, llvm_rust_ir::Instruction { kind });
+        let inst = function.add_inst(block, llvm_rust_ir::Instruction::new(kind));
+        state.instructions.push(inst);
         if let Some(ty) = result_ty {
             let index = (inst_id - state.base) as usize;
             let local = match state.locals.get(index).copied() {
@@ -3778,6 +3965,7 @@ mod tests {
             operand_bundle_tags: Vec::new(),
             sync_scope_names: Vec::new(),
             metadata_ids: Vec::new(),
+            metadata_kinds: FastHashMap::default(),
             next_metadata_id: 0,
             next_unnamed: 0,
             slot_symbols: Vec::new(),
@@ -4031,6 +4219,7 @@ mod tests {
             current_block: 0,
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
+            instructions: Vec::new(),
         };
         let error = reader
             .resolve_value(&mut state, 0)
@@ -4056,6 +4245,7 @@ mod tests {
             current_block: 0,
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
+            instructions: Vec::new(),
         };
         let record = Record {
             code: FUNC_INST_VAARG,
@@ -4081,6 +4271,7 @@ mod tests {
             current_block: 0,
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
+            instructions: Vec::new(),
         };
         for code in [
             FUNC_INST_EXTRACTVAL,
@@ -4159,7 +4350,7 @@ mod tests {
             .expect_err("blockaddress without a block must fail");
     }
     #[test]
-    fn rejects_metadata_attachment_blocks() {
+    fn accepts_empty_metadata_attachment_blocks() {
         let mut reader = test_reader(Vec::new());
         let ret = reader.module.types.void();
         let ty = reader.module.types.function(ret, Vec::new(), false);
@@ -4175,10 +4366,9 @@ mod tests {
                 items: Vec::new(),
             })],
         };
-        let error = reader
+        reader
             .read_body(&block)
-            .expect_err("metadata attachments must be rejected");
-        assert!(error.message.contains("metadata attachments"), "{error}");
+            .expect("empty metadata attachment blocks are valid");
     }
 
     #[test]

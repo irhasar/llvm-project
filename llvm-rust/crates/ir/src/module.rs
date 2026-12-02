@@ -8,7 +8,7 @@ use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::function::{FuncId, Function};
-use crate::inst::InstKind;
+use crate::inst::{InstKind, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
@@ -52,7 +52,124 @@ pub struct Global {
     pub addrspace: u32,
     pub align: Option<u64>,
     pub section: Option<Rc<str>>,
+    pub partition: Option<Rc<str>>,
+    pub code_model: CodeModel,
+    pub no_sanitize_address: bool,
+    pub no_sanitize_hwaddress: bool,
+    pub sanitize_memtag: bool,
+    pub sanitize_address_dyninit: bool,
     pub comdat: Option<Symbol>,
+    pub metadata: Option<Box<Vec<MetadataAttachment>>>,
+}
+
+/// LLVM global-variable code model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodeModel {
+    #[default]
+    None,
+    Tiny,
+    Small,
+    Kernel,
+    Medium,
+    Large,
+}
+
+impl CodeModel {
+    pub const fn as_str(self) -> Option<&'static str> {
+        Some(match self {
+            Self::None => return None,
+            Self::Tiny => "tiny",
+            Self::Small => "small",
+            Self::Kernel => "kernel",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        })
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "tiny" => Self::Tiny,
+            "small" => Self::Small,
+            "kernel" => Self::Kernel,
+            "medium" => Self::Medium,
+            "large" => Self::Large,
+            _ => return None,
+        })
+    }
+
+    pub const fn bitcode_code(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Tiny => 1,
+            Self::Small => 2,
+            Self::Kernel => 3,
+            Self::Medium => 4,
+            Self::Large => 5,
+        }
+    }
+
+    pub const fn from_bitcode(code: u64) -> Option<Self> {
+        Some(match code {
+            0 => Self::None,
+            1 => Self::Tiny,
+            2 => Self::Small,
+            3 => Self::Kernel,
+            4 => Self::Medium,
+            5 => Self::Large,
+            _ => return None,
+        })
+    }
+}
+
+/// Bit for `no_sanitize_address` in the bitcode global sanitizer mask.
+pub const GLOBAL_SANITIZE_NO_ADDRESS: u8 = 1;
+/// Bit for `no_sanitize_hwaddress`.
+pub const GLOBAL_SANITIZE_NO_HWADDRESS: u8 = 2;
+/// Bit for `sanitize_memtag`.
+pub const GLOBAL_SANITIZE_MEMTAG: u8 = 4;
+/// Bit for `sanitize_address_dyninit`.
+pub const GLOBAL_SANITIZE_ADDRESS_DYNINIT: u8 = 8;
+/// All global sanitizer bits understood by LLVM 19.
+pub const GLOBAL_SANITIZE_ALL: u8 = GLOBAL_SANITIZE_NO_ADDRESS
+    | GLOBAL_SANITIZE_NO_HWADDRESS
+    | GLOBAL_SANITIZE_MEMTAG
+    | GLOBAL_SANITIZE_ADDRESS_DYNINIT;
+
+impl Global {
+    /// Packs the global sanitizer flags into LLVM's bitcode mask.
+    pub const fn sanitizer_mask(&self) -> u8 {
+        (if self.no_sanitize_address {
+            GLOBAL_SANITIZE_NO_ADDRESS
+        } else {
+            0
+        }) | (if self.no_sanitize_hwaddress {
+            GLOBAL_SANITIZE_NO_HWADDRESS
+        } else {
+            0
+        }) | (if self.sanitize_memtag {
+            GLOBAL_SANITIZE_MEMTAG
+        } else {
+            0
+        }) | (if self.sanitize_address_dyninit {
+            GLOBAL_SANITIZE_ADDRESS_DYNINIT
+        } else {
+            0
+        })
+    }
+}
+
+impl Global {
+    /// Returns metadata attachments on this global object.
+    #[inline]
+    pub fn metadata(&self) -> &[MetadataAttachment] {
+        self.metadata.as_deref().map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Replaces metadata attachments on this global object.
+    #[inline]
+    pub fn set_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
+        self.metadata = (!attachments.is_empty()).then(|| Box::new(attachments));
+    }
 }
 
 /// COMDAT selection kind.
@@ -189,14 +306,19 @@ impl MetadataNodeKey {
         canonical: &FastHashMap<MetadataId, MetadataId>,
         order: &FastHashMap<MetadataId, usize>,
         id: MetadataId,
+        metadata: &Arena<Metadata>,
     ) -> Self {
         let current_order = order.get(&id).copied().unwrap_or(id.index());
         let operand_key = |operand: &MetadataOperand| match operand {
             MetadataOperand::Null => MetadataOperandKey::Null,
             MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
                 let child = resolved_metadata_id(canonical, *child);
+                let scalar = matches!(
+                    metadata.try_get(child),
+                    Some(Metadata::String(_) | Metadata::Value { .. })
+                );
                 let child_order = order.get(&child).copied().unwrap_or(child.index());
-                if child == id || child_order > current_order {
+                if !scalar && (child == id || child_order > current_order) {
                     MetadataOperandKey::Forward(child)
                 } else {
                     MetadataOperandKey::Node(child)
@@ -558,6 +680,13 @@ impl Module {
         }
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for function_id in function_ids {
+            let mut attachments = self.functions[function_id].metadata().to_vec();
+            if !attachments.is_empty() {
+                remap_attachment_list(&mut attachments, |id| {
+                    redirects.get(&id).copied().unwrap_or(id)
+                });
+                self.functions[function_id].set_metadata(attachments);
+            }
             let inst_ids: Vec<_> = self.functions[function_id]
                 .insts
                 .iter()
@@ -568,6 +697,7 @@ impl Module {
                 for_each_operand_mut(&mut inst.kind, |operand| {
                     remap_operand_metadata(operand, redirects);
                 });
+                remap_inst_metadata(inst, |id| redirects.get(&id).copied().unwrap_or(id));
             }
             if let Some(operand) = self.functions[function_id].personality_mut() {
                 remap_operand_metadata(operand, redirects);
@@ -577,6 +707,16 @@ impl Module {
             }
             if let Some(operand) = self.functions[function_id].prologue_mut() {
                 remap_operand_metadata(operand, redirects);
+            }
+        }
+        let global_ids: Vec<GlobalId> = self.globals.iter().map(|(id, _)| id).collect();
+        for global_id in global_ids {
+            let mut attachments = self.globals[global_id].metadata().to_vec();
+            if !attachments.is_empty() {
+                remap_attachment_list(&mut attachments, |id| {
+                    redirects.get(&id).copied().unwrap_or(id)
+                });
+                self.globals[global_id].set_metadata(attachments);
             }
         }
     }
@@ -641,6 +781,11 @@ impl Module {
 
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for function_id in function_ids {
+            let mut attachments = self.functions[function_id].metadata().to_vec();
+            if !attachments.is_empty() {
+                remap_attachment_list(&mut attachments, |id| resolved_metadata_id(&canonical, id));
+                self.functions[function_id].set_metadata(attachments);
+            }
             let inst_ids: Vec<_> = self.functions[function_id]
                 .insts
                 .iter()
@@ -651,6 +796,7 @@ impl Module {
                 for_each_operand_mut(&mut inst.kind, |operand| {
                     remap_operand_metadata(operand, &canonical);
                 });
+                remap_inst_metadata(inst, |id| resolved_metadata_id(&canonical, id));
             }
             if let Some(operand) = self.functions[function_id].personality_mut() {
                 remap_operand_metadata(operand, &canonical);
@@ -660,6 +806,14 @@ impl Module {
             }
             if let Some(operand) = self.functions[function_id].prologue_mut() {
                 remap_operand_metadata(operand, &canonical);
+            }
+        }
+        let global_ids: Vec<GlobalId> = self.globals.iter().map(|(id, _)| id).collect();
+        for global_id in global_ids {
+            let mut attachments = self.globals[global_id].metadata().to_vec();
+            if !attachments.is_empty() {
+                remap_attachment_list(&mut attachments, |id| resolved_metadata_id(&canonical, id));
+                self.globals[global_id].set_metadata(attachments);
             }
         }
     }
@@ -675,6 +829,23 @@ impl Module {
         ids: &[MetadataId],
         canonical: &mut FastHashMap<MetadataId, MetadataId>,
     ) {
+        let has_node_children = ids.iter().any(|&id| {
+            let target = resolved_metadata_id(canonical, id);
+            let Metadata::Node { operands, .. } = self.metadata(target) else {
+                return false;
+            };
+            operands.iter().any(|operand| match operand {
+                MetadataOperand::Node(_) => true,
+                MetadataOperand::Inline(child) => matches!(
+                    self.metadata(resolved_metadata_id(canonical, *child)),
+                    Metadata::Node { .. }
+                ),
+                MetadataOperand::Null => false,
+            })
+        });
+        if !has_node_children {
+            return;
+        }
         let mut rank = FastHashMap::default();
         for (index, &id) in ids.iter().enumerate() {
             rank.entry(id).or_insert(index);
@@ -896,7 +1067,13 @@ impl Module {
                         let target = if distinct {
                             id
                         } else {
-                            let key = MetadataNodeKey::new(&operands, canonical, order, id);
+                            let key = MetadataNodeKey::new(
+                                &operands,
+                                canonical,
+                                order,
+                                id,
+                                &self.metadata,
+                            );
                             match nodes.get(&key).copied() {
                                 Some(existing) => existing,
                                 None => {
@@ -949,7 +1126,15 @@ impl Module {
 
     fn live_metadata_with_order(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
         let mut live = FastHashSet::default();
+        for (_, global) in self.globals.iter() {
+            for attachment in global.metadata() {
+                stack.push(attachment.node);
+            }
+        }
         for (_, function) in self.functions.iter() {
+            for attachment in function.metadata() {
+                stack.push(attachment.node);
+            }
             for operand in [
                 function.personality(),
                 function.prefix(),
@@ -963,6 +1148,9 @@ impl Module {
                 }
             }
             for (_, inst) in function.insts.iter() {
+                for attachment in inst.metadata() {
+                    stack.push(attachment.node);
+                }
                 let data = match &inst.kind {
                     InstKind::Call { data, .. }
                     | InstKind::Invoke { data, .. }
@@ -1031,6 +1219,47 @@ impl Module {
                     if matches!(self.metadata(*child), Metadata::Node { .. }) {
                         stack.push(*child);
                     }
+                }
+            }
+        }
+        let mut attachment_roots = Vec::new();
+        for (_, global) in self.globals.iter() {
+            for attachment in global.metadata() {
+                if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                    attachment_roots.push(attachment.node);
+                }
+            }
+        }
+        for (_, function) in self.functions.iter() {
+            for attachment in function.metadata() {
+                if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                    attachment_roots.push(attachment.node);
+                }
+            }
+            for (_, inst) in function.insts.iter() {
+                for attachment in inst.metadata() {
+                    if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                        attachment_roots.push(attachment.node);
+                    }
+                }
+            }
+        }
+        stack.extend(attachment_roots.into_iter().rev());
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            ordered.push(id);
+            let Metadata::Node { operands, .. } = self.metadata(id) else {
+                continue;
+            };
+            for operand in operands.iter().rev() {
+                let (MetadataOperand::Node(child) | MetadataOperand::Inline(child)) = operand
+                else {
+                    continue;
+                };
+                if matches!(self.metadata(*child), Metadata::Node { .. }) {
+                    stack.push(*child);
                 }
             }
         }
@@ -1191,7 +1420,14 @@ impl Module {
             addrspace: 0,
             align: None,
             section: None,
+            partition: None,
+            code_model: CodeModel::None,
+            no_sanitize_address: false,
+            no_sanitize_hwaddress: false,
+            sanitize_memtag: false,
+            sanitize_address_dyninit: false,
             comdat: None,
+            metadata: None,
         });
         self.global_names.insert(name, id);
         id
@@ -1991,7 +2227,14 @@ mod tests {
             addrspace: 0,
             align: None,
             section: None,
+            partition: None,
+            code_model: CodeModel::None,
+            no_sanitize_address: false,
+            no_sanitize_hwaddress: false,
+            sanitize_memtag: false,
+            sanitize_address_dyninit: false,
             comdat: None,
+            metadata: None,
         };
         let global_id = module.add_global(global);
         module.mark_unnamed_global(global_id);
@@ -2017,7 +2260,14 @@ mod tests {
             addrspace: 0,
             align: None,
             section: None,
+            partition: None,
+            code_model: CodeModel::None,
+            no_sanitize_address: false,
+            no_sanitize_hwaddress: false,
+            sanitize_memtag: false,
+            sanitize_address_dyninit: false,
             comdat: None,
+            metadata: None,
         };
         module.add_global(named);
         assert!(!module.unnamed_function_slots.is_empty());
@@ -2401,6 +2651,23 @@ pub(crate) fn resolve_local_operand_types(function: &mut Function, types: &TypeT
                 }
             }
         });
+    }
+}
+
+fn remap_inst_metadata(inst: &mut Instruction, mut remap: impl FnMut(MetadataId) -> MetadataId) {
+    if let Some(attachments) = inst.metadata.as_mut() {
+        for attachment in attachments.iter_mut() {
+            attachment.node = remap(attachment.node);
+        }
+    }
+}
+
+fn remap_attachment_list(
+    attachments: &mut [MetadataAttachment],
+    mut remap: impl FnMut(MetadataId) -> MetadataId,
+) {
+    for attachment in attachments {
+        attachment.node = remap(attachment.node);
     }
 }
 

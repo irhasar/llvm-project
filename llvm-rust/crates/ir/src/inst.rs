@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::constant::ConstId;
 use crate::function::BlockId;
+use crate::module::MetadataId;
 use crate::ty::TypeId;
 use crate::value::Operand;
 
@@ -708,10 +709,61 @@ impl fmt::Display for Attribute {
     }
 }
 
+/// One opaque metadata attachment on an instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataAttachment {
+    pub kind: String,
+    pub node: MetadataId,
+}
+
+/// Inserts an attachment, replacing an earlier node for the same kind.
+pub fn set_metadata_attachment(
+    attachments: &mut Vec<MetadataAttachment>,
+    attachment: MetadataAttachment,
+) {
+    if let Some(existing) = attachments
+        .iter_mut()
+        .find(|existing| existing.kind == attachment.kind)
+    {
+        *existing = attachment;
+    } else {
+        attachments.push(attachment);
+    }
+}
+
+/// Merges attachments with last-wins semantics for repeated kinds.
+pub fn merge_metadata_attachments(
+    attachments: &mut Vec<MetadataAttachment>,
+    new: impl IntoIterator<Item = MetadataAttachment>,
+) {
+    for attachment in new {
+        set_metadata_attachment(attachments, attachment);
+    }
+}
+
 /// One instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
     pub kind: InstKind,
+    /// Attachments are rare, so keep the per-instruction payload compact.
+    pub metadata: Option<Box<Vec<MetadataAttachment>>>,
+}
+
+impl Instruction {
+    pub fn new(kind: InstKind) -> Self {
+        Self {
+            kind,
+            metadata: None,
+        }
+    }
+
+    pub fn metadata(&self) -> &[MetadataAttachment] {
+        self.metadata.as_deref().map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn set_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
+        self.metadata = (!attachments.is_empty()).then(|| Box::new(attachments));
+    }
 }
 
 /// Clause kind on a legacy `landingpad` instruction.

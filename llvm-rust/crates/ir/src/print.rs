@@ -18,7 +18,7 @@ use crate::names::{
     encode_name_bytes, quote_name, unescape_name, write_metadata_identifier, write_name,
     write_quoted_bytes,
 };
-use crate::ty::{FloatKind, Type, TypeId, write_type, write_u64};
+use crate::ty::{FloatKind, Type, TypeId, write_i128, write_type, write_u64};
 use crate::value::{Operand, OperandKind};
 
 /// Prints a module in canonical textual form.
@@ -56,6 +56,20 @@ pub fn print_module_chunks(
     print_module_into(module, &mut chunk, emit)
 }
 
+fn module_has_body(module: &Module) -> bool {
+    !module.module_asm.is_empty()
+        || module
+            .named_types
+            .iter()
+            .any(|&id| module.types.is_defined(id))
+        || !module.globals.is_empty()
+        || !module.functions.is_empty()
+        || !module.comdats.is_empty()
+        || !module.attr_groups().is_empty()
+        || !module.metadata_nodes.is_empty()
+        || !module.named_metadata.is_empty()
+}
+
 fn print_module_into(
     module: &Module,
     out: &mut String,
@@ -76,9 +90,10 @@ fn print_module_into(
         write_quoted_bytes(out, value.as_bytes());
         out.push('\n');
     }
-    if module.source_filename.is_some()
+    if (module.source_filename.is_some()
         || module.data_layout.is_some()
-        || module.target_triple.is_some()
+        || module.target_triple.is_some())
+        && module_has_body(module)
     {
         out.push('\n');
     }
@@ -126,6 +141,7 @@ fn print_module_into(
         out.push('\n');
     }
 
+    let (ordered_metadata, metadata_ids) = metadata_numbering(module);
     let mut block_slot_cache = FastHashMap::default();
     let globals = module.ordered_globals();
     for id in &globals {
@@ -133,6 +149,7 @@ fn print_module_into(
             module,
             *id,
             &module.globals[*id],
+            &metadata_ids,
             out,
             &mut block_slot_cache,
         );
@@ -147,6 +164,7 @@ fn print_module_into(
             module,
             *id,
             &module.globals[*id],
+            &metadata_ids,
             out,
             &mut block_slot_cache,
         );
@@ -159,6 +177,7 @@ fn print_module_into(
             module,
             *id,
             &module.globals[*id],
+            &metadata_ids,
             out,
             &mut block_slot_cache,
         );
@@ -203,7 +222,6 @@ fn print_module_into(
         }
     }
 
-    let (ordered_metadata, metadata_ids) = metadata_numbering(module);
     let mut first_function = true;
     for id in module.ordered_functions() {
         let function = &module.functions[id];
@@ -750,6 +768,7 @@ fn print_global(
     module: &Module,
     id: GlobalId,
     global: &Global,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
     block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
 ) {
@@ -798,6 +817,11 @@ fn print_global(
             }
             write_constant_cached(module, init, out, block_slot_cache);
         }
+        if let Some(partition) = &global.partition {
+            out.push_str(", partition ");
+            write_quoted_bytes(out, &encode_name_bytes(partition));
+        }
+        write_global_attachments(module, global, metadata_ids, out);
         out.push('\n');
         return;
     }
@@ -823,6 +847,26 @@ fn print_global(
         out.push_str(", section ");
         write_quoted_bytes(out, section.as_bytes());
     }
+    if let Some(partition) = &global.partition {
+        out.push_str(", partition ");
+        write_quoted_bytes(out, &encode_name_bytes(partition));
+    }
+    if let Some(model) = global.code_model.as_str() {
+        out.push_str(", code_model ");
+        write_quoted_bytes(out, model.as_bytes());
+    }
+    if global.no_sanitize_address {
+        out.push_str(", no_sanitize_address");
+    }
+    if global.no_sanitize_hwaddress {
+        out.push_str(", no_sanitize_hwaddress");
+    }
+    if global.sanitize_memtag {
+        out.push_str(", sanitize_memtag");
+    }
+    if global.sanitize_address_dyninit {
+        out.push_str(", sanitize_address_dyninit");
+    }
     if let Some(comdat) = global.comdat {
         out.push_str(", comdat");
         if module.name(comdat) != module.name(global.name) {
@@ -835,7 +879,22 @@ fn print_global(
         out.push_str(", align ");
         write_i128(out, i128::from(align));
     }
+    write_global_attachments(module, global, metadata_ids, out);
     out.push('\n');
+}
+
+fn write_global_attachments(
+    module: &Module,
+    global: &Global,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    for attachment in global.metadata() {
+        out.push_str(", !");
+        write_metadata_identifier(out, &attachment.kind);
+        out.push(' ');
+        write_metadata_operand(module, attachment.node, metadata_ids, out);
+    }
 }
 
 fn print_function(
@@ -855,6 +914,15 @@ fn print_function(
     } else {
         "define "
     });
+    if function.is_declaration {
+        for attachment in function.metadata() {
+            out.push('!');
+            write_metadata_identifier(out, &attachment.kind);
+            out.push(' ');
+            write_metadata_operand(module, attachment.node, metadata_ids, out);
+            out.push(' ');
+        }
+    }
     if function.linkage != Linkage::External {
         out.push_str(function.linkage.as_str());
         out.push(' ');
@@ -974,6 +1042,12 @@ fn print_function(
     if function.is_declaration {
         out.push('\n');
         return;
+    }
+    for attachment in function.metadata() {
+        out.push_str(" !");
+        write_metadata_identifier(out, &attachment.kind);
+        out.push(' ');
+        write_metadata_operand(module, attachment.node, metadata_ids, out);
     }
     out.push_str(" {\n");
     let predecessors = block_predecessors(function);
@@ -1787,6 +1861,12 @@ fn write_instruction(
         }
         InstKind::Unreachable => out.push_str("unreachable"),
     }
+    for attachment in inst.metadata() {
+        out.push_str(", !");
+        write_metadata_identifier(out, &attachment.kind);
+        out.push(' ');
+        write_metadata_operand(module, attachment.node, metadata_ids, out);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2362,26 +2442,6 @@ fn write_const_value(
             write_metadata_inline(module, id, &FastHashMap::default(), out)
         }
     }
-}
-
-fn write_i128(out: &mut String, value: i128) {
-    let negative = value < 0;
-    let mut magnitude = value.unsigned_abs();
-    let mut buffer = [0u8; 40];
-    let mut cursor = buffer.len();
-    loop {
-        cursor -= 1;
-        buffer[cursor] = b'0' + (magnitude % 10) as u8;
-        magnitude /= 10;
-        if magnitude == 0 {
-            break;
-        }
-    }
-    if negative {
-        cursor -= 1;
-        buffer[cursor] = b'-';
-    }
-    out.push_str(core::str::from_utf8(&buffer[cursor..]).expect("decimal digits"));
 }
 
 fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {

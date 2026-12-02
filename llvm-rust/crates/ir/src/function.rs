@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
 
-use crate::inst::{Attribute, InstId, Instruction};
+use crate::inst::{Attribute, InstId, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
 use crate::ty::{INVALID_TYPE, TypeId};
 use crate::value::Operand;
@@ -214,7 +214,7 @@ impl Block {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FunctionExtras {
     local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
-    param_attrs: FastHashMap<LocalId, Arc<Vec<Attribute>>>,
+    param_attrs: Vec<Option<Arc<Vec<Attribute>>>>,
     inst_result_overflow: FastHashMap<InstId, LocalId>,
     block_order: Vec<BlockId>,
     align: Option<u64>,
@@ -225,6 +225,7 @@ struct FunctionExtras {
     personality: Option<Operand>,
     prefix: Option<Operand>,
     prologue: Option<Operand>,
+    metadata: Option<Vec<MetadataAttachment>>,
 }
 
 impl FunctionExtras {
@@ -242,6 +243,7 @@ impl FunctionExtras {
             && self.personality.is_none()
             && self.prefix.is_none()
             && self.prologue.is_none()
+            && self.metadata.is_none()
     }
 }
 
@@ -460,6 +462,22 @@ impl Function {
         self.set_extra(prologue, |extras| &mut extras.prologue);
     }
 
+    /// Returns metadata attachments on this function.
+    #[inline]
+    pub fn metadata(&self) -> &[MetadataAttachment] {
+        self.extras
+            .as_deref()
+            .and_then(|extras| extras.metadata.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// Replaces metadata attachments on this function.
+    #[inline]
+    pub fn set_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
+        let attachments = (!attachments.is_empty()).then_some(attachments);
+        self.set_extra(attachments, |extras| &mut extras.metadata);
+    }
+
     /// Creates an empty function with room for a typical body.
     pub fn with_capacity(
         name: Symbol,
@@ -544,10 +562,12 @@ impl Function {
         self.param_count += 1;
         let attrs = attrs.into();
         if !attrs.is_empty() {
-            self.extras
-                .get_or_insert_with(Default::default)
-                .param_attrs
-                .insert(id, attrs);
+            let param_attrs = &mut self.extras.get_or_insert_with(Default::default).param_attrs;
+            let index = id as usize;
+            if param_attrs.len() <= index {
+                param_attrs.resize_with(index + 1, || None);
+            }
+            param_attrs[index] = Some(attrs);
         }
         id
     }
@@ -568,7 +588,8 @@ impl Function {
         let index = u32::try_from(index).ok()?;
         self.extras
             .as_ref()
-            .and_then(|extras| extras.param_attrs.get(&index))
+            .and_then(|extras| extras.param_attrs.get(index as usize))
+            .and_then(Option::as_ref)
     }
 
     /// Replaces the attributes of parameter `index`.
@@ -576,15 +597,19 @@ impl Function {
         let index = u32::try_from(index).expect("parameter index exceeds u32");
         assert!(index < self.param_count, "parameter index out of range");
         if attrs.is_empty() {
-            if let Some(extras) = &mut self.extras {
-                extras.param_attrs.remove(&index);
+            if let Some(extras) = &mut self.extras
+                && let Some(slot) = extras.param_attrs.get_mut(index as usize)
+            {
+                *slot = None;
             }
             return;
         }
-        self.extras
-            .get_or_insert_with(Default::default)
-            .param_attrs
-            .insert(index, attrs);
+        let param_attrs = &mut self.extras.get_or_insert_with(Default::default).param_attrs;
+        let position = index as usize;
+        if param_attrs.len() <= position {
+            param_attrs.resize_with(position + 1, || None);
+        }
+        param_attrs[position] = Some(attrs);
     }
 
     /// Adds an instruction result slot.
@@ -1002,6 +1027,7 @@ mod tests {
             entry,
             Instruction {
                 kind: InstKind::Unreachable,
+                metadata: None,
             },
         );
         let local = function.add_local(None, 2, inst);
@@ -1021,6 +1047,7 @@ mod tests {
             entry,
             Instruction {
                 kind: InstKind::Unreachable,
+                metadata: None,
             },
         );
         let local = function.add_local(None, 2, inst);
@@ -1041,6 +1068,7 @@ mod tests {
             entry,
             Instruction {
                 kind: InstKind::Unreachable,
+                metadata: None,
             },
         );
         let local = function.forward_local(Symbol::from_raw(7), 2);
@@ -1061,6 +1089,7 @@ mod tests {
             entry,
             Instruction {
                 kind: InstKind::Unreachable,
+                metadata: None,
             },
         );
         let local = function.add_local(None, 2, inst);
@@ -1089,6 +1118,7 @@ mod tests {
             entry,
             Instruction {
                 kind: InstKind::Unreachable,
+                metadata: None,
             },
         );
         let local = function.add_local(None, 2, inst);
@@ -1207,6 +1237,7 @@ mod tests {
             entry,
             Instruction {
                 kind: InstKind::Unreachable,
+                metadata: None,
             },
         );
         let local = function.add_local(None, 2, inst);

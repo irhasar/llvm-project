@@ -19,8 +19,10 @@ pub mod value;
 pub mod verify;
 
 pub use attrs::{
-    MEMORY_EFFECT_ARG, MEMORY_EFFECT_INACCESSIBLE, MEMORY_EFFECT_OTHER, ParsedMemory,
-    is_absent_vscale_range, parse_memory_attribute_parts, parse_modref,
+    ALLOCKIND_ALIGNED, ALLOCKIND_ALLOC, ALLOCKIND_FREE, ALLOCKIND_REALLOC, ALLOCKIND_UNINITIALIZED,
+    ALLOCKIND_ZEROED, MEMORY_EFFECT_ARG, MEMORY_EFFECT_INACCESSIBLE, MEMORY_EFFECT_OTHER,
+    ParsedMemory, allockind_text, is_absent_vscale_range, parse_allockind,
+    parse_memory_attribute_parts, parse_modref,
 };
 pub use constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 pub use function::{Block, BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, Local, LocalId};
@@ -28,12 +30,15 @@ pub use function::{calling_conv_name, parse_calling_conv};
 pub use inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CatchSwitchData, CmpXchgData,
     FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind, Instruction,
-    IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind, UnOp,
+    IntFlags, LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, UnOp,
+    merge_metadata_attachments, set_metadata_attachment,
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{
-    Comdat, ComdatSelection, Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand,
-    Module, ThreadLocal, canonicalize_data_layout,
+    CodeModel, Comdat, ComdatSelection, GLOBAL_SANITIZE_ADDRESS_DYNINIT, GLOBAL_SANITIZE_ALL,
+    GLOBAL_SANITIZE_MEMTAG, GLOBAL_SANITIZE_NO_ADDRESS, GLOBAL_SANITIZE_NO_HWADDRESS, Global,
+    GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module, ThreadLocal,
+    canonicalize_data_layout,
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{
