@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod attrs;
 pub mod constant;
 pub mod function;
 pub mod inst;
@@ -17,6 +18,10 @@ pub mod ty;
 pub mod value;
 pub mod verify;
 
+pub use attrs::{
+    MEMORY_EFFECT_ARG, MEMORY_EFFECT_INACCESSIBLE, MEMORY_EFFECT_OTHER, ParsedMemory,
+    is_absent_vscale_range, parse_memory_attribute_parts, parse_modref,
+};
 pub use constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 pub use function::{Block, BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, Local, LocalId};
 pub use function::{calling_conv_name, parse_calling_conv};

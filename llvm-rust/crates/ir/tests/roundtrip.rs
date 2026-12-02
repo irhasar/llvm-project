@@ -929,6 +929,154 @@ attributes #1 = { allocsize(1) }
 }
 
 #[test]
+fn duplicate_attribute_groups_merge_by_key() {
+    let source = r#"
+define void @f() #0 {
+entry:
+  ret void
+}
+
+attributes #0 = { null_pointer_is_valid }
+attributes #0 = { nounwind "custom"="one" }
+attributes #0 = { nounwind "custom"="two" cold }
+"#;
+    let module = parse_module(source).expect("parse merged groups");
+    assert_eq!(
+        module.attr_group_text(0),
+        Some(r#"null_pointer_is_valid nounwind "custom"="two" cold"#)
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("null_pointer_is_valid"), "{printed}");
+    assert!(printed.contains("nounwind"), "{printed}");
+    assert!(printed.contains(r#""custom"="two""#), "{printed}");
+    assert!(printed.contains("cold"), "{printed}");
+
+    let legacy = parse_module_with_options(
+        source,
+        ParseOptions {
+            llvm19_compat: true,
+        },
+    )
+    .expect("parse LLVM 19 duplicate groups");
+    assert_eq!(
+        legacy.attr_group_text(0),
+        Some(r#"nounwind "custom"="two" cold"#)
+    );
+
+    let quoted = r#"
+define void @g() #0 {
+entry:
+  ret void
+}
+
+attributes #0 = { "custom"="keep align 16 here" }
+attributes #0 = { align=16 }
+"#;
+    let module = parse_module(quoted).expect("parse quoted merged group");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(r#""custom"="keep align 16 here""#),
+        "{printed}"
+    );
+    let id = module.ordered_functions()[0];
+    assert_eq!(module.functions[id].align(), Some(16));
+}
+
+#[test]
+fn repeated_group_memory_effects_replace_legacy_spelling() {
+    let source = r#"
+declare i32 @load(ptr) #0
+
+attributes #0 = { readnone }
+attributes #0 = { memory(read) }
+"#;
+    let module = parse_module(source).expect("parse repeated memory groups");
+    assert_eq!(module.attr_group_text(0), Some("memory(read)"));
+}
+
+#[test]
+fn repeated_group_legacy_memory_is_intersected_before_replacement() {
+    let source = r#"
+declare void @f() #0
+
+attributes #0 = { readonly argmemonly }
+attributes #0 = { memory(readwrite) }
+"#;
+    let module = parse_module(source).expect("parse legacy memory groups");
+    assert_eq!(module.attr_group_text(0), Some("memory(readwrite)"));
+
+    let intersection = r#"
+declare void @g() #0
+
+attributes #0 = { readnone }
+attributes #0 = { readonly argmemonly }
+"#;
+    let module = parse_module(intersection).expect("parse legacy memory intersection");
+    assert_eq!(module.attr_group_text(0), Some("memory(argmem: read)"));
+}
+
+#[test]
+fn repeated_group_preserves_target_memory_from_later_definition() {
+    let source = r#"
+declare void @f() #0
+
+attributes #0 = { readnone }
+attributes #0 = { memory(argmem: read, target_mem0: read) }
+"#;
+    let module = parse_module(source).expect("parse target memory groups");
+    assert_eq!(
+        module.attr_group_text(0),
+        Some("memory(argmem: read, target_mem0: read)")
+    );
+}
+
+#[test]
+fn malformed_memory_clause_is_rejected_before_legacy_merge() {
+    let cases = [
+        r#"
+declare void @f() #0
+attributes #0 = { memory(raed) }
+"#,
+        r#"
+declare void @f() #0
+attributes #0 = { nounwind }
+attributes #0 = { readonly memory(raed) }
+"#,
+    ];
+    for source in cases {
+        let error = parse_module(source).expect_err("malformed memory must fail");
+        assert!(
+            error.message.contains("memory"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
+fn repeated_group_ignores_absent_vscale_range() {
+    let source = r#"
+declare void @f() #0
+
+attributes #0 = { nounwind }
+attributes #0 = { vscale_range(2) vscale_range(0) }
+"#;
+    let module = parse_module(source).expect("parse vscale groups");
+    assert_eq!(
+        module.attr_group_text(0),
+        Some("nounwind vscale_range(2,2)")
+    );
+
+    let zero_first = r#"
+declare void @g() #0
+
+attributes #0 = { vscale_range(0) }
+attributes #0 = { vscale_range(2) }
+"#;
+    let module = parse_module(zero_first).expect("parse zero-first vscale groups");
+    assert_eq!(module.attr_group_text(0), Some("vscale_range(2,2)"));
+}
+
+#[test]
 fn zero_vscale_group_does_not_replace_a_range() {
     let source = r#"
 declare void @f() #0 #1
@@ -2596,11 +2744,64 @@ fn cyclic_metadata_keeps_shared_and_separate_nodes() {
 "#;
     let module = parse_module(source).expect("parse cyclic metadata");
     let roots = &module.named_metadata[0].1;
-    assert_ne!(
+    assert_eq!(
         roots[0], roots[2],
-        "self-referential nodes must stay separate"
+        "equivalent self-referential tuples share one distinct node"
     );
     assert_ne!(roots[0], roots[1], "the middle root must stay separate");
+    assert!(
+        matches!(
+            module.metadata(roots[0]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "shared self-referential node must be distinct"
+    );
+}
+
+#[test]
+fn shared_acyclic_metadata_around_forward_child() {
+    let source = r#"
+!n = !{!0, !2}
+!0 = !{!1}
+!1 = !{}
+!2 = !{!1}
+"#;
+    let module = parse_module(source).expect("parse shared acyclic metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1]);
+    assert!(
+        matches!(
+            module.metadata(roots[0]),
+            Metadata::Node {
+                distinct: false,
+                ..
+            }
+        ),
+        "shared acyclic tuple must stay non-distinct"
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0}"), "{printed}");
+}
+
+#[test]
+fn shared_cyclic_metadata_with_extra_operands_is_distinct() {
+    let source = r#"
+!n = !{!1, !2}
+!1 = !{i32 1, !2}
+!2 = !{i32 1, !2}
+"#;
+    let module = parse_module(source).expect("parse shared cyclic metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1]);
+    assert!(
+        matches!(
+            module.metadata(roots[0]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "shared self-referential node must be distinct"
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("distinct !{i32 1"), "{printed}");
 }
 
 #[test]
@@ -2737,6 +2938,104 @@ fn escaped_string_does_not_reserve_the_rest_of_the_file() {
         "escaped string capacity {} reserves the file tail",
         bytes.capacity()
     );
+}
+
+#[test]
+fn forward_and_backward_metadata_children_share_after_resolution() {
+    let source = r#"
+!n = !{!1, !3}
+!0 = !{}
+!1 = !{!4}
+!2 = !{!0}
+!3 = !{!2}
+!4 = !{!0}
+"#;
+    let module = parse_module(source).expect("parse forward/backward metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1]);
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0}"), "{printed}");
+}
+
+#[test]
+fn successive_child_merges_requeue_parents() {
+    let source = r#"
+!n = !{!0, !1, !2, !3, !4, !5, !6, !7}
+!0 = !{!4}
+!1 = !{!2}
+!2 = !{!5}
+!3 = !{!6}
+!5 = !{!7}
+!7 = !{}
+!6 = !{!7}
+!4 = !{!6}
+"#;
+    let module = parse_module(source).expect("parse repeated child redirects");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(
+        roots[0], roots[1],
+        "parents of the first redirect must follow it"
+    );
+    assert_eq!(
+        roots[2], roots[3],
+        "middle tuple must share after the redirect"
+    );
+    assert_eq!(roots[3], roots[4], "the surviving child must share too");
+    assert_eq!(roots[5], roots[6], "terminal tuples must share");
+}
+
+#[test]
+fn wide_metadata_tuple_rekeys_without_retaining_obsolete_keys() {
+    let layers = 1_000;
+    let wide = layers * 2 + 1;
+    let wide_operands = (0..layers)
+        .map(|layer| format!("!{}", layer * 2 + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut source = format!("!n = !{{!{wide}}}\n!{wide} = !{{{wide_operands}}}\n");
+    for layer in 0..layers {
+        let first = layer * 2;
+        let second = first + 1;
+        let child = first + 2;
+        source.push_str(&format!("!{first} = !{{!{child}}}\n"));
+        if layer + 1 == layers {
+            source.push_str(&format!("!{child} = !{{}}\n"));
+            source.push_str(&format!("!{second} = !{{!{child}}}\n"));
+        } else {
+            source.push_str(&format!("!{second} = !{{!{}}}\n", child + 1));
+        }
+    }
+    let module = parse_module(&source).expect("parse wide metadata tuple");
+    assert_eq!(module.named_metadata[0].1.len(), 1);
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!n = !{!0}"),
+        "wide tuple root was not preserved"
+    );
+}
+
+#[test]
+fn parent_first_metadata_chain_merges_without_rescanning() {
+    let layers = 10_000;
+    let mut source = String::from("!n = !{!0, !1}\n");
+    for layer in 0..layers {
+        let first = layer * 2;
+        let second = first + 1;
+        let child = first + 2;
+        let second_child = if child < layers * 2 {
+            child + 1
+        } else {
+            layers * 2
+        };
+        source.push_str(&format!("!{first} = !{{!{child}}}\n"));
+        source.push_str(&format!("!{second} = !{{!{second_child}}}\n"));
+    }
+    source.push_str(&format!("!{} = !{{}}\n", layers * 2));
+    let module = parse_module(&source).expect("parse parent-first metadata chain");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1]);
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0}"), "roots were not shared");
 }
 
 #[test]

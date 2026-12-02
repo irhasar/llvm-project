@@ -168,25 +168,64 @@ enum MetadataValueKey {
     Unsupported(TypeId, ConstId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MetadataOperandKey {
+    Null,
+    Node(MetadataId),
+    Forward(MetadataId),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum MetadataNodeKey {
     Empty,
-    One(Option<MetadataId>),
-    Two(Option<MetadataId>, Option<MetadataId>),
-    Many(Vec<Option<MetadataId>>),
+    One(MetadataOperandKey),
+    Two(MetadataOperandKey, MetadataOperandKey),
+    Many(Vec<MetadataOperandKey>),
 }
 
 impl MetadataNodeKey {
-    fn new(operands: &[MetadataOperand]) -> Self {
-        let operand_id = |operand: &MetadataOperand| match operand {
-            MetadataOperand::Null => None,
-            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
+    fn new(
+        operands: &[MetadataOperand],
+        canonical: &FastHashMap<MetadataId, MetadataId>,
+        order: &FastHashMap<MetadataId, usize>,
+        id: MetadataId,
+    ) -> Self {
+        let current_order = order.get(&id).copied().unwrap_or(id.index());
+        let operand_key = |operand: &MetadataOperand| match operand {
+            MetadataOperand::Null => MetadataOperandKey::Null,
+            MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                let child = resolved_metadata_id(canonical, *child);
+                let child_order = order.get(&child).copied().unwrap_or(child.index());
+                if child == id || child_order > current_order {
+                    MetadataOperandKey::Forward(child)
+                } else {
+                    MetadataOperandKey::Node(child)
+                }
+            }
         };
         match operands {
             [] => Self::Empty,
-            [operand] => Self::One(operand_id(operand)),
-            [first, second] => Self::Two(operand_id(first), operand_id(second)),
-            _ => Self::Many(operands.iter().map(operand_id).collect()),
+            [operand] => Self::One(operand_key(operand)),
+            [first, second] => Self::Two(operand_key(first), operand_key(second)),
+            _ => Self::Many(operands.iter().map(operand_key).collect()),
+        }
+    }
+
+    fn resolved(
+        operands: &[MetadataOperand],
+        canonical: &FastHashMap<MetadataId, MetadataId>,
+    ) -> Self {
+        let operand_key = |operand: &MetadataOperand| match operand {
+            MetadataOperand::Null => MetadataOperandKey::Null,
+            MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                MetadataOperandKey::Node(resolved_metadata_id(canonical, *child))
+            }
+        };
+        match operands {
+            [] => Self::Empty,
+            [operand] => Self::One(operand_key(operand)),
+            [first, second] => Self::Two(operand_key(first), operand_key(second)),
+            _ => Self::Many(operands.iter().map(operand_key).collect()),
         }
     }
 }
@@ -561,7 +600,12 @@ impl Module {
         let mut canonical = std::mem::take(&mut self.metadata_redirects);
         let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let mut values: FastHashMap<MetadataValueKey, MetadataId> = FastHashMap::default();
-        self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values);
+        let mut order = FastHashMap::default();
+        for (index, id) in self.metadata_nodes.iter().enumerate() {
+            order.entry(*id).or_insert(index);
+        }
+        self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values, &order);
+        self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
         if canonical.iter().all(|(id, target)| id == target) {
             return;
         }
@@ -620,12 +664,134 @@ impl Module {
         }
     }
 
+    /// Merges non-distinct acyclic nodes by their resolved operands.
+    ///
+    /// The first pass keeps forward placeholders apart so cyclic tuples can
+    /// share before substitution. Once children are resolved, tuples that only
+    /// differed by whether an operand was written before or after its
+    /// definition must collapse to one identity.
+    fn uniquify_acyclic_metadata_nodes(
+        &mut self,
+        ids: &[MetadataId],
+        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+    ) {
+        let mut rank = FastHashMap::default();
+        for (index, &id) in ids.iter().enumerate() {
+            rank.entry(id).or_insert(index);
+        }
+
+        let mut parents: FastHashMap<MetadataId, FastHashSet<MetadataId>> = FastHashMap::default();
+        let mut queue = Vec::new();
+        let mut queued = FastHashSet::default();
+        for &id in ids {
+            let target = resolved_metadata_id(canonical, id);
+            if target != id {
+                continue;
+            }
+            let Metadata::Node {
+                distinct: false,
+                operands,
+            } = self.metadata(target)
+            else {
+                continue;
+            };
+            if queued.insert(target) {
+                queue.push(target);
+            }
+            for operand in operands {
+                let (MetadataOperand::Inline(child) | MetadataOperand::Node(child)) = operand
+                else {
+                    continue;
+                };
+                let child = resolved_metadata_id(canonical, *child);
+                parents.entry(child).or_default().insert(target);
+            }
+        }
+
+        let mut keys: FastHashMap<MetadataId, MetadataNodeKey> = FastHashMap::default();
+        let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let id = queue[cursor];
+            cursor += 1;
+            queued.remove(&id);
+            let target = resolved_metadata_id(canonical, id);
+            if target != id {
+                continue;
+            }
+            let Metadata::Node {
+                distinct: false,
+                operands,
+            } = self.metadata(target)
+            else {
+                continue;
+            };
+            let key = MetadataNodeKey::resolved(operands, canonical);
+            if keys.get(&target) == Some(&key) && nodes.get(&key) == Some(&target) {
+                continue;
+            }
+            if let Some(old_key) = keys.remove(&target)
+                && nodes.get(&old_key) == Some(&target)
+            {
+                nodes.remove(&old_key);
+            }
+            let Some(existing) = nodes.get(&key).copied() else {
+                nodes.insert(key.clone(), target);
+                keys.insert(target, key);
+                continue;
+            };
+            let existing = resolved_metadata_id(canonical, existing);
+            if existing == target {
+                nodes.insert(key.clone(), target);
+                keys.insert(target, key);
+                continue;
+            }
+            let target_rank = rank.get(&target).copied().unwrap_or(target.index());
+            let existing_rank = rank.get(&existing).copied().unwrap_or(existing.index());
+            let (keep, drop) = if target_rank <= existing_rank {
+                (target, existing)
+            } else {
+                (existing, target)
+            };
+            canonical.insert(drop, keep);
+            for id in [drop, keep] {
+                if let Some(old_key) = keys.remove(&id)
+                    && nodes.get(&old_key) == Some(&id)
+                {
+                    nodes.remove(&old_key);
+                }
+            }
+            nodes.insert(key.clone(), keep);
+            keys.insert(keep, key);
+            if let Some(moving) = parents.remove(&drop) {
+                let keep_parents = parents.entry(keep).or_default();
+                for &parent in &moving {
+                    let parent = resolved_metadata_id(canonical, parent);
+                    keep_parents.insert(parent);
+                    if queued.insert(parent) {
+                        queue.push(parent);
+                    }
+                }
+            }
+        }
+        debug_assert!(
+            nodes
+                .iter()
+                .all(|(key, target)| keys.get(target) == Some(key))
+        );
+        debug_assert!(
+            keys.iter()
+                .all(|(target, key)| nodes.get(key) == Some(target))
+        );
+    }
+
     fn canonicalize_metadata(
         &mut self,
         ids: &[MetadataId],
         canonical: &mut FastHashMap<MetadataId, MetadataId>,
         nodes: &mut FastHashMap<MetadataNodeKey, MetadataId>,
         values: &mut FastHashMap<MetadataValueKey, MetadataId>,
+        order: &FastHashMap<MetadataId, usize>,
     ) {
         enum Frame {
             Enter(MetadataId),
@@ -719,19 +885,18 @@ impl Module {
                             };
                             *child = resolved_metadata_id(canonical, *child);
                         }
-                        let distinct = distinct
-                            || operands.iter().any(|operand| {
-                                matches!(
-                                    operand,
-                                    MetadataOperand::Inline(child)
-                                        | MetadataOperand::Node(child)
-                                        if *child == id
-                                )
-                            });
+                        let self_referential = operands.iter().any(|operand| {
+                            matches!(
+                                operand,
+                                MetadataOperand::Inline(child)
+                                    | MetadataOperand::Node(child)
+                                    if *child == id
+                            )
+                        });
                         let target = if distinct {
                             id
                         } else {
-                            let key = MetadataNodeKey::new(&operands);
+                            let key = MetadataNodeKey::new(&operands, canonical, order, id);
                             match nodes.get(&key).copied() {
                                 Some(existing) => existing,
                                 None => {
@@ -740,8 +905,27 @@ impl Module {
                                 }
                             }
                         };
+                        let target_self_referential = target != id
+                            && operands.iter().any(|operand| {
+                                matches!(
+                                    operand,
+                                    MetadataOperand::Inline(child)
+                                        | MetadataOperand::Node(child)
+                                        if *child == target
+                                )
+                            });
+                        if (self_referential || target_self_referential)
+                            && target != id
+                            && let Metadata::Node { distinct, .. } = self.metadata.get_mut(target)
+                        {
+                            *distinct = true;
+                        }
+                        let node_distinct = distinct || self_referential || target_self_referential;
                         canonical.insert(id, target);
-                        *self.metadata.get_mut(id) = Metadata::Node { distinct, operands };
+                        *self.metadata.get_mut(id) = Metadata::Node {
+                            distinct: node_distinct,
+                            operands,
+                        };
                     }
                 }
             }

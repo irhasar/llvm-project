@@ -121,10 +121,16 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   stored group, not once per referencing declaration. Lists that repeat a
   slot are merged once with LLVM's last-wins rule for the same attribute kind
   or string key, and call-site attribute lists use the same shared
-  representation. Legacy function memory flags are intersected within each
-  inline or numbered-group source, then emitted as one modern `memory(...)`
-  attribute keyed by the memory kind. Numbered groups apply after inline
-  attributes, so a scoped group can override an inline flag. Modern memory
+  representation. Repeated numbered groups merge by key in the target-aware
+  path; legacy memory spellings are resolved to one modern `memory(...)` key
+  per group definition before the later definition replaces it, so a later
+  `memory(read)` cannot leave an earlier `readnone` in place. The `memory(...)`
+  grammar is parsed and validated by the shared IR attribute module before
+  legacy precedence runs, so a malformed clause such as `memory(raed)` is
+  rejected even when a legacy flag would otherwise mask it. The bitcode layer
+  reuses the same syntax parser and applies only format-specific checks.
+  Numbered groups apply after inline attributes, so a scoped group can
+  override an inline flag. Modern memory
   uses LLVM 19's three-location encoding. An explicit errno clause is
   accepted only when it matches the final other-memory effect. On AArch64,
   function and call-site resolution tracks implied target effects: explicit
@@ -148,8 +154,10 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   `u0xA` remain valid block labels. Wrapped attributes, function and call-site
   allocsize parameter bounds, duplicate allocsize indices, and invalid vscale
   bounds are rejected or normalized like LLVM. Attribute groups are merged
-  with inline-first, last-group-wins precedence before verification, and a
-  zero `vscale_range` is treated as absent.
+  with inline-first, last-group-wins precedence before verification. A zero
+  `vscale_range` is treated as absent by the same predicate in the parser,
+  verifier, and bitcode merger, and an absent range never replaces a real one
+  inside a repeated group.
 - `metadata`: module-level `!"..."` byte strings, typed values, uniqued and
   distinct nodes, and named metadata round-trip through text and bitcode.
   Escaped metadata identifiers are decoded before interning and re-encoded
@@ -165,8 +173,19 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   local metadata slot. Numbered strings, equivalent inline and numbered
   children, one-operand self-references, cyclic tuples, and identical
   aggregate metadata values are canonicalized without collapsing distinct
-  identities. Named struct definitions referenced only by metadata are
-  printed. The reader accepts LLVM 19 bulk
+  identities. Equivalent tuples that reference the same forward node share
+  before substitution; if the result is self-referential it becomes one
+  distinct node, matching LLVM. After forward references resolve, non-distinct
+  acyclic tuples are uniqued by their resolved operands even when one operand
+  was written before and another after its definition, so two named roots that
+  surround the same shared child point at one node. This pass starts from every
+  candidate node and requeues only parents whose canonical child changes, so
+  parent-first chains do not rescan the whole metadata arena once per layer.
+  Rekeying a tuple removes its previous key from the lookup index, and merging
+  a child moves its parent dependencies to the surviving representative so a
+  later redirect still requeues them. Both maps therefore keep one key per live
+  representative, even when a wide tuple is rekeyed once per chain layer.
+  Named struct definitions referenced only by metadata are printed. The reader accepts LLVM 19 bulk
   `METADATA_STRINGS`, `METADATA_VALUE`,
   `METADATA_NODE`, `METADATA_DISTINCT_NODE`, `METADATA_NAME`, and
   `METADATA_NAMED_NODE` records, resolves forward node references, rejects
@@ -257,10 +276,10 @@ functions with two identical metadata call arguments each.
 
 ## M1 results
 
-Differential harness: all 60 generic corpus inputs in `tests/corpus/` (59 text
-modules plus the checked-in bitcode fixture) match the selected C++ oracle in
+Differential harness: all 78 generic corpus inputs in `tests/corpus/` (76 text
+modules plus two checked-in bitcode fixtures) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
-target-memory spelling. The latest run against LLVM 19.1.7 (62 PASS, 0 FAIL,
+target-memory spelling. The latest run against LLVM 19.1.7 (80 PASS, 0 FAIL,
 v2 SKIP) covers the metadata writer and reader paths in `metadata`,
 `metadata_call`, `metadata_edge`, and `duplicate_attrs`. The
 `tests/corpus/aarch64_memory.ll` fixture is checked separately against
@@ -286,8 +305,10 @@ modern/legacy memory equivalence, inline legacy flags overridden by numbered
 scoped-memory groups, modern `memory(argmem: ...)`/
 `memory(inaccessiblemem: ...)` forms, AArch64 target-memory validation,
 version-2 decoding, and disassemble/reassemble preservation of conflicting
-default and target access, duplicate attribute groups in a checked-in bitcode
-fixture that is read and reassembled with both Rust tools, unnamed
+default and target access, repeated group memory replacement, shared acyclic
+metadata around a forward child, duplicate attribute groups and an empty VST
+name in checked-in bitcode fixtures that are read and reassembled with both
+Rust tools, unnamed
 value/block numbering, exact shift/divide flags, `phi` self references, and
 aggregate/vector element extraction and insertion (`extractvalue`,
 `insertvalue`, `extractelement`, and `insertelement`), vector integer and
@@ -815,8 +836,10 @@ to the previous binary.
 Group ids and bodies come from untrusted textual IR or bitcode, so those maps
 use the standard library's randomized hasher. The hot compiler-internal maps
 keep the fixed-seed `FastHash` types; the untrusted attribute maps must not let
-an input pick colliding keys. Duplicate `attributes #N` definitions keep the
-first position and the last body, matching LLVM.
+an input pick colliding keys. Repeated `attributes #N` definitions keep the
+first position. Target-aware parsing merges them by attribute key, retaining
+earlier keys and replacing values for keys that recur; the `--llvm19` path
+keeps the last body, matching LLVM 19.
 
 Measurements use the release tools, `taskset -c 0`, eleven timed runs after
 three warmups, and the installed LLVM 19.1.7 `llvm-as`/`llvm-dis`. Inline
@@ -857,9 +880,10 @@ functions, and 3.2x/3.7x at 10,000 functions, with peak RSS at 15.4/32.9 MiB
 against 62.1/138.7 MiB for C++. `tests/bench.py --attr-groups` and
 `tests/bench.py --attr-refs` generate the two shapes, and
 `tests/corpus/unique_attr_groups.ll` covers inline groups in the differential
-suite, and `tests/corpus/duplicate_attr_groups.ll` covers repeated ids. That
-suite now reports 75 pass, 0 fail; `cargo test --workspace` reports 328
-passing tests.
+suite, `tests/corpus/llvm19/duplicate_attr_groups.ll` covers LLVM 19 last-body
+semantics, and `tests/corpus/v2/duplicate_attr_groups_merge.ll` covers
+target-aware key merging. That suite now reports 80 pass, 0 fail;
+`cargo test --workspace` reports 350 passing tests.
 
 ### Numbered local slots
 
@@ -869,7 +893,17 @@ slot-indexed table separate from the quoted-name map, so both spellings
 resolve distinctly. Each `Local` also carries a separate slot flag, and the
 printer and bitcode value symbol table use that flag instead of inferring from
 the text. A quoted name that begins with byte `0x01` therefore keeps its name
-even though its bytes can match the internal numbered-slot spelling.
+even though its bytes can match the internal numbered-slot spelling. Empty
+local names are normalized to unnamed slots in the parser, reader, and writer,
+so `%""` does not consume a named value slot or produce an empty VST record.
+The slot flag shares the packed definition word with the parameter flag and
+instruction index, so `Local` stays 8 bytes and numbered locals do not allocate
+a per-function side set. On the 1,000-function numeric corpus, that moved
+assembly from 12.7 ms to 12.0 ms and disassembly from 9.5 ms to 8.5 ms, with
+peak RSS at 15.4 MiB (11 runs, 3 warmups, CPU 0). At 10,000 functions the same
+corpus measured 95.0 ms Rust against 253.0 ms C++ for assembly and 65.0 ms
+against 187.5 ms for disassembly, with 19.9 MiB against 95.7 MiB peak RSS
+(11 runs, 3 warmups, CPU 0).
 
 Forward numeric references do not advance the implicit result counter. A phi
 may reference a later call result that has no explicit assignment, and that

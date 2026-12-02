@@ -878,6 +878,168 @@ fn normalize_group_attribute(attr: Attribute) -> Attribute {
     Attribute(text)
 }
 
+fn split_attribute_body(text: &str) -> Vec<&str> {
+    let mut attrs = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if ch.is_whitespace() && depth == 0 => {
+                let attr = text[start..offset].trim();
+                if !attr.is_empty() {
+                    attrs.push(attr);
+                }
+                start = offset + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let attr = text[start..].trim();
+    if !attr.is_empty() {
+        attrs.push(attr);
+    }
+    attrs
+}
+
+fn attribute_key(text: &str) -> &str {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('"') {
+        let mut escaped = false;
+        for (offset, ch) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return &text[..offset + 2];
+            }
+        }
+        return text;
+    }
+    let end = text
+        .find(|ch: char| ch == '(' || ch == '=' || ch.is_whitespace())
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+fn legacy_memory_mask(text: &str) -> Option<u8> {
+    Some(match text {
+        "readnone" => 0,
+        "readonly" => 0x15,
+        "writeonly" => 0x2a,
+        "argmemonly" => 0x03,
+        "inaccessiblememonly" => 0x0c,
+        "inaccessiblemem_or_argmemonly" => 0x0f,
+        _ => return None,
+    })
+}
+
+fn is_memory_attribute(text: &str) -> bool {
+    legacy_memory_mask(text.trim()).is_some() || text.trim_start().starts_with("memory(")
+}
+
+fn memory_modref_name(value: u8) -> &'static str {
+    match value {
+        0 => "none",
+        1 => "read",
+        2 => "write",
+        _ => "readwrite",
+    }
+}
+
+fn memory_effects_text(mask: u8) -> String {
+    let arg = mask & 3;
+    let inaccessible = (mask >> 2) & 3;
+    let other = (mask >> 4) & 3;
+    if arg == inaccessible && inaccessible == other {
+        return format!("memory({})", memory_modref_name(arg));
+    }
+    let mut parts = Vec::new();
+    if arg != 0 {
+        parts.push(format!("argmem: {}", memory_modref_name(arg)));
+    }
+    if inaccessible != 0 {
+        parts.push(format!(
+            "inaccessiblemem: {}",
+            memory_modref_name(inaccessible)
+        ));
+    }
+    if other != 0 {
+        // Legacy intersections only leave "other" set when every location has
+        // the same effect, which the branch above already handles.
+        return "memory(readwrite)".to_string();
+    }
+    format!("memory({})", parts.join(", "))
+}
+
+fn canonical_memory_attribute(attrs: &[Attribute]) -> Option<String> {
+    let mut legacy = None;
+    let mut modern = None;
+    for attr in attrs {
+        let text = attr.0.trim();
+        if let Some(mask) = legacy_memory_mask(text) {
+            legacy = Some(legacy.map_or(mask, |current: u8| current & mask));
+        } else if text.starts_with("memory(") {
+            modern = Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    legacy.map(memory_effects_text).or(modern)
+}
+
+fn merge_attribute_group(existing: &str, incoming: &[Attribute]) -> String {
+    let incoming_memory = canonical_memory_attribute(incoming);
+    let mut merged = Vec::new();
+    let mut memory_written = false;
+    for entry in split_attribute_body(existing) {
+        if crate::attrs::is_absent_vscale_range(entry) {
+            continue;
+        }
+        if is_memory_attribute(entry)
+            && let Some(memory) = &incoming_memory
+        {
+            if !memory_written {
+                merged.push(memory.clone());
+                memory_written = true;
+            }
+            continue;
+        }
+        merged.push(entry.to_string());
+    }
+    for attr in incoming {
+        let text = attr.0.trim();
+        if is_memory_attribute(text) || crate::attrs::is_absent_vscale_range(text) {
+            continue;
+        }
+        let key = attribute_key(text);
+        if let Some(entry) = merged.iter_mut().find(|entry| attribute_key(entry) == key) {
+            *entry = attr.0.clone();
+        } else {
+            merged.push(attr.0.clone());
+        }
+    }
+    if let Some(memory) = incoming_memory
+        && !memory_written
+    {
+        merged.push(memory);
+    }
+    merged.join(" ")
+}
+
 fn token_text(kind: &TokenKind<'_>) -> String {
     match kind {
         TokenKind::Local(name) => format!("%{name}"),
@@ -1819,11 +1981,21 @@ impl<'a> Parser<'a> {
             };
             attrs.push(normalize_group_attribute(attr));
         }
-        let text = attrs
-            .into_iter()
-            .map(|attr| attr.0)
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = if self.module.llvm19_compat {
+            attrs
+                .into_iter()
+                .map(|attr| attr.0)
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else if let Some(existing) = self.module.attr_group_text(group).map(str::to_owned) {
+            merge_attribute_group(&existing, &attrs)
+        } else {
+            attrs
+                .into_iter()
+                .map(|attr| attr.0)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         self.module.push_attr_group(group, text);
         self.expect_eol()
     }
@@ -2451,6 +2623,16 @@ impl<'a> Parser<'a> {
             let second = second.unwrap_or(first);
             return Ok(Attribute(format!("vscale_range({first},{second})")));
         }
+        if name == "memory" {
+            if !self.at_punct('(') {
+                return Err(self.error("expected '(' after `memory`"));
+            }
+            self.consume_balanced_text(&mut text)?;
+            if crate::attrs::parse_memory_attribute_parts(&text).is_none() {
+                return Err(self.error(format!("invalid memory attribute `{text}`")));
+            }
+            return Ok(Attribute(text));
+        }
         if is_type_attribute(&name) && self.at_punct('(') {
             self.expect_punct('(')?;
             let ty = self.parse_type()?;
@@ -2621,6 +2803,13 @@ impl<'a> Parser<'a> {
     ) -> Result<(Symbol, Cow<'a, str>, bool)> {
         match name {
             Some((name, numeric)) => {
+                if name.is_empty() {
+                    let value = self.next_value;
+                    self.next_value += 1;
+                    let name = Cow::Owned(value.to_string());
+                    let symbol = self.slot_symbol(value);
+                    return Ok((symbol, name, true));
+                }
                 if numeric && let Ok(value) = name.parse::<u32>() {
                     self.next_value = self.next_value.max(value.saturating_add(1));
                     let symbol = self.slot_symbol(value);
@@ -2790,6 +2979,12 @@ impl<'a> Parser<'a> {
             _ => return Err(Error::parse_at("expected a basic block label", token.span)),
         };
         self.expect_punct(':')?;
+        if name.is_empty() {
+            let value = self.next_value;
+            self.next_value += 1;
+            let symbol = self.block_symbol(&value.to_string(), true);
+            return Ok((symbol, true));
+        }
         let is_slot = !quoted && name.bytes().all(|byte| byte.is_ascii_digit());
         if is_slot && let Ok(value) = name.parse::<u32>() {
             self.next_value = self.next_value.max(value.saturating_add(1));

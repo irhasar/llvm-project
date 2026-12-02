@@ -1903,6 +1903,8 @@ impl Reader {
         symbol
     }
 
+    /// Numbers unnamed parameters, blocks, and results in IR order, matching
+    /// LLVM's `SlotTracker`. VST entries only carry explicit names.
     fn assign_unnamed_slots(&mut self, id: FuncId) -> Result<()> {
         let function = &self.module.functions[id];
         if (0..function.param_count()).all(|param| function.local_name(param as u32).is_some())
@@ -1988,20 +1990,28 @@ impl Reader {
                     if value >= state.base {
                         let index = (value - state.base) as usize;
                         if let Some(LocalRef::Local(local)) = state.locals.get(index).copied() {
-                            let symbol = self.intern_value_name(&record.operands[1..])?;
+                            let symbol = if record.operands.len() <= 1 {
+                                None
+                            } else {
+                                Some(self.intern_value_name(&record.operands[1..])?)
+                            };
                             let function = &mut self.module.functions[state.id];
-                            function.set_local_name(local, Some(symbol));
-                            function.set_local_name_is_slot(local, false);
+                            function.set_local_name(local, symbol);
+                            function.set_local_name_is_slot(local, symbol.is_none());
                         }
                     }
                 }
                 VST_BBENTRY => {
                     let index = record.operands.first().copied().unwrap_or(0) as usize;
                     if let Some(block) = state.blocks.get(index).copied() {
-                        let symbol = self.intern_value_name(&record.operands[1..])?;
+                        let symbol = if record.operands.len() <= 1 {
+                            None
+                        } else {
+                            Some(self.intern_value_name(&record.operands[1..])?)
+                        };
                         let function = &mut self.module.functions[state.id];
-                        function.set_block_name(block, symbol);
-                        function.blocks[block].set_name_is_slot(false);
+                        function.blocks[block].set_name(symbol);
+                        function.blocks[block].set_name_is_slot(symbol.is_none());
                     }
                 }
                 _ => {}
@@ -3200,7 +3210,7 @@ impl Reader {
                 }
             }
             FUNC_INST_BR => {
-                if record.operands.len() == 1 {
+                if record.operands.len() <= 1 {
                     let dest = self.block_at(state, record.operands[0] as usize)?;
                     Ok((InstKind::Br { dest }, None))
                 } else {
