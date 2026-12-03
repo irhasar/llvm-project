@@ -66,6 +66,7 @@ pub enum Type {
     X86Mmx,
     Opaque,
     Int(u32),
+    Byte(u32),
     Float(FloatKind),
     Pointer(u32),
     Array {
@@ -100,12 +101,17 @@ impl Type {
         matches!(self, Self::Void)
     }
 
-    /// Returns the integer width when this is an integer type.
+    /// Returns the integer width when this is an integer or byte type.
     pub const fn int_bits(&self) -> Option<u32> {
         match self {
-            Self::Int(bits) => Some(*bits),
+            Self::Int(bits) | Self::Byte(bits) => Some(*bits),
             _ => None,
         }
+    }
+
+    /// Returns true for integer and byte scalar types.
+    pub const fn is_integer(&self) -> bool {
+        matches!(self, Self::Int(_) | Self::Byte(_))
     }
 }
 
@@ -118,6 +124,7 @@ enum TypeKey {
     X86Mmx,
     Opaque,
     Int(u32),
+    Byte(u32),
     Float(FloatKind),
     Pointer(u32),
     Array(TypeId, u64),
@@ -138,6 +145,7 @@ impl TypeKey {
             Type::X86Mmx => Self::X86Mmx,
             Type::Opaque => Self::Opaque,
             Type::Int(bits) => Self::Int(*bits),
+            Type::Byte(bits) => Self::Byte(*bits),
             Type::Float(kind) => Self::Float(*kind),
             Type::Pointer(addrspace) => Self::Pointer(*addrspace),
             Type::Array { elem, len } => Self::Array(*elem, *len),
@@ -175,6 +183,7 @@ pub struct TypeTable {
     map: FastHashMap<TypeKey, TypeId>,
     named: FastHashMap<Rc<str>, TypeId>,
     int_cache: Vec<Option<TypeId>>,
+    byte_cache: Vec<Option<TypeId>>,
     float_cache: [Option<TypeId>; 7],
     simple_cache: [Option<TypeId>; 7],
     last_function: Option<(TypeId, Vec<TypeId>, bool, TypeId)>,
@@ -191,6 +200,7 @@ impl Default for TypeTable {
             map: FastHashMap::default(),
             named: FastHashMap::default(),
             int_cache: vec![None; 129],
+            byte_cache: vec![None; 129],
             float_cache: [None; 7],
             simple_cache: [None; 7],
             last_function: None,
@@ -204,6 +214,7 @@ impl Default for TypeTable {
 enum PrimitiveSlot {
     Simple(usize),
     Int(usize),
+    Byte(usize),
     Float(usize),
 }
 
@@ -218,6 +229,7 @@ fn primitive_slot(ty: &Type) -> Option<PrimitiveSlot> {
         Type::Pointer(0) => Some(PrimitiveSlot::Simple(6)),
         Type::Pointer(_) => None,
         Type::Int(bits) if (*bits as usize) < 129 => Some(PrimitiveSlot::Int(*bits as usize)),
+        Type::Byte(bits) if (*bits as usize) < 129 => Some(PrimitiveSlot::Byte(*bits as usize)),
         Type::Float(kind) => Some(PrimitiveSlot::Float(float_index(*kind))),
         _ => None,
     }
@@ -270,6 +282,7 @@ impl TypeTable {
         match slot {
             PrimitiveSlot::Simple(index) => self.simple_cache[index],
             PrimitiveSlot::Int(bits) => self.int_cache[bits],
+            PrimitiveSlot::Byte(bits) => self.byte_cache[bits],
             PrimitiveSlot::Float(index) => self.float_cache[index],
         }
     }
@@ -278,6 +291,7 @@ impl TypeTable {
         match slot {
             PrimitiveSlot::Simple(index) => self.simple_cache[index] = Some(id),
             PrimitiveSlot::Int(bits) => self.int_cache[bits] = Some(id),
+            PrimitiveSlot::Byte(bits) => self.byte_cache[bits] = Some(id),
             PrimitiveSlot::Float(index) => self.float_cache[index] = Some(id),
         }
     }
@@ -461,6 +475,15 @@ impl TypeTable {
         self.intern(Type::Int(bits))
     }
 
+    /// Returns `bN`.
+    #[inline]
+    pub fn byte(&mut self, bits: u32) -> TypeId {
+        if let Some(id) = self.byte_cache.get(bits as usize).copied().flatten() {
+            return id;
+        }
+        self.intern(Type::Byte(bits))
+    }
+
     /// Returns a floating-point type.
     #[inline]
     pub fn float(&mut self, kind: FloatKind) -> TypeId {
@@ -558,6 +581,19 @@ fn float_index(kind: FloatKind) -> usize {
 /// stays for diagnostics, but the printer uses this to avoid format machinery
 /// for the common scalar cases.
 pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
+    const INT_NAMES: [&str; 129] = [
+        "i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13",
+        "i14", "i15", "i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23", "i24", "i25", "i26",
+        "i27", "i28", "i29", "i30", "i31", "i32", "i33", "i34", "i35", "i36", "i37", "i38", "i39",
+        "i40", "i41", "i42", "i43", "i44", "i45", "i46", "i47", "i48", "i49", "i50", "i51", "i52",
+        "i53", "i54", "i55", "i56", "i57", "i58", "i59", "i60", "i61", "i62", "i63", "i64", "i65",
+        "i66", "i67", "i68", "i69", "i70", "i71", "i72", "i73", "i74", "i75", "i76", "i77", "i78",
+        "i79", "i80", "i81", "i82", "i83", "i84", "i85", "i86", "i87", "i88", "i89", "i90", "i91",
+        "i92", "i93", "i94", "i95", "i96", "i97", "i98", "i99", "i100", "i101", "i102", "i103",
+        "i104", "i105", "i106", "i107", "i108", "i109", "i110", "i111", "i112", "i113", "i114",
+        "i115", "i116", "i117", "i118", "i119", "i120", "i121", "i122", "i123", "i124", "i125",
+        "i126", "i127", "i128",
+    ];
     match table.get(id) {
         Type::Void => out.push_str("void"),
         Type::Label => out.push_str("label"),
@@ -565,8 +601,15 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
         Type::X86Mmx => out.push_str("x86_mmx"),
         Type::Metadata => out.push_str("metadata"),
         Type::Opaque => out.push_str("opaque"),
+        Type::Int(bits) if (*bits as usize) < INT_NAMES.len() => {
+            out.push_str(INT_NAMES[*bits as usize]);
+        }
         Type::Int(bits) => {
             out.push('i');
+            write_u64(out, u64::from(*bits));
+        }
+        Type::Byte(bits) => {
+            out.push('b');
             write_u64(out, u64::from(*bits));
         }
         Type::Float(kind) => out.push_str(kind.as_str()),
@@ -686,6 +729,15 @@ pub fn write_i128(out: &mut String, value: i128) {
 }
 
 pub fn write_u64(out: &mut String, mut value: u64) {
+    if value < 10 {
+        out.push(char::from(b'0' + value as u8));
+        return;
+    }
+    if value < 100 {
+        out.push(char::from(b'0' + (value / 10) as u8));
+        out.push(char::from(b'0' + (value % 10) as u8));
+        return;
+    }
     let mut buffer = [0u8; 20];
     let mut cursor = buffer.len();
     loop {
@@ -715,6 +767,7 @@ impl fmt::Display for TypeDisplay<'_> {
             Type::Metadata => f.write_str("metadata"),
             Type::Opaque => f.write_str("opaque"),
             Type::Int(bits) => write!(f, "i{bits}"),
+            Type::Byte(bits) => write!(f, "b{bits}"),
             Type::Float(kind) => f.write_str(kind.as_str()),
             Type::Pointer(0) => f.write_str("ptr"),
             Type::Pointer(addrspace) => write!(f, "ptr addrspace({addrspace})"),

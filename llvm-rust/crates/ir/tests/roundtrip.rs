@@ -1,7 +1,4 @@
-use llvm_rust_ir::{
-    InstKind, Metadata, Operand, ParseOptions, Type, parse_module, parse_module_with_options,
-    print_module, verify_module,
-};
+use llvm_rust_ir::{InstKind, Metadata, Operand, Type, parse_module, print_module, verify_module};
 
 fn roundtrip(source: &str) -> String {
     let module = parse_module(source)
@@ -860,6 +857,44 @@ fn extractelement_constants_fold_like_llvm() {
 }
 
 #[test]
+fn scalable_extractelement_folds_undef_and_guaranteed_lanes() {
+    let source = r#"
+@a = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 1)
+@b = global i32 extractelement (<vscale x 2 x i32> poison, i32 2)
+@c = global i32 extractelement (<vscale x 2 x i32> undef, i32 2)
+@d = global i32 extractelement (<2 x i32> undef, i32 7)
+@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@a = global i32 0"), "{printed}");
+    assert!(printed.contains("@b = global i32 poison"), "{printed}");
+    assert!(printed.contains("@c = global i32 undef"), "{printed}");
+    assert!(printed.contains("@d = global i32 undef"), "{printed}");
+    assert!(
+        printed
+            .contains("@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn no_cfi_constant_expression_roundtrips() {
+    let source = r#"
+@a = global ptr no_cfi @f
+define void @g() {
+entry:
+  call void no_cfi @f()
+  ret void
+}
+declare void @f()
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@a = global ptr no_cfi @f"), "{printed}");
+    assert!(printed.contains("call void no_cfi @f()"), "{printed}");
+    assert!(printed.contains("declare void @f()"), "{printed}");
+}
+
+#[test]
 fn empty_module_with_header_has_no_blank_line() {
     let module = parse_module(r#"source_filename = "empty.ll""#).expect("parse empty module");
     assert_eq!(print_module(&module), "source_filename = \"empty.ll\"\n");
@@ -1002,7 +1037,7 @@ entry:
 }
 
 #[test]
-fn llvm19_constant_range_attributes_keep_spacing() {
+fn legacy_constant_range_attributes_keep_spacing() {
     let source = r#"
 declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)
 declare void @bounded(i32 range(i32 0, 10))
@@ -1011,7 +1046,7 @@ declare range(i32 -5, 5) i32 @ret_bounded()
 declare void @wide_range(i128 range(i128 0, 10))
 declare void @wide_negative(i128 range(i128 -5, 5))
 "#;
-    let module = parse_module(source).expect("parse LLVM 19 attributes");
+    let module = parse_module(source).expect("parse legacy attributes");
     let printed = print_module(&module);
     for expected in [
         "ptr dead_on_unwind writable sret(i32) align 4",
@@ -1246,7 +1281,7 @@ attributes #1 = { allocsize(1) }
 }
 
 #[test]
-fn duplicate_attribute_groups_merge_by_key() {
+fn duplicate_attribute_groups_keep_last_definition() {
     let source = r#"
 define void @f() #0 {
 entry:
@@ -1257,28 +1292,16 @@ attributes #0 = { null_pointer_is_valid }
 attributes #0 = { nounwind "custom"="one" }
 attributes #0 = { nounwind "custom"="two" cold }
 "#;
-    let module = parse_module(source).expect("parse merged groups");
+    let module = parse_module(source).expect("parse duplicate groups");
     assert_eq!(
         module.attr_group_text(0),
-        Some(r#"null_pointer_is_valid nounwind "custom"="two" cold"#)
+        Some(r#"nounwind "custom"="two" cold"#)
     );
     let printed = print_module(&module);
-    assert!(printed.contains("null_pointer_is_valid"), "{printed}");
+    assert!(!printed.contains("null_pointer_is_valid"), "{printed}");
     assert!(printed.contains("nounwind"), "{printed}");
     assert!(printed.contains(r#""custom"="two""#), "{printed}");
     assert!(printed.contains("cold"), "{printed}");
-
-    let legacy = parse_module_with_options(
-        source,
-        ParseOptions {
-            llvm19_compat: true,
-        },
-    )
-    .expect("parse LLVM 19 duplicate groups");
-    assert_eq!(
-        legacy.attr_group_text(0),
-        Some(r#"nounwind "custom"="two" cold"#)
-    );
 
     let quoted = r#"
 define void @g() #0 {
@@ -1289,10 +1312,10 @@ entry:
 attributes #0 = { "custom"="keep align 16 here" }
 attributes #0 = { align=16 }
 "#;
-    let module = parse_module(quoted).expect("parse quoted merged group");
+    let module = parse_module(quoted).expect("parse quoted duplicate group");
     let printed = print_module(&module);
     assert!(
-        printed.contains(r#""custom"="keep align 16 here""#),
+        !printed.contains(r#""custom"="keep align 16 here""#),
         "{printed}"
     );
     let id = module.ordered_functions()[0];
@@ -1312,7 +1335,7 @@ attributes #0 = { memory(read) }
 }
 
 #[test]
-fn repeated_group_legacy_memory_is_intersected_before_replacement() {
+fn repeated_group_legacy_memory_is_replaced_by_later_group() {
     let source = r#"
 declare void @f() #0
 
@@ -1370,7 +1393,7 @@ attributes #0 = { readonly memory(raed) }
 }
 
 #[test]
-fn repeated_group_ignores_absent_vscale_range() {
+fn repeated_group_keeps_absent_vscale_range_out_of_later_group() {
     let source = r#"
 declare void @f() #0
 
@@ -1378,15 +1401,12 @@ attributes #0 = { nounwind }
 attributes #0 = { vscale_range(2) vscale_range(0) }
 "#;
     let module = parse_module(source).expect("parse vscale groups");
-    assert_eq!(
-        module.attr_group_text(0),
-        Some("nounwind vscale_range(2,2)")
-    );
+    assert_eq!(module.attr_group_text(0), Some("vscale_range(2,2)"));
 
     let zero_first = r#"
 declare void @g() #0
 
-attributes #0 = { vscale_range(0) }
+attributes #0 = { vscale_range(0) nounwind }
 attributes #0 = { vscale_range(2) }
 "#;
     let module = parse_module(zero_first).expect("parse zero-first vscale groups");
@@ -2413,7 +2433,7 @@ entry:
 }
 
 #[test]
-fn llvm19_target_extension_layout_policy() {
+fn unsized_target_extension_alloca_is_rejected() {
     let source = r#"
 define void @f() {
 entry:
@@ -2421,16 +2441,7 @@ entry:
   ret void
 }
 "#;
-    assert!(parse_module(source).is_err(), "newer policy must reject");
-    let module = parse_module_with_options(
-        source,
-        ParseOptions {
-            llvm19_compat: true,
-        },
-    )
-    .expect("LLVM 19 policy should accept spirv.Literal");
-    verify_module(&module).expect("LLVM 19 alloca should verify");
-    assert!(print_module(&module).contains(r#"alloca target("spirv.Literal"), align 8"#));
+    assert!(parse_module(source).is_err());
 }
 
 #[test]
@@ -2998,6 +3009,11 @@ fn metadata_number_with_letter_is_an_error() {
 }
 
 #[test]
+fn module_level_arg_list_is_an_error() {
+    assert!(parse_module("!0 = !{!DIArgList(i32 1)}\n").is_err());
+}
+
+#[test]
 fn repeated_metadata_number_is_an_error() {
     let source = r#"
 !0 = !{i32 1}
@@ -3071,20 +3087,21 @@ entry:
 }
 
 #[test]
-fn function_local_metadata_call_argument_is_rejected() {
+fn function_local_metadata_call_argument_round_trips() {
     let source = r#"
-declare void @g(metadata)
+declare i64 @llvm.read_register.i64(metadata)
 
-define void @f(i32 %x) {
+define i64 @f(i64 %x) {
 entry:
-  call void @g(metadata i32 %x)
-  ret void
+  %a = add i64 %x, 1
+  %r = call i64 @llvm.read_register.i64(metadata i64 %a)
+  ret i64 %r
 }
 "#;
-    let error = parse_module(source).expect_err("local metadata argument must fail");
+    let printed = roundtrip(source);
     assert!(
-        error.to_string().contains("function-local metadata"),
-        "{error}"
+        printed.contains("call i64 @llvm.read_register.i64(metadata i64 %a)"),
+        "{printed}"
     );
 }
 
@@ -3720,6 +3737,21 @@ attributes #0 = { "custom"="keep align 16 here" }
         Some(r#""custom"="keep align 16 here""#)
     );
     roundtrip(source);
+
+    let combined = r#"
+define void @g() #0 {
+  ret void
+}
+attributes #0 = { "custom"="keep align 16 here" align 16 }
+"#;
+    let module = parse_module(combined).expect("parse quoted text with real alignment");
+    assert_eq!(
+        module.attr_group_text(0),
+        Some(r#""custom"="keep align 16 here""#)
+    );
+    let id = module.ordered_functions()[0];
+    assert_eq!(module.functions[id].align(), Some(16));
+    roundtrip(combined);
 }
 
 #[test]

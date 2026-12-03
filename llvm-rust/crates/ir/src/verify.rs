@@ -6,8 +6,8 @@ use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
 use crate::function::{Function, LocalId};
 use crate::inst::{
-    AtomicRmwOp, Attribute, CallData, CmpXchgData, InsertValueData, InstKind, Instruction,
-    LandingPadClause, MetadataAttachment,
+    AtomicOrdering, AtomicRmwOp, Attribute, CallData, CmpXchgData, InsertValueData, InstKind,
+    Instruction, LandingPadClause, MetadataAttachment,
 };
 use crate::linkage::Linkage;
 use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
@@ -257,6 +257,29 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     ));
                 }
             }
+            Metadata::LocalValue {
+                function,
+                ty,
+                local,
+            } => {
+                if !module.types.is_valid(*ty) {
+                    errors.push(Error::verify("metadata local value type is invalid"));
+                } else if let Some(function) = module.functions.try_get(*function) {
+                    if (*local as usize) >= function.locals.len() {
+                        errors.push(Error::verify(
+                            "metadata local value references an unknown local",
+                        ));
+                    } else if function.local_type(*local) != *ty {
+                        errors.push(Error::verify(
+                            "metadata local value type does not match its local",
+                        ));
+                    }
+                } else {
+                    errors.push(Error::verify(
+                        "metadata local value references an unknown function",
+                    ));
+                }
+            }
             Metadata::Node { operands, .. } => {
                 for operand in operands {
                     let referenced = match operand {
@@ -274,13 +297,28 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     }
                 }
             }
+            Metadata::Debug(node) => {
+                let mut refs = Vec::new();
+                node.push_metadata_refs(&mut refs);
+                for referenced in refs {
+                    match module.metadata.try_get(referenced) {
+                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                            "debug metadata references an unresolved definition",
+                        )),
+                        Some(_) => {}
+                        None => {
+                            errors.push(Error::verify("debug metadata references an unknown entry"))
+                        }
+                    }
+                }
+            }
             Metadata::String(_) => {}
         }
     }
     for (name, nodes) in &module.named_metadata {
         for id in nodes {
             match module.metadata.try_get(*id) {
-                Some(Metadata::Node { .. }) => {}
+                Some(Metadata::Node { .. } | Metadata::Debug(_)) => {}
                 _ => errors.push(Error::verify(format!(
                     "named metadata `!{}` references a non-node entry",
                     module.name(*name)
@@ -306,6 +344,21 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         }
         for (_, instruction) in function.insts.iter() {
             verify_attachments(module, instruction.metadata(), errors);
+            for record in instruction.debug_records() {
+                let mut refs = Vec::new();
+                record.push_metadata_refs(&mut refs);
+                for id in refs {
+                    match module.metadata.try_get(id) {
+                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                            "debug record references an unresolved definition",
+                        )),
+                        Some(_) => {}
+                        None => errors.push(Error::verify(
+                            "debug record references an unknown metadata entry",
+                        )),
+                    }
+                }
+            }
         }
     }
     for (_, global) in module.globals.iter() {
@@ -319,7 +372,10 @@ fn verify_attachments(
     errors: &mut Vec<VerifyError>,
 ) {
     for attachment in attachments {
-        if !matches!(module.metadata(attachment.node), Metadata::Node { .. }) {
+        if !matches!(
+            module.metadata(attachment.node),
+            Metadata::Node { .. } | Metadata::Debug(_)
+        ) {
             errors.push(Error::verify(
                 "metadata attachment references a non-node entry",
             ));
@@ -879,9 +935,9 @@ fn verify_instruction(
                 if !ordering.is_load_valid() {
                     errors.push(Error::verify("invalid atomic load ordering"));
                 }
-                if !atomic_memory_type_ok(module, *ty) {
+                if !atomic_memory_type_ok(module, *ty) || !atomic_operand_size_ok(module, *ty) {
                     errors.push(Error::verify(
-                        "atomic load operand must have integer, pointer, floating point, or vector type",
+                        "atomic load operand must have a power-of-two size and integer, pointer, floating point, or vector type",
                     ));
                 }
             }
@@ -902,15 +958,18 @@ fn verify_instruction(
                 if !ordering.is_store_valid() {
                     errors.push(Error::verify("invalid atomic store ordering"));
                 }
-                if !atomic_memory_type_ok(module, value.ty) {
+                if !atomic_memory_type_ok(module, value.ty)
+                    || !atomic_operand_size_ok(module, value.ty)
+                {
                     errors.push(Error::verify(
-                        "atomic store operand must have integer, pointer, floating point, or vector type",
+                        "atomic store operand must have a power-of-two size and integer, pointer, floating point, or vector type",
                     ));
                 }
             }
         }
         InstKind::AtomicRmw {
             op,
+            elementwise,
             ptr,
             value,
             ordering,
@@ -920,6 +979,16 @@ fn verify_instruction(
             check_operand(module, function, *value, errors, "atomicrmw value");
             if !ordering.is_rmw_valid() {
                 errors.push(Error::verify("invalid atomicrmw ordering"));
+            }
+            if *elementwise && !matches!(module.types.get(value.ty), Type::Vector { .. }) {
+                errors.push(Error::verify(
+                    "elementwise atomicrmw requires a vector operand",
+                ));
+            }
+            if *elementwise && *ordering == AtomicOrdering::SequentiallyConsistent {
+                errors.push(Error::verify(
+                    "atomicrmw elementwise cannot be sequentially consistent",
+                ));
             }
             let value_is_float = match module.types.get(value.ty) {
                 Type::Float(_) => true,
@@ -1601,6 +1670,24 @@ fn verify_const_expr(
         ConstExpr::InsertElement { .. }
         | ConstExpr::ShuffleVector { .. }
         | ConstExpr::Ptrauth { .. } => {}
+        ConstExpr::ExtractElement { vector, index } => {
+            if !module.types.is_valid(result_ty) {
+                errors.push(Error::verify(
+                    "extractelement constant expression has an invalid result type",
+                ));
+            } else if module.types.vector_element(vector.ty) != Some(result_ty) {
+                errors.push(Error::verify(
+                    "extractelement constant expression result type does not match the vector element",
+                ));
+            }
+            if !matches!(module.types.get(index.ty), Type::Int(_)) {
+                errors.push(Error::verify(
+                    "extractelement constant expression index is not an integer",
+                ));
+            }
+            check_const_operand(module, *vector, errors, "extractelement constant vector");
+            check_const_operand(module, *index, errors, "extractelement constant index");
+        }
         ConstExpr::Gep(gep) => {
             let source_ty = gep.source_ty;
             let ptr = gep.ptr;
@@ -1660,6 +1747,20 @@ fn verify_const_expr(
         }
         ConstExpr::DsoLocalEquivalent { value } => {
             check_const_operand(module, *value, errors, "dso_local_equivalent operand");
+        }
+        ConstExpr::NoCfi { value } => {
+            check_const_operand(module, *value, errors, "no_cfi operand");
+            let is_global_value = match value.kind() {
+                OperandKind::Function(_) | OperandKind::Global(_) => true,
+                OperandKind::Const(id) => matches!(
+                    module.constant(id).kind,
+                    ConstKind::Function(_) | ConstKind::Global(_)
+                ),
+                _ => false,
+            };
+            if !is_global_value {
+                errors.push(Error::verify("no_cfi operand is not a global value"));
+            }
         }
         ConstExpr::Binary { lhs, rhs, .. } => {
             if !module.types.is_valid(result_ty) {
@@ -1970,7 +2071,7 @@ fn atomic_memory_type_ok(module: &Module, ty: TypeId) -> bool {
     let (scalar, _) = scalar_and_scalable(module, ty);
     matches!(
         module.types.get(scalar),
-        Type::Int(_) | Type::Float(_) | Type::Pointer(_)
+        Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_)
     )
 }
 

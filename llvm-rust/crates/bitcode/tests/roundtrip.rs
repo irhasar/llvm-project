@@ -3,12 +3,10 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
-use llvm_rust_bitcode::{
-    ReadOptions, WriteOptions, read_bitcode, read_bitcode_with_options, write_bitcode,
-    write_bitcode_with_options,
-};
+use llvm_rust_bitcode::{read_bitcode, write_bitcode};
 use llvm_rust_ir::{
-    ConstKind, InstKind, Metadata, MetadataAttachment, parse_module, print_module, verify_module,
+    ConstKind, DebugKind, InstKind, Metadata, MetadataAttachment, parse_module, print_module,
+    verify_module,
 };
 
 fn corpus() -> Vec<PathBuf> {
@@ -201,10 +199,19 @@ fn rust_bitcode_round_trip_matches_text() {
     let files = corpus();
     assert!(!files.is_empty(), "corpus is empty");
     for path in files {
-        // Repeated memory effects are canonicalized, and the AArch64 fixture
-        // uses LLVM 19 semantics covered by the mode-specific test below.
+        // Repeated memory effects and AArch64 target clauses are
+        // canonicalized. Distinct locations share a DEBUG_LOC record, so their
+        // textual identity changes by design.
         if path.file_name().is_some_and(|name| {
-            name == "memory_effects.ll" || name == "memory_groups.ll" || name == "aarch64_memory.ll"
+            matches!(
+                name.to_str(),
+                Some(
+                    "memory_effects.ll"
+                        | "memory_groups.ll"
+                        | "aarch64_memory.ll"
+                        | "distinct_location.ll"
+                )
+            )
         }) {
             continue;
         }
@@ -389,59 +396,6 @@ entry:
     let second = write_bitcode(&mut reparsed).expect("rewrite AArch64 memory");
     let second_read = read_bitcode(&second).expect("reread AArch64 memory");
     assert_eq!(text, print_module(&second_read));
-}
-
-#[test]
-fn llvm19_mode_omits_aarch64_target_clauses() {
-    let source = r#"target triple = "aarch64-unknown-linux-gnu"
-declare void @callee()
-declare void @read_default_write_inaccessible() memory(read, inaccessiblemem: write)
-
-define void @caller() {
-entry:
-  call void @callee() memory(read, inaccessiblemem: write)
-  ret void
-}
-"#;
-    let mut module = parse_module(source).expect("parse LLVM 19 AArch64 memory");
-    let bytes = write_bitcode_with_options(
-        &mut module,
-        WriteOptions {
-            llvm19_compat: true,
-        },
-    )
-    .expect("write LLVM 19 AArch64 memory");
-    let llvm19 = print_module(
-        &read_bitcode_with_options(
-            &bytes,
-            ReadOptions {
-                llvm19_compat: true,
-            },
-        )
-        .expect("read LLVM 19 AArch64 memory"),
-    );
-    assert!(!llvm19.contains("target_mem"), "{llvm19}");
-    assert!(
-        llvm19.contains("declare void @read_default_write_inaccessible() #0"),
-        "{llvm19}"
-    );
-    assert!(
-        llvm19.contains("attributes #0 = { memory(read, inaccessiblemem: write) }"),
-        "{llvm19}"
-    );
-    assert!(llvm19.contains("call void @callee() #0"), "{llvm19}");
-
-    let target_aware = print_module(&read_bitcode(&bytes).expect("read target-aware"));
-    assert!(target_aware.contains("target_mem: write"), "{target_aware}");
-
-    let mut reparsed = parse_module(&llvm19).expect("reparse LLVM 19 disassembly");
-    write_bitcode_with_options(
-        &mut reparsed,
-        WriteOptions {
-            llvm19_compat: true,
-        },
-    )
-    .expect("reassemble LLVM 19 disassembly");
 }
 
 #[test]
@@ -678,6 +632,70 @@ def:
         text.contains("%v = insertelement <2 x i32> zeroinitializer, i32 %n, i32 0"),
         "{text}"
     );
+}
+
+#[test]
+fn round_trips_scalable_extractelement_constant_expression() {
+    let source = r#"
+@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)
+"#;
+    let mut module = parse_module(source).expect("parse scalable extractelement expression");
+    let bytes = write_bitcode(&mut module).expect("write scalable extractelement expression");
+    let read = read_bitcode(&bytes).expect("read scalable extractelement expression");
+    let text = print_module(&read);
+    assert!(
+        text.contains("@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn round_trips_extended_scalable_shuffle_constant_expression() {
+    let source = r#"
+define <vscale x 8 x i32> @widen() {
+  ret <vscale x 8 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 8 x i32> zeroinitializer)
+}
+
+define <vscale x 2 x i32> @narrow() {
+  ret <vscale x 2 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 2 x i32> zeroinitializer)
+}
+"#;
+    let mut module = parse_module(source).expect("parse extended scalable shuffles");
+    let bytes = write_bitcode(&mut module).expect("write extended scalable shuffles");
+    let read = read_bitcode(&bytes).expect("read extended scalable shuffles");
+    let text = print_module(&read);
+    assert!(
+        text.contains(
+            "ret <vscale x 8 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 8 x i32> zeroinitializer)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "ret <vscale x 2 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 2 x i32> zeroinitializer)"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn round_trips_no_cfi_constant_expression() {
+    let source = r#"
+@a = global ptr no_cfi @f
+define void @g() {
+entry:
+  call void no_cfi @f()
+  ret void
+}
+declare void @f()
+"#;
+    let mut module = parse_module(source).expect("parse no_cfi expression");
+    let bytes = write_bitcode(&mut module).expect("write no_cfi expression");
+    let read = read_bitcode(&bytes).expect("read no_cfi expression");
+    let text = print_module(&read);
+    assert!(text.contains("@a = global ptr no_cfi @f"), "{text}");
+    assert!(text.contains("call void no_cfi @f()"), "{text}");
+    assert!(text.contains("declare void @f()"), "{text}");
 }
 
 #[test]
@@ -1095,11 +1113,22 @@ define void @g() addrspace(0) {
 entry:
   ret void
 }
+
+declare void @d()
+declare void @e() addrspace(0)
 "#;
     let mut module = parse_module(source).expect("parse program address space");
     let before = print_module(&module);
     assert!(before.contains("define void @f() addrspace(1)"), "{before}");
     assert!(before.contains("define void @g() addrspace(0)"), "{before}");
+    assert!(
+        before.contains("declare void @d() addrspace(1)"),
+        "{before}"
+    );
+    assert!(
+        before.contains("declare void @e() addrspace(0)"),
+        "{before}"
+    );
     let bytes = write_bitcode(&mut module).expect("write address space bitcode");
     let read = read_bitcode(&bytes).expect("read address space bitcode");
     assert_eq!(before, print_module(&read));
@@ -1280,6 +1309,33 @@ fn module_metadata_bitcode_roundtrip() {
 }
 
 #[test]
+fn function_local_metadata_bitcode_roundtrip() {
+    let source = r#"
+declare i64 @llvm.read_register.i64(metadata)
+
+define i64 @f(i64 %x) {
+entry:
+  %a = add i64 %x, 1
+  %r = call i64 @llvm.read_register.i64(metadata i64 %a)
+  ret i64 %r
+}
+
+define i64 @g(i64 %y) {
+entry:
+  %r = call i64 @llvm.read_register.i64(metadata i64 %y)
+  ret i64 %r
+}
+"#;
+    let mut module = parse_module(source).expect("parse local metadata");
+    verify_module(&module).expect("verify local metadata");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write local metadata bitcode");
+    let read = read_bitcode(&bytes).expect("read local metadata bitcode");
+    verify_module(&read).expect("verify read local metadata");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
 fn instruction_metadata_attachments_survive_bitcode() {
     let source = r#"
 define i32 @f(i32 %a) {
@@ -1301,6 +1357,38 @@ declare void @g()
     let bytes = write_bitcode(&mut module).expect("write attachment bitcode");
     let read = read_bitcode(&bytes).expect("read attachment bitcode");
     verify_module(&read).expect("verify read attachments");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn attachments_after_phi_and_void_instructions_keep_ordinals() {
+    let source = r#"
+define i32 @f(i1 %c) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  br label %join
+b:
+  br label %join
+join:
+  %x = phi i32 [ 1, %a ], [ 2, %b ], !phi !0
+  call void @g()
+  call void @g(), !void !1
+  ret i32 %x, !ret !2
+}
+
+declare void @g()
+
+!0 = !{!"phi"}
+!1 = !{!"void"}
+!2 = !{!"ret"}
+"#;
+    let mut module = parse_module(source).expect("parse phi and void attachments");
+    verify_module(&module).expect("verify phi and void attachments");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write phi and void attachment bitcode");
+    let read = read_bitcode(&bytes).expect("read phi and void attachment bitcode");
+    verify_module(&read).expect("verify read phi and void attachments");
     assert_eq!(before, print_module(&read));
 }
 
@@ -1396,12 +1484,41 @@ fn wide_float_constants_survive_bitcode() {
     let after = print_module(&read);
     assert_eq!(before, after);
     for expected in [
-        "@fp128_one = global fp128 0xL00000000000000003FFF000000000000",
-        "@x86_one = global x86_fp80 0xK3FFF8000000000000000",
-        "@ppc_one = global ppc_fp128 0xM3FF00000000000000000000000000000",
+        "@fp128_one = global fp128 1.000000e+00",
+        "@x86_one = global x86_fp80 1.000000e+00",
+        "@ppc_one = global ppc_fp128 1.000000e+00",
     ] {
         assert!(after.contains(expected), "{after}");
     }
+    let mut reassembled = parse_module(&after).expect("reparse wide float text");
+    verify_module(&reassembled).expect("verify reparsed wide floats");
+    let reassembled_bytes = write_bitcode(&mut reassembled).expect("rewrite wide float bitcode");
+    assert_eq!(bytes, reassembled_bytes);
+}
+
+#[test]
+fn ppc_special_payloads_survive_bitcode() {
+    let source = r#"
+@signaling = global ppc_fp128 f0x00000000000000007ff0000000000001
+@quiet = global ppc_fp128 f0x00000000000000007ff8000000000001
+"#;
+    let mut module = parse_module(source).expect("parse ppc specials");
+    verify_module(&module).expect("verify ppc specials");
+    let before = print_module(&module);
+    assert!(
+        before.contains("@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001"),
+        "{before}"
+    );
+    assert!(
+        before.contains("@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001"),
+        "{before}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write ppc specials");
+    let read = read_bitcode(&bytes).expect("read ppc specials");
+    assert_eq!(before, print_module(&read));
+    let mut reassembled = parse_module(&before).expect("reparse ppc special text");
+    let reassembled_bytes = write_bitcode(&mut reassembled).expect("rewrite ppc special bitcode");
+    assert_eq!(bytes, reassembled_bytes);
 }
 
 #[test]
@@ -1426,7 +1543,7 @@ declare void @f(ptr byval({ {}, %"with space" }))
 }
 
 #[test]
-fn llvm19_range_and_initializes_attributes_survive_bitcode() {
+fn legacy_range_and_initializes_attributes_survive_bitcode() {
     let source = r#"
 declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)
 declare void @bounded(i32 range(i32 0, 10))
@@ -1439,11 +1556,11 @@ declare void @narrow(i8 range(i8 128, 130))
 declare void @signed_hex(i32 range(i32 0, s0xF))
 declare void @signed_hex_init(ptr initializes((s0x0, u0x4)))
 "#;
-    let mut module = parse_module(source).expect("parse LLVM 19 attributes");
-    verify_module(&module).expect("verify LLVM 19 attributes");
-    let bytes = write_bitcode(&mut module).expect("write LLVM 19 attribute bitcode");
-    let read = read_bitcode(&bytes).expect("read LLVM 19 attribute bitcode");
-    verify_module(&read).expect("verify read LLVM 19 attributes");
+    let mut module = parse_module(source).expect("parse legacy attributes");
+    verify_module(&module).expect("verify legacy attributes");
+    let bytes = write_bitcode(&mut module).expect("write legacy attribute bitcode");
+    let read = read_bitcode(&bytes).expect("read legacy attribute bitcode");
+    verify_module(&read).expect("verify read legacy attributes");
     let printed = print_module(&read);
     for expected in [
         "ptr dead_on_unwind writable sret(i32) align 4",
@@ -1963,4 +2080,560 @@ fn keeps_named_result_after_overflow_result_map() {
     let printed = print_module(&read);
     assert!(printed.contains("%last = add i32 0, 1"), "{printed}");
     assert!(printed.contains("ret i32 %last"), "{printed}");
+}
+
+#[test]
+fn reads_cpp_debug_locations_from_function_records() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_info.bc");
+    let bytes = fs::read(path).expect("read debug bitcode fixture");
+    let module = read_bitcode(&bytes).expect("read debug bitcode fixture");
+    verify_module(&module).expect("verify debug bitcode fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DILocation(line: 2, column: 3"),
+        "{printed}"
+    );
+    assert!(printed.contains("!DILexicalBlockFile("), "{printed}");
+    assert!(printed.contains("!dbg"), "{printed}");
+}
+
+#[test]
+fn distinct_instruction_debug_location_uses_shared_record() {
+    fn check(module: &llvm_rust_ir::Module) {
+        let (_, keep) = module
+            .named_metadata
+            .iter()
+            .find(|(name, _)| module.name(*name) == "keep")
+            .expect("keep named metadata");
+        let kept = keep[0];
+        let function = module.functions.iter().next().expect("function").1;
+        let inst = function.insts.iter().next().expect("instruction").1;
+        let attachment = inst
+            .metadata()
+            .iter()
+            .find(|attachment| attachment.kind == "dbg")
+            .expect("dbg attachment");
+        assert_ne!(attachment.node, kept);
+        let Metadata::Debug(node) = module.metadata(attachment.node) else {
+            panic!("dbg attachment is not a debug node");
+        };
+        assert!(!node.distinct);
+        let Metadata::Debug(distinct) = module.metadata(kept) else {
+            panic!("kept metadata is not a debug node");
+        };
+        assert!(distinct.distinct);
+    }
+
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/distinct_location.ll");
+    let source = fs::read_to_string(path).expect("read distinct location source");
+
+    let mut module = parse_module(&source).expect("parse distinct location source");
+    let bytes = write_bitcode(&mut module).expect("write native distinct location");
+    check(&read_bitcode(&bytes).expect("read native distinct location"));
+}
+
+#[test]
+fn distinct_debug_location_keeps_separate_identity() {
+    fn check(module: &llvm_rust_ir::Module) {
+        let function = module.functions.iter().next().expect("function").1;
+        let inst = function.insts.iter().next().expect("instruction").1;
+        let attachment = inst
+            .metadata()
+            .iter()
+            .find(|attachment| attachment.kind == "dbg")
+            .expect("dbg attachment");
+        let Metadata::Debug(node) = module.metadata(attachment.node) else {
+            panic!("dbg attachment is not a debug node");
+        };
+        assert!(
+            !node.distinct,
+            "inline location must not borrow the distinct metadata node"
+        );
+        let mut distinct = 0;
+        let mut shared = 0;
+        for (_, metadata) in module.metadata.iter() {
+            let Metadata::Debug(node) = metadata else {
+                continue;
+            };
+            if matches!(
+                node.kind,
+                DebugKind::Location {
+                    line: 1,
+                    column: 1,
+                    ..
+                }
+            ) {
+                if node.distinct {
+                    distinct += 1;
+                } else {
+                    shared += 1;
+                }
+            }
+        }
+        assert_eq!((distinct, shared), (1, 1));
+    }
+
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/distinct_location.bc");
+    let bytes = fs::read(path).expect("read distinct location fixture");
+    let mut module = read_bitcode(&bytes).expect("read distinct location fixture");
+    verify_module(&module).expect("verify distinct location fixture");
+    check(&module);
+
+    let bytes = write_bitcode(&mut module).expect("write distinct location fixture");
+    let module = read_bitcode(&bytes).expect("read written distinct location fixture");
+    check(&module);
+}
+
+#[test]
+fn debug_records_survive_text_and_bitcode_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/v2/debug_records.ll");
+    let source = fs::read_to_string(path).expect("read debug record fixture");
+    let mut module = parse_module(&source).expect("parse debug record fixture");
+    verify_module(&module).expect("verify debug record fixture");
+    let printed = print_module(&module);
+    for record in [
+        "#dbg_declare(",
+        "#dbg_value(",
+        "#dbg_assign(",
+        "#dbg_label(",
+    ] {
+        assert!(printed.contains(record), "missing {record}: {printed}");
+    }
+    let bytes = write_bitcode(&mut module).expect("write debug record fixture");
+    let read = read_bitcode(&bytes).expect("read debug record fixture");
+    verify_module(&read).expect("verify debug record bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn wide_di_enumerator_survives_text_and_bitcode_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/wide_enumerator.ll");
+    let source = fs::read_to_string(path).expect("read wide enumerator fixture");
+    let mut module = parse_module(&source).expect("parse wide enumerator fixture");
+    verify_module(&module).expect("verify wide enumerator fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "!DIEnumerator(name: \"big\", value: 18446744073709551616, isUnsigned: true)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIEnumerator(name: \"neg\", value: -9223372036854775809)"),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write wide enumerator fixture");
+    let read = read_bitcode(&bytes).expect("read wide enumerator fixture");
+    verify_module(&read).expect("verify wide enumerator bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn debug_arg_list_survives_text_and_bitcode_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_arglist.ll");
+    let source = fs::read_to_string(path).expect("read debug arg-list fixture");
+    let mut module = parse_module(&source).expect("parse debug arg-list fixture");
+    verify_module(&module).expect("verify debug arg-list fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("#dbg_value(!DIArgList(i32 %a, i32 %b, i32 7),"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("#dbg_value(!DIArgList(i64 %w),"),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write debug arg-list fixture");
+    let read = read_bitcode(&bytes).expect("read debug arg-list fixture");
+    verify_module(&read).expect("verify debug arg-list bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_debug_arg_list_from_function_records() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_arglist.bc");
+    let bytes = fs::read(path).expect("read C++ debug arg-list fixture");
+    let module = read_bitcode(&bytes).expect("read C++ debug arg-list fixture");
+    verify_module(&module).expect("verify C++ debug arg-list fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("#dbg_value(!DIArgList(i32 %a, i32 %b, i32 7),"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("#dbg_value(!DIArgList(i64 %w),"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn macro_and_template_parameter_roundtrip() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_macro.ll");
+    let source = fs::read_to_string(path).expect("read macro fixture");
+    let mut module = parse_module(&source).expect("parse macro fixture");
+    verify_module(&module).expect("verify macro fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DIMacro(type: DW_MACINFO_define, line: 1, name: \"FOO\", value: \"1\")"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIMacroFile(file: !1, nodes: !4)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DITemplateTypeParameter(name: \"T\", type: !9)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DITemplateValueParameter(name: \"N\", type: !9, defaulted: true, value: i32 4)"
+        ),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write macro fixture");
+    let read = read_bitcode(&bytes).expect("read macro fixture");
+    verify_module(&read).expect("verify macro bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_macro_and_template_parameters() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_macro.bc");
+    let bytes = fs::read(path).expect("read C++ macro fixture");
+    let module = read_bitcode(&bytes).expect("read C++ macro fixture");
+    verify_module(&module).expect("verify C++ macro fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("type: DW_MACINFO_define")
+            && printed.contains("!DITemplateTypeParameter(name: \"T\"")
+            && printed.contains("value: i32 4"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn namespace_and_imported_entity_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_namespace.ll");
+    let source = fs::read_to_string(path).expect("read namespace fixture");
+    let mut module = parse_module(&source).expect("parse namespace fixture");
+    verify_module(&module).expect("verify namespace fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DINamespace(name: \"ns\", scope: !0, exportSymbols: true)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DIImportedEntity(tag: DW_TAG_imported_module, name: \"ns\", scope: !0, \
+             entity: !4, file: !1, line: 3, elements: !5)"
+        ),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write namespace fixture");
+    let read = read_bitcode(&bytes).expect("read namespace fixture");
+    verify_module(&read).expect("verify namespace bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_namespace_and_imported_entity() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_namespace.bc");
+    let bytes = fs::read(path).expect("read C++ namespace fixture");
+    let module = read_bitcode(&bytes).expect("read C++ namespace fixture");
+    verify_module(&module).expect("verify C++ namespace fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DINamespace(name: \"ns\"")
+            && printed.contains("tag: DW_TAG_imported_module")
+            && printed.contains("exportSymbols: true"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn global_variable_debug_info_roundtrip() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_global.ll");
+    let source = fs::read_to_string(path).expect("read global debug fixture");
+    let mut module = parse_module(&source).expect("parse global debug fixture");
+    verify_module(&module).expect("verify global debug fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "!DIGlobalVariable(name: \"g\", linkageName: \"g\", scope: !0, file: !1, \
+             line: 1, type: !5, isLocal: false, isDefinition: true, align: 32)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIGlobalVariableExpression(var: !4, expr: !DIExpression())"),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write global debug fixture");
+    let read = read_bitcode(&bytes).expect("read global debug fixture");
+    verify_module(&read).expect("verify global debug bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_global_variable_debug_info() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_global.bc");
+    let bytes = fs::read(path).expect("read C++ global debug fixture");
+    let module = read_bitcode(&bytes).expect("read C++ global debug fixture");
+    verify_module(&module).expect("verify C++ global debug fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DIGlobalVariable(name: \"g\"")
+            && printed.contains("!DIGlobalVariableExpression(var:")
+            && printed.contains("globals: !"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn derived_type_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_derived_type.ll");
+    let source = fs::read_to_string(path).expect("read derived type fixture");
+    let mut module = parse_module(&source).expect("parse derived type fixture");
+    verify_module(&module).expect("verify derived type fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "!DIDerivedType(tag: DW_TAG_pointer_type, name: \"ptr\", scope: !2, \
+             file: !2, line: 1, baseType: !0, size: 64, align: 64, \
+             dwarfAddressSpace: 3)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DIDerivedType(tag: DW_TAG_member, name: \"m\", baseType: !0, \
+             size: 32, align: 32, offset: 8, flags: DIFlagPublic, \
+             extraData: !DIExpression(DW_OP_plus_uconst, 4))"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DIDerivedType(tag: DW_TAG_member, name: \"dyn\", baseType: !0, \
+             size: !DIExpression(DW_OP_plus_uconst, 4), align: 8, \
+             offset: !DIExpression(DW_OP_plus_uconst, 4))"
+        ),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write derived type fixture");
+    let read = read_bitcode(&bytes).expect("read derived type fixture");
+    verify_module(&read).expect("verify derived type bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_derived_type() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_derived_type.bc");
+    let bytes = fs::read(path).expect("read C++ derived type fixture");
+    let module = read_bitcode(&bytes).expect("read C++ derived type fixture");
+    verify_module(&module).expect("verify C++ derived type fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("tag: DW_TAG_pointer_type")
+            && printed.contains("size: 64")
+            && printed.contains("dwarfAddressSpace: 3")
+            && printed.contains("extraData: !DIExpression(DW_OP_plus_uconst, 4)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn enumerator_roundtrip_preserves_signed_and_unsigned_values() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_enumerator.ll");
+    let source = fs::read_to_string(path).expect("read enumerator fixture");
+    let mut module = parse_module(&source).expect("parse enumerator fixture");
+    verify_module(&module).expect("verify enumerator fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DIEnumerator(name: \"A\", value: 0)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIEnumerator(name: \"B\", value: -1)"),
+        "{printed}"
+    );
+    assert!(
+        printed
+            .contains("!DIEnumerator(name: \"C\", value: 18446744073709551615, isUnsigned: true)"),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write enumerator fixture");
+    let read = read_bitcode(&bytes).expect("read enumerator fixture");
+    verify_module(&read).expect("verify enumerator bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_enumerator() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_enumerator.bc");
+    let bytes = fs::read(path).expect("read C++ enumerator fixture");
+    let module = read_bitcode(&bytes).expect("read C++ enumerator fixture");
+    verify_module(&module).expect("verify C++ enumerator fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DIEnumerator(name: \"B\", value: -1)")
+            && printed.contains("value: 18446744073709551615, isUnsigned: true"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn subrange_and_array_type_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_subrange.ll");
+    let source = fs::read_to_string(path).expect("read subrange fixture");
+    let mut module = parse_module(&source).expect("parse subrange fixture");
+    verify_module(&module).expect("verify subrange fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DISubrange(count: 4, lowerBound: 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DISubrange(lowerBound: 0, upperBound: 5, stride: 2)"),
+        "{printed}"
+    );
+    assert!(printed.contains("tag: DW_TAG_array_type"), "{printed}");
+    let bytes = write_bitcode(&mut module).expect("write subrange fixture");
+    let read = read_bitcode(&bytes).expect("read subrange fixture");
+    verify_module(&read).expect("verify subrange bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_subrange_and_array_type() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_subrange.bc");
+    let bytes = fs::read(path).expect("read C++ subrange fixture");
+    let module = read_bitcode(&bytes).expect("read C++ subrange fixture");
+    verify_module(&module).expect("verify C++ subrange fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DISubrange(count: 4, lowerBound: 1)")
+            && printed.contains("!DISubrange(lowerBound: 0, upperBound: 5, stride: 2)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn composite_type_survives_text_and_bitcode_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_composite.ll");
+    let source = fs::read_to_string(path).expect("read composite type fixture");
+    let mut module = parse_module(&source).expect("parse composite type fixture");
+    verify_module(&module).expect("verify composite type fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "!DICompositeType(tag: DW_TAG_class_type, name: \"C\", scope: !1, file: !1, \
+             line: 3, size: 64, align: 64, offset: 8, flags: DIFlagTypePassByValue, \
+             elements: !2, runtimeLang: DW_LANG_C_plus_plus, identifier: \"C\", \
+             annotations: !2)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DICompositeType(tag: DW_TAG_structure_type, name: \"C\", scope: !1, file: !1, \
+             line: 3, flags: DIFlagFwdDecl, identifier: \"C\")"
+        ),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write composite type fixture");
+    let read = read_bitcode(&bytes).expect("read composite type fixture");
+    verify_module(&read).expect("verify composite type bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_composite_type() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_composite.bc");
+    let bytes = fs::read(path).expect("read C++ composite type fixture");
+    let module = read_bitcode(&bytes).expect("read C++ composite type fixture");
+    verify_module(&module).expect("verify C++ composite type fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("tag: DW_TAG_class_type") && printed.contains("size: 64"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn legacy_debug_intrinsics_upgrade_to_debug_records() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_intrinsics.ll");
+    let source = fs::read_to_string(path).expect("read debug intrinsic fixture");
+    let mut module = parse_module(&source).expect("parse debug intrinsic fixture");
+    verify_module(&module).expect("verify debug intrinsic fixture");
+    let printed = print_module(&module);
+    for record in [
+        "#dbg_declare(ptr %p",
+        "#dbg_value(i32 %x",
+        "#dbg_value(ptr %p, !8, !DIExpression(DW_OP_deref)",
+        "#dbg_assign(i32 %x",
+        "#dbg_label(",
+    ] {
+        assert!(printed.contains(record), "missing {record}: {printed}");
+    }
+    assert!(!printed.contains("declare void @llvm.dbg."), "{printed}");
+    let bytes = write_bitcode(&mut module).expect("write debug intrinsic fixture");
+    let read = read_bitcode(&bytes).expect("read debug intrinsic fixture");
+    verify_module(&read).expect("verify debug intrinsic bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_legacy_debug_intrinsics() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_intrinsics.bc");
+    let bytes = fs::read(path).expect("read C++ debug intrinsic fixture");
+    let module = read_bitcode(&bytes).expect("read C++ debug intrinsic fixture");
+    verify_module(&module).expect("verify C++ debug intrinsic fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed
+            .contains("#dbg_assign(i32 %x, !8, !DIExpression(), !10, ptr %p, !DIExpression(), !9)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("#dbg_value(ptr %p, !8, !DIExpression(DW_OP_deref), !9)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn reads_cpp_debug_records_from_function_records() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_records.bc");
+    let bytes = fs::read(path).expect("read C++ debug record fixture");
+    let module = read_bitcode(&bytes).expect("read C++ debug record fixture");
+    verify_module(&module).expect("verify C++ debug record fixture");
+    let printed = print_module(&module);
+    assert!(printed.contains("#dbg_declare(ptr %p"), "{printed}");
+    assert!(printed.contains("#dbg_value(i32 %x"), "{printed}");
+    assert!(
+        printed
+            .contains("#dbg_assign(i32 %x, !8, !DIExpression(), !10, ptr %p, !DIExpression(), !9)"),
+        "{printed}"
+    );
+    assert!(printed.contains("#dbg_label(!11, !9)"), "{printed}");
 }

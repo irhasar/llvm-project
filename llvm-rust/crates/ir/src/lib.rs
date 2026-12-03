@@ -7,6 +7,8 @@
 
 pub mod attrs;
 pub mod constant;
+pub mod debug;
+mod float;
 pub mod function;
 pub mod inst;
 pub mod linkage;
@@ -25,6 +27,7 @@ pub use attrs::{
     parse_memory_attribute_parts, parse_modref,
 };
 pub use constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
+pub use debug::{DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 pub use function::{Block, BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, Local, LocalId};
 pub use function::{calling_conv_name, parse_calling_conv};
 pub use inst::{
@@ -41,10 +44,7 @@ pub use module::{
     canonicalize_data_layout,
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
-pub use parser::{
-    ParseError, ParseOptions, lex_count, parse_module, parse_module_with_options,
-    parse_module_with_release,
-};
+pub use parser::{ParseError, lex_count, parse_module, parse_module_with_release};
 pub use print::{print_module, print_module_chunks};
 pub use ty::{FloatKind, Type, TypeId, TypeTable};
 pub use value::{Operand, OperandKind};

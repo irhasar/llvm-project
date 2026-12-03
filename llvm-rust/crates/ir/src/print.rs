@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use llvm_rust_support::{FastHashMap, FastHashSet};
+use llvm_rust_support::{FastHashMap, FastHashSet, Symbol};
 use std::sync::Arc;
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
+use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, InsertValueData, InstKind,
@@ -34,12 +35,8 @@ pub fn print_module(module: &Module) -> String {
             + module.named_types.len().saturating_mul(32)
             + 4096,
     );
-    let mut chunk = String::new();
-    print_module_into(module, &mut chunk, &mut |chunk| {
-        result.push_str(chunk);
-        Ok(())
-    })
-    .expect("writing to String cannot fail");
+    print_module_into(module, &mut result, &mut |_| Ok(()), false)
+        .expect("writing to String cannot fail");
     result
 }
 
@@ -53,7 +50,7 @@ pub fn print_module_chunks(
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut chunk = String::new();
-    print_module_into(module, &mut chunk, emit)
+    print_module_into(module, &mut chunk, emit, true)
 }
 
 fn module_has_body(module: &Module) -> bool {
@@ -74,7 +71,9 @@ fn print_module_into(
     module: &Module,
     out: &mut String,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    chunked: bool,
 ) -> std::io::Result<()> {
+    let program_addrspace = module.program_address_space();
     if let Some(value) = &module.source_filename {
         out.push_str("source_filename = ");
         write_quoted_bytes(out, value.as_bytes());
@@ -182,10 +181,14 @@ fn print_module_into(
             &mut block_slot_cache,
         );
     }
-    if !globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty() {
+    let has_later_sections = !module.functions.is_empty()
+        || !module.attr_groups().is_empty()
+        || !module.metadata_nodes.is_empty()
+        || !module.named_metadata.is_empty();
+    if (!globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty()) && has_later_sections {
         out.push('\n');
     }
-    if !out.is_empty() {
+    if chunked && !out.is_empty() {
         emit(out)?;
         out.clear();
     }
@@ -239,9 +242,10 @@ fn print_module_into(
             &group_map,
             inline_groups.get(&id).copied(),
             &metadata_ids,
+            program_addrspace,
             out,
         );
-        if !out.is_empty() {
+        if chunked && !out.is_empty() {
             emit(out)?;
             out.clear();
         }
@@ -260,7 +264,7 @@ fn print_module_into(
         !first_function || !group_texts.is_empty(),
         out,
     );
-    if !out.is_empty() {
+    if chunked && !out.is_empty() {
         emit(out)?;
         out.clear();
     }
@@ -322,6 +326,12 @@ fn print_metadata(
                 }
                 write_metadata_node(module, *id, ids, out);
             }
+            Metadata::Debug(node) => {
+                if node.distinct {
+                    out.push_str("distinct ");
+                }
+                write_debug_node(module, node, ids, out);
+            }
             Metadata::String(text) => {
                 out.push('!');
                 write_quoted_bytes(out, text);
@@ -330,6 +340,13 @@ fn print_metadata(
                 write_type(out, &module.types, *ty);
                 out.push(' ');
                 write_constant(module, *value, out);
+            }
+            Metadata::LocalValue {
+                function,
+                ty,
+                local,
+            } => {
+                write_metadata_local_value(module, *function, *ty, *local, out);
             }
             Metadata::Placeholder => out.push_str("null"),
         }
@@ -368,6 +385,1168 @@ fn write_metadata_node(
     out.push('}');
 }
 
+fn debug_field(out: &mut String, first: &mut bool, name: &str) {
+    if !*first {
+        out.push_str(", ");
+    }
+    *first = false;
+    out.push_str(name);
+    out.push_str(": ");
+}
+
+fn debug_value_sep(out: &mut String, first: &mut bool) {
+    if !*first {
+        out.push_str(", ");
+    }
+    *first = false;
+}
+
+fn write_debug_ref(
+    module: &Module,
+    value: Option<MetadataId>,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    match value {
+        None => out.push_str("null"),
+        Some(id) => match ids.get(&id) {
+            Some(number) => {
+                out.push('!');
+                write_u64(out, u64::from(*number));
+            }
+            None => write_metadata_inline(module, id, ids, out),
+        },
+    }
+}
+
+fn write_debug_string(
+    module: &Module,
+    value: Option<MetadataId>,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    if let Some(id) = value
+        && let Metadata::String(text) = module.metadata(id)
+    {
+        write_quoted_bytes(out, text);
+        return;
+    }
+    write_debug_ref(module, value, ids, out);
+}
+
+fn write_debug_required_string(module: &Module, value: Option<MetadataId>, out: &mut String) {
+    if let Some(id) = value
+        && let Metadata::String(text) = module.metadata(id)
+    {
+        write_quoted_bytes(out, text);
+        return;
+    }
+    out.push_str("\"\"");
+}
+
+fn write_debug_int_or_meta(
+    module: &Module,
+    value: Option<MetadataId>,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let Some(id) = value else {
+        out.push_str("null");
+        return;
+    };
+    if let Metadata::Value { ty, value } = module.metadata(id)
+        && matches!(module.types.get(*ty), Type::Int(64))
+        && let ConstKind::Int(number) = module.constant(*value).kind
+    {
+        write_u64(out, number as u64);
+        return;
+    }
+    write_debug_ref(module, Some(id), ids, out);
+}
+
+fn debug_int_or_meta_is_zero(module: &Module, value: Option<MetadataId>) -> bool {
+    let Some(id) = value else {
+        return true;
+    };
+    if let Metadata::Value { ty, value } = module.metadata(id)
+        && matches!(module.types.get(*ty), Type::Int(64))
+        && let ConstKind::Int(number) = module.constant(*value).kind
+    {
+        return number == 0;
+    }
+    false
+}
+
+fn write_debug_signed_or_meta(
+    module: &Module,
+    value: Option<MetadataId>,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let Some(id) = value else {
+        out.push_str("null");
+        return;
+    };
+    if let Metadata::Value { ty, value } = module.metadata(id)
+        && matches!(module.types.get(*ty), Type::Int(64))
+        && let ConstKind::Int(number) = module.constant(*value).kind
+    {
+        let _ = write!(out, "{}", number as i64);
+        return;
+    }
+    write_debug_ref(module, Some(id), ids, out);
+}
+
+fn write_debug_enum(out: &mut String, value: u64, name: Option<&'static str>) {
+    match name {
+        Some(name) => out.push_str(name),
+        None => write_u64(out, value),
+    }
+}
+
+fn write_subprogram_flags(out: &mut String, value: u64) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut remaining = value;
+    let mut first = true;
+    for bit in [1u64, 2, 4, 8, 16, 32, 64, 128, 256, 512, 2048] {
+        if remaining & bit == 0 {
+            continue;
+        }
+        if let Some(name) = debug::subprogram_flag_name(bit) {
+            if !first {
+                out.push_str(" | ");
+            }
+            first = false;
+            out.push_str(name);
+            remaining &= !bit;
+        }
+    }
+    if remaining != 0 {
+        if !first {
+            out.push_str(" | ");
+        }
+        write_u64(out, remaining);
+    }
+}
+
+fn write_di_flags(out: &mut String, value: u64) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut remaining = value;
+    let mut first = true;
+    if remaining & 3 == 3 {
+        out.push_str("DIFlagPublic");
+        first = false;
+        remaining &= !3;
+    } else if remaining & 1 != 0 {
+        out.push_str("DIFlagPrivate");
+        first = false;
+        remaining &= !1;
+    } else if remaining & 2 != 0 {
+        out.push_str("DIFlagProtected");
+        first = false;
+        remaining &= !2;
+    }
+    for bit in [
+        4u64, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
+        262144, 524288, 1048576, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728,
+        268435456, 536870912, 1073741824,
+    ] {
+        if remaining & bit == 0 {
+            continue;
+        }
+        if let Some(name) = debug::di_flag_name(bit) {
+            if !first {
+                out.push_str(" | ");
+            }
+            first = false;
+            out.push_str(name);
+            remaining &= !bit;
+        }
+    }
+    if remaining != 0 {
+        if !first {
+            out.push_str(" | ");
+        }
+        write_u64(out, remaining);
+    }
+}
+
+fn write_debug_record(
+    module: &Module,
+    record: &DebugRecord,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    out.push_str("#dbg_");
+    out.push_str(record.kind.as_str());
+    out.push('(');
+    if record.kind == DebugRecordKind::Label {
+        write_debug_ref(module, record.label, ids, out);
+        out.push_str(", ");
+        write_debug_ref(module, record.debug_loc, ids, out);
+    } else {
+        write_debug_ref(module, record.location, ids, out);
+        out.push_str(", ");
+        write_debug_ref(module, record.variable, ids, out);
+        out.push_str(", ");
+        write_debug_ref(module, record.expression, ids, out);
+        out.push_str(", ");
+        if record.kind == DebugRecordKind::Assign {
+            write_debug_ref(module, record.assign_id, ids, out);
+            out.push_str(", ");
+            write_debug_ref(module, record.address, ids, out);
+            out.push_str(", ");
+            write_debug_ref(module, record.address_expression, ids, out);
+            out.push_str(", ");
+        }
+        write_debug_ref(module, record.debug_loc, ids, out);
+    }
+    out.push(')');
+}
+
+fn write_debug_node(
+    module: &Module,
+    node: &DebugNode,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    out.push('!');
+    out.push_str(node.tag());
+    out.push('(');
+    let mut first = true;
+    match &node.kind {
+        DebugKind::File {
+            filename,
+            directory,
+            checksum_kind,
+            checksum,
+            source,
+        } => {
+            debug_field(out, &mut first, "filename");
+            write_debug_required_string(module, *filename, out);
+            debug_field(out, &mut first, "directory");
+            write_debug_required_string(module, *directory, out);
+            if *checksum_kind != 0 && checksum.is_some() {
+                debug_field(out, &mut first, "checksumkind");
+                write_debug_enum(
+                    out,
+                    u64::from(*checksum_kind),
+                    match *checksum_kind {
+                        1 => Some("CSK_MD5"),
+                        2 => Some("CSK_SHA1"),
+                        3 => Some("CSK_SHA256"),
+                        _ => None,
+                    },
+                );
+                debug_field(out, &mut first, "checksum");
+                write_debug_string(module, *checksum, ids, out);
+            }
+            if let Some(source) = source {
+                debug_field(out, &mut first, "source");
+                write_debug_string(module, Some(*source), ids, out);
+            }
+        }
+        DebugKind::BasicType {
+            tag,
+            name,
+            scope,
+            file,
+            line,
+            size,
+            align,
+            data_size,
+            encoding,
+            extra_inhabitants,
+            flags,
+        } => {
+            if *tag != 0x24 {
+                debug_field(out, &mut first, "tag");
+                write_u64(out, u64::from(*tag));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if !debug_int_or_meta_is_zero(module, *size) {
+                debug_field(out, &mut first, "size");
+                write_debug_int_or_meta(module, *size, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if *data_size != 0 {
+                debug_field(out, &mut first, "dataSize");
+                write_u64(out, u64::from(*data_size));
+            }
+            if *encoding != 0 {
+                debug_field(out, &mut first, "encoding");
+                write_debug_enum(
+                    out,
+                    u64::from(*encoding),
+                    debug::attribute_encoding_name(u64::from(*encoding)),
+                );
+            }
+            if *extra_inhabitants != 0 {
+                debug_field(out, &mut first, "num_extra_inhabitants");
+                write_u64(out, u64::from(*extra_inhabitants));
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+        }
+        DebugKind::Macro {
+            macinfo,
+            line,
+            name,
+            value,
+        } => {
+            debug_field(out, &mut first, "type");
+            write_debug_enum(
+                out,
+                u64::from(*macinfo),
+                debug::macinfo_name(u64::from(*macinfo)),
+            );
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            debug_field(out, &mut first, "name");
+            write_debug_string(module, *name, ids, out);
+            if value.is_some() {
+                debug_field(out, &mut first, "value");
+                write_debug_string(module, *value, ids, out);
+            }
+        }
+        DebugKind::MacroFile {
+            line, file, nodes, ..
+        } => {
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            debug_field(out, &mut first, "file");
+            write_debug_ref(module, *file, ids, out);
+            if nodes.is_some() {
+                debug_field(out, &mut first, "nodes");
+                write_debug_ref(module, *nodes, ids, out);
+            }
+        }
+        DebugKind::TemplateTypeParameter {
+            name,
+            ty,
+            defaulted,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            debug_field(out, &mut first, "type");
+            write_debug_ref(module, *ty, ids, out);
+            if *defaulted {
+                debug_field(out, &mut first, "defaulted");
+                out.push_str("true");
+            }
+        }
+        DebugKind::TemplateValueParameter {
+            tag,
+            name,
+            ty,
+            defaulted,
+            value,
+        } => {
+            if *tag != 0x30 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+            if *defaulted {
+                debug_field(out, &mut first, "defaulted");
+                out.push_str("true");
+            }
+            debug_field(out, &mut first, "value");
+            write_debug_ref(module, *value, ids, out);
+        }
+        DebugKind::Namespace {
+            scope,
+            name,
+            export_symbols,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if *export_symbols {
+                debug_field(out, &mut first, "exportSymbols");
+                out.push_str("true");
+            }
+        }
+        DebugKind::ImportedEntity {
+            tag,
+            name,
+            scope,
+            entity,
+            file,
+            line,
+            elements,
+        } => {
+            if *tag != 0 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if entity.is_some() {
+                debug_field(out, &mut first, "entity");
+                write_debug_ref(module, *entity, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if elements.is_some() {
+                debug_field(out, &mut first, "elements");
+                write_debug_ref(module, *elements, ids, out);
+            }
+        }
+        DebugKind::GlobalVariable {
+            name,
+            linkage_name,
+            scope,
+            file,
+            line,
+            ty,
+            is_local,
+            is_definition,
+            declaration,
+            template_params,
+            align,
+            annotations,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if linkage_name.is_some() {
+                debug_field(out, &mut first, "linkageName");
+                write_debug_string(module, *linkage_name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+            debug_field(out, &mut first, "isLocal");
+            out.push_str(if *is_local { "true" } else { "false" });
+            debug_field(out, &mut first, "isDefinition");
+            out.push_str(if *is_definition { "true" } else { "false" });
+            if declaration.is_some() {
+                debug_field(out, &mut first, "declaration");
+                write_debug_ref(module, *declaration, ids, out);
+            }
+            if template_params.is_some() {
+                debug_field(out, &mut first, "templateParams");
+                write_debug_ref(module, *template_params, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
+            }
+        }
+        DebugKind::GlobalVariableExpression {
+            variable,
+            expression,
+        } => {
+            debug_field(out, &mut first, "var");
+            write_debug_ref(module, *variable, ids, out);
+            debug_field(out, &mut first, "expr");
+            write_debug_ref(module, *expression, ids, out);
+        }
+        DebugKind::DerivedType {
+            tag,
+            name,
+            scope,
+            file,
+            line,
+            base_type,
+            size,
+            align,
+            offset,
+            flags,
+            extra_data,
+            address_space,
+            annotations,
+            ptr_auth,
+        } => {
+            if *tag != 0 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            debug_field(out, &mut first, "baseType");
+            write_debug_ref(module, *base_type, ids, out);
+            if !debug_int_or_meta_is_zero(module, *size) {
+                debug_field(out, &mut first, "size");
+                write_debug_int_or_meta(module, *size, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if !debug_int_or_meta_is_zero(module, *offset) {
+                debug_field(out, &mut first, "offset");
+                write_debug_int_or_meta(module, *offset, ids, out);
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if extra_data.is_some() {
+                debug_field(out, &mut first, "extraData");
+                write_debug_ref(module, *extra_data, ids, out);
+            }
+            if let Some(space) = address_space {
+                debug_field(out, &mut first, "dwarfAddressSpace");
+                write_u64(out, u64::from(*space));
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
+            }
+            if *ptr_auth != 0 {
+                debug_field(out, &mut first, "ptrAuthKey");
+                write_u64(out, *ptr_auth & 0xf);
+                debug_field(out, &mut first, "ptrAuthIsAddressDiscriminated");
+                out.push_str(if *ptr_auth & (1 << 4) != 0 {
+                    "true"
+                } else {
+                    "false"
+                });
+                debug_field(out, &mut first, "ptrAuthExtraDiscriminator");
+                write_u64(out, (*ptr_auth >> 5) & 0xffff);
+                debug_field(out, &mut first, "ptrAuthIsaPointer");
+                out.push_str(if *ptr_auth & (1 << 21) != 0 {
+                    "true"
+                } else {
+                    "false"
+                });
+                debug_field(out, &mut first, "ptrAuthAuthenticatesNullValues");
+                out.push_str(if *ptr_auth & (1 << 22) != 0 {
+                    "true"
+                } else {
+                    "false"
+                });
+            }
+        }
+        DebugKind::Enumerator {
+            value,
+            is_unsigned,
+            name,
+            ..
+        } => {
+            debug_field(out, &mut first, "name");
+            write_debug_string(module, *name, ids, out);
+            debug_field(out, &mut first, "value");
+            if *is_unsigned {
+                let _ = write!(out, "{value}");
+            } else {
+                let _ = write!(out, "{}", *value as i128);
+            }
+            if *is_unsigned {
+                debug_field(out, &mut first, "isUnsigned");
+                out.push_str("true");
+            }
+        }
+        DebugKind::Subrange {
+            count,
+            lower_bound,
+            upper_bound,
+            stride,
+        } => {
+            if count.is_some() {
+                debug_field(out, &mut first, "count");
+                write_debug_signed_or_meta(module, *count, ids, out);
+            }
+            if lower_bound.is_some() {
+                debug_field(out, &mut first, "lowerBound");
+                write_debug_signed_or_meta(module, *lower_bound, ids, out);
+            }
+            if upper_bound.is_some() {
+                debug_field(out, &mut first, "upperBound");
+                write_debug_signed_or_meta(module, *upper_bound, ids, out);
+            }
+            if stride.is_some() {
+                debug_field(out, &mut first, "stride");
+                write_debug_signed_or_meta(module, *stride, ids, out);
+            }
+        }
+        DebugKind::CompositeType {
+            tag,
+            name,
+            scope,
+            file,
+            line,
+            base_type,
+            size,
+            align,
+            offset,
+            flags,
+            elements,
+            runtime_lang,
+            vtable_holder,
+            template_params,
+            identifier,
+            discriminator,
+            data_location,
+            associated,
+            allocated,
+            rank,
+            annotations,
+        } => {
+            if *tag != 0 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if base_type.is_some() {
+                debug_field(out, &mut first, "baseType");
+                write_debug_ref(module, *base_type, ids, out);
+            }
+            if !debug_int_or_meta_is_zero(module, *size) {
+                debug_field(out, &mut first, "size");
+                write_debug_int_or_meta(module, *size, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if !debug_int_or_meta_is_zero(module, *offset) {
+                debug_field(out, &mut first, "offset");
+                write_debug_int_or_meta(module, *offset, ids, out);
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if elements.is_some() {
+                debug_field(out, &mut first, "elements");
+                write_debug_ref(module, *elements, ids, out);
+            }
+            if *runtime_lang != 0 {
+                debug_field(out, &mut first, "runtimeLang");
+                write_debug_enum(
+                    out,
+                    u64::from(*runtime_lang),
+                    debug::language_name(u64::from(*runtime_lang)),
+                );
+            }
+            if vtable_holder.is_some() {
+                debug_field(out, &mut first, "vtableHolder");
+                write_debug_ref(module, *vtable_holder, ids, out);
+            }
+            if template_params.is_some() {
+                debug_field(out, &mut first, "templateParams");
+                write_debug_ref(module, *template_params, ids, out);
+            }
+            if identifier.is_some() {
+                debug_field(out, &mut first, "identifier");
+                write_debug_string(module, *identifier, ids, out);
+            }
+            if discriminator.is_some() {
+                debug_field(out, &mut first, "discriminator");
+                write_debug_ref(module, *discriminator, ids, out);
+            }
+            if data_location.is_some() {
+                debug_field(out, &mut first, "dataLocation");
+                write_debug_ref(module, *data_location, ids, out);
+            }
+            if associated.is_some() {
+                debug_field(out, &mut first, "associated");
+                write_debug_ref(module, *associated, ids, out);
+            }
+            if allocated.is_some() {
+                debug_field(out, &mut first, "allocated");
+                write_debug_ref(module, *allocated, ids, out);
+            }
+            if rank.is_some() {
+                debug_field(out, &mut first, "rank");
+                write_debug_signed_or_meta(module, *rank, ids, out);
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
+            }
+        }
+        DebugKind::SubroutineType { flags, cc, types } => {
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if *cc != 0 {
+                debug_field(out, &mut first, "cc");
+                write_debug_enum(
+                    out,
+                    u64::from(*cc),
+                    debug::calling_convention_name(u64::from(*cc)),
+                );
+            }
+            debug_field(out, &mut first, "types");
+            write_debug_ref(module, *types, ids, out);
+        }
+        DebugKind::CompileUnit {
+            language,
+            file,
+            producer,
+            is_optimized,
+            flags,
+            runtime_version,
+            split_debug_filename,
+            emission_kind,
+            enums,
+            retained_types,
+            globals,
+            imports,
+            macros,
+            dwo_id,
+            split_debug_inlining,
+            debug_info_for_profiling,
+            name_table_kind,
+            ranges_base_address,
+            sysroot,
+            sdk,
+            source_language_version,
+            dialect,
+        } => {
+            if *language & (1u64 << 63) != 0 {
+                debug_field(out, &mut first, "sourceLanguageName");
+                write_debug_enum(
+                    out,
+                    *language & !(1u64 << 63),
+                    debug::language_name_name(*language & !(1u64 << 63)),
+                );
+            } else {
+                debug_field(out, &mut first, "language");
+                write_debug_enum(out, *language, debug::language_name(*language));
+            }
+            debug_field(out, &mut first, "file");
+            write_debug_ref(module, *file, ids, out);
+            if producer.is_some() {
+                debug_field(out, &mut first, "producer");
+                write_debug_string(module, *producer, ids, out);
+            }
+            debug_field(out, &mut first, "isOptimized");
+            out.push_str(if *is_optimized { "true" } else { "false" });
+            if flags.is_some() {
+                debug_field(out, &mut first, "flags");
+                write_debug_string(module, *flags, ids, out);
+            }
+            debug_field(out, &mut first, "runtimeVersion");
+            write_u64(out, u64::from(*runtime_version));
+            if split_debug_filename.is_some() {
+                debug_field(out, &mut first, "splitDebugFilename");
+                write_debug_string(module, *split_debug_filename, ids, out);
+            }
+            debug_field(out, &mut first, "emissionKind");
+            write_debug_enum(
+                out,
+                u64::from(*emission_kind),
+                debug::emission_kind_name(u64::from(*emission_kind)),
+            );
+            for (name, value) in [
+                ("enums", enums),
+                ("retainedTypes", retained_types),
+                ("globals", globals),
+                ("imports", imports),
+                ("macros", macros),
+            ] {
+                if value.is_some() {
+                    debug_field(out, &mut first, name);
+                    write_debug_ref(module, *value, ids, out);
+                }
+            }
+            if *dwo_id != 0 {
+                debug_field(out, &mut first, "dwoId");
+                write_u64(out, *dwo_id);
+            }
+            if !*split_debug_inlining {
+                debug_field(out, &mut first, "splitDebugInlining");
+                out.push_str("false");
+            }
+            if *debug_info_for_profiling {
+                debug_field(out, &mut first, "debugInfoForProfiling");
+                out.push_str("true");
+            }
+            if *name_table_kind != 0 {
+                debug_field(out, &mut first, "nameTableKind");
+                write_debug_enum(
+                    out,
+                    u64::from(*name_table_kind),
+                    debug::name_table_kind_name(u64::from(*name_table_kind)),
+                );
+            }
+            if *ranges_base_address {
+                debug_field(out, &mut first, "rangesBaseAddress");
+                out.push_str("true");
+            }
+            if sysroot.is_some() {
+                debug_field(out, &mut first, "sysroot");
+                write_debug_string(module, *sysroot, ids, out);
+            }
+            if sdk.is_some() {
+                debug_field(out, &mut first, "sdk");
+                write_debug_string(module, *sdk, ids, out);
+            }
+            if *source_language_version != 0 && *language & (1u64 << 63) != 0 {
+                debug_field(out, &mut first, "sourceLanguageVersion");
+                write_u64(out, u64::from(*source_language_version));
+            }
+            if *dialect != 0 {
+                debug_field(out, &mut first, "dialect");
+                write_debug_enum(
+                    out,
+                    u64::from(*dialect),
+                    debug::language_dialect_name(u64::from(*dialect)),
+                );
+            }
+        }
+        DebugKind::Subprogram {
+            scope,
+            name,
+            linkage_name,
+            file,
+            line,
+            ty,
+            scope_line,
+            containing_type,
+            virtual_index,
+            this_adjustment,
+            flags,
+            sp_flags,
+            unit,
+            template_params,
+            declaration,
+            retained_nodes,
+            thrown_types,
+            annotations,
+            target_func_name,
+            key_instructions,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if linkage_name.is_some() {
+                debug_field(out, &mut first, "linkageName");
+                write_debug_string(module, *linkage_name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+            if *scope_line != 0 {
+                debug_field(out, &mut first, "scopeLine");
+                write_u64(out, u64::from(*scope_line));
+            }
+            if containing_type.is_some() {
+                debug_field(out, &mut first, "containingType");
+                write_debug_ref(module, *containing_type, ids, out);
+            }
+            if *virtual_index != 0 {
+                debug_field(out, &mut first, "virtualIndex");
+                write_u64(out, u64::from(*virtual_index));
+            }
+            if *this_adjustment != 0 {
+                debug_field(out, &mut first, "thisAdjustment");
+                write_u64(out, *this_adjustment as u64);
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            debug_field(out, &mut first, "spFlags");
+            write_subprogram_flags(out, u64::from(*sp_flags));
+            if unit.is_some() {
+                debug_field(out, &mut first, "unit");
+                write_debug_ref(module, *unit, ids, out);
+            }
+            for (name, value) in [
+                ("templateParams", template_params),
+                ("declaration", declaration),
+                ("retainedNodes", retained_nodes),
+                ("thrownTypes", thrown_types),
+                ("annotations", annotations),
+            ] {
+                if value.is_some() {
+                    debug_field(out, &mut first, name);
+                    write_debug_ref(module, *value, ids, out);
+                }
+            }
+            if target_func_name.is_some() {
+                debug_field(out, &mut first, "targetFuncName");
+                write_debug_string(module, *target_func_name, ids, out);
+            }
+            if *key_instructions {
+                debug_field(out, &mut first, "keyInstructions");
+                out.push_str("true");
+            }
+        }
+        DebugKind::Location {
+            line,
+            column,
+            scope,
+            inlined_at,
+            implicit_code,
+            atom_group,
+            atom_rank,
+        } => {
+            debug_field(out, &mut first, "line");
+            write_u64(out, u64::from(*line));
+            if *column != 0 {
+                debug_field(out, &mut first, "column");
+                write_u64(out, u64::from(*column));
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if inlined_at.is_some() {
+                debug_field(out, &mut first, "inlinedAt");
+                write_debug_ref(module, *inlined_at, ids, out);
+            }
+            if *implicit_code {
+                debug_field(out, &mut first, "isImplicitCode");
+                out.push_str("true");
+            }
+            if *atom_group != 0 {
+                debug_field(out, &mut first, "atomGroup");
+                write_u64(out, *atom_group);
+            }
+            if *atom_rank != 0 {
+                debug_field(out, &mut first, "atomRank");
+                write_u64(out, u64::from(*atom_rank));
+            }
+        }
+        DebugKind::LocalVariable {
+            scope,
+            name,
+            file,
+            line,
+            ty,
+            arg,
+            flags,
+            align,
+            annotations,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if *arg != 0 {
+                debug_field(out, &mut first, "arg");
+                write_u64(out, u64::from(*arg));
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
+            }
+        }
+        DebugKind::LexicalBlock {
+            scope,
+            file,
+            line,
+            column,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if *column != 0 {
+                debug_field(out, &mut first, "column");
+                write_u64(out, u64::from(*column));
+            }
+        }
+        DebugKind::LexicalBlockFile {
+            scope,
+            file,
+            discriminator,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            debug_field(out, &mut first, "discriminator");
+            write_u64(out, u64::from(*discriminator));
+        }
+        DebugKind::Expression { elements } => {
+            for element in elements {
+                debug_value_sep(out, &mut first);
+                write_debug_enum(out, *element, debug::expression_op_name(*element));
+            }
+        }
+        DebugKind::ArgList { values } => {
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    out.push_str(", ");
+                }
+                write_debug_ref(module, Some(*value), ids, out);
+            }
+        }
+        DebugKind::Label {
+            scope,
+            name,
+            file,
+            line,
+            column,
+            is_artificial,
+            coro_suspend_idx,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            debug_field(out, &mut first, "line");
+            write_u64(out, u64::from(*line));
+            if *column != 0 {
+                debug_field(out, &mut first, "column");
+                write_u64(out, u64::from(*column));
+            }
+            if *is_artificial {
+                debug_field(out, &mut first, "isArtificial");
+                out.push_str("true");
+            }
+            if let Some(index) = coro_suspend_idx {
+                debug_field(out, &mut first, "coroSuspendIdx");
+                write_u64(out, u64::from(*index));
+            }
+        }
+        DebugKind::AssignId => {}
+    }
+    out.push(')');
+}
+
 fn write_metadata_inline(
     module: &Module,
     id: MetadataId,
@@ -384,14 +1563,40 @@ fn write_metadata_inline(
             out.push(' ');
             write_constant(module, *value, out);
         }
+        Metadata::LocalValue {
+            function,
+            ty,
+            local,
+        } => {
+            write_metadata_local_value(module, *function, *ty, *local, out);
+        }
         Metadata::Node { distinct, .. } => {
             if *distinct {
                 out.push_str("distinct ");
             }
             write_metadata_node(module, id, ids, out);
         }
+        Metadata::Debug(node) => {
+            if node.distinct {
+                out.push_str("distinct ");
+            }
+            write_debug_node(module, node, ids, out);
+        }
         Metadata::Placeholder => out.push_str("null"),
     }
+}
+
+fn write_metadata_local_value(
+    module: &Module,
+    function: FuncId,
+    ty: TypeId,
+    local: LocalId,
+    out: &mut String,
+) {
+    write_type(out, &module.types, ty);
+    out.push(' ');
+    out.push('%');
+    write_local_name(out, module, &module.functions[function], local);
 }
 
 fn group_body_text(text: &str) -> String {
@@ -547,9 +1752,15 @@ fn ordered_named_types(module: &Module) -> Vec<TypeId> {
         }
     }
     for (_, metadata) in module.metadata.iter() {
-        if let Metadata::Value { ty, value } = metadata {
-            collect_type_order(module, *ty, &mut seen, &mut ordered);
-            collect_constant_types(module, *value, &mut seen, &mut ordered);
+        match metadata {
+            Metadata::Value { ty, value } => {
+                collect_type_order(module, *ty, &mut seen, &mut ordered);
+                collect_constant_types(module, *value, &mut seen, &mut ordered);
+            }
+            Metadata::LocalValue { ty, .. } => {
+                collect_type_order(module, *ty, &mut seen, &mut ordered);
+            }
+            _ => {}
         }
     }
     ordered
@@ -589,7 +1800,8 @@ fn collect_constant_types(
             collect_operand_types(module, *lhs, seen, ordered);
             collect_operand_types(module, *rhs, seen, ordered);
         }
-        ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) => {
+        ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value })
+        | ConstKind::Expr(ConstExpr::NoCfi { value }) => {
             collect_operand_types(module, *value, seen, ordered);
         }
         ConstKind::Expr(ConstExpr::InsertElement {
@@ -599,6 +1811,10 @@ fn collect_constant_types(
         }) => {
             collect_operand_types(module, *vector, seen, ordered);
             collect_operand_types(module, *value, seen, ordered);
+            collect_operand_types(module, *index, seen, ordered);
+        }
+        ConstKind::Expr(ConstExpr::ExtractElement { vector, index }) => {
+            collect_operand_types(module, *vector, seen, ordered);
             collect_operand_types(module, *index, seen, ordered);
         }
         ConstKind::Expr(ConstExpr::ShuffleVector { lhs, rhs, mask }) => {
@@ -740,11 +1956,14 @@ fn struct_body(module: &Module, fields: &[TypeId], packed: bool) -> String {
     out
 }
 
-fn write_declared_name(out: &mut String, name: &str) {
+fn write_declared_name(out: &mut String, module: &Module, symbol: Symbol) {
+    let name = module.name(symbol);
     if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()) {
         out.push('"');
         out.push_str(name);
         out.push('"');
+    } else if module.name_is_unquoted(symbol) {
+        out.push_str(name);
     } else {
         let _ = write_name(out, name);
     }
@@ -759,7 +1978,7 @@ fn write_global_name(out: &mut String, module: &Module, id: GlobalId) {
         }
         return;
     }
-    write_declared_name(out, module.name(module.globals[id].name));
+    write_declared_name(out, module, module.globals[id].name);
 }
 
 fn write_function_name(out: &mut String, module: &Module, id: FuncId) {
@@ -771,7 +1990,7 @@ fn write_function_name(out: &mut String, module: &Module, id: FuncId) {
         }
         return;
     }
-    write_declared_name(out, module.name(module.functions[id].name));
+    write_declared_name(out, module, module.functions[id].name);
 }
 
 fn print_global(
@@ -907,6 +2126,7 @@ fn write_global_attachments(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_function(
     module: &Module,
     id: FuncId,
@@ -914,6 +2134,7 @@ fn print_function(
     group_map: &FastHashMap<u32, u32>,
     inline_group: Option<u32>,
     metadata_ids: &FastHashMap<MetadataId, u32>,
+    program_addrspace: u32,
     out: &mut String,
 ) {
     let Some((ret, params, varargs)) = module.function_type(id) else {
@@ -993,7 +2214,7 @@ fn print_function(
     } else if function.unnamed_addr {
         out.push_str(" unnamed_addr");
     }
-    if function.addrspace != 0 || program_address_space(module) != 0 {
+    if function.addrspace != 0 || program_addrspace != 0 {
         out.push_str(" addrspace(");
         write_i128(out, i128::from(function.addrspace));
         out.push(')');
@@ -1100,8 +2321,13 @@ fn print_function(
             out.push('\n');
         }
         for &inst_id in &block.insts {
-            out.push_str("  ");
             let inst = &function.insts[inst_id];
+            for record in inst.debug_records() {
+                out.push_str("    ");
+                write_debug_record(module, record, metadata_ids, out);
+                out.push('\n');
+            }
+            out.push_str("  ");
             if let Some(result) = function.inst_result(inst_id) {
                 out.push('%');
                 write_local_name(out, module, function, result);
@@ -1114,6 +2340,7 @@ fn print_function(
                 function.inst_result(inst_id),
                 &block_positions,
                 metadata_ids,
+                program_addrspace,
                 out,
             );
             out.push('\n');
@@ -1129,11 +2356,15 @@ fn write_local_name(out: &mut String, module: &Module, function: &Function, id: 
     };
     let text = module.name(name);
     if function.local_name_is_slot(id) {
-        let _ = write_name(out, text.strip_prefix(LOCAL_SLOT_PREFIX).unwrap_or(text));
+        let slot = text.strip_prefix(LOCAL_SLOT_PREFIX).unwrap_or(text);
+        debug_assert!(slot.bytes().all(|byte| byte.is_ascii_digit()));
+        out.push_str(slot);
     } else if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
         out.push('"');
         out.push_str(text);
         out.push('"');
+    } else if module.name_is_unquoted(name) {
+        out.push_str(text);
     } else {
         let _ = write_name(out, text);
     }
@@ -1192,6 +2423,8 @@ fn write_block_label(
             out.push('"');
             out.push_str(text);
             out.push('"');
+        } else if module.name_is_unquoted(name) {
+            out.push_str(text);
         } else {
             let _ = write_name(out, text);
         }
@@ -1276,6 +2509,7 @@ fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
     predecessors
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_instruction(
     module: &Module,
     function: &Function,
@@ -1283,6 +2517,7 @@ fn write_instruction(
     result: Option<LocalId>,
     positions: &[Option<usize>],
     metadata_ids: &FastHashMap<MetadataId, u32>,
+    program_addrspace: u32,
     out: &mut String,
 ) {
     match &inst.kind {
@@ -1307,8 +2542,16 @@ fn write_instruction(
             out.push(' ');
             write_operand(module, function, *value, metadata_ids, out);
         }
-        InstKind::ICmp { pred, lhs, rhs } => {
+        InstKind::ICmp {
+            pred,
+            samesign,
+            lhs,
+            rhs,
+        } => {
             out.push_str("icmp ");
+            if *samesign {
+                out.push_str("samesign ");
+            }
             out.push_str(pred.as_str());
             out.push(' ');
             write_operand(module, function, *lhs, metadata_ids, out);
@@ -1414,6 +2657,7 @@ fn write_instruction(
         }
         InstKind::AtomicRmw {
             op,
+            elementwise,
             ptr,
             value,
             align,
@@ -1424,6 +2668,9 @@ fn write_instruction(
             out.push_str("atomicrmw ");
             if *volatile {
                 out.push_str("volatile ");
+            }
+            if *elementwise {
+                out.push_str("elementwise ");
             }
             out.push_str(op.as_str());
             out.push(' ');
@@ -1519,6 +2766,7 @@ fn write_instruction(
                 attrs,
                 *attr_group,
                 metadata_ids,
+                program_addrspace,
                 out,
             );
         }
@@ -1557,6 +2805,7 @@ fn write_instruction(
                 attrs,
                 *attr_group,
                 metadata_ids,
+                program_addrspace,
                 out,
             );
             out.push_str("\n          to label %");
@@ -1606,6 +2855,7 @@ fn write_instruction(
                 attrs,
                 *attr_group,
                 metadata_ids,
+                program_addrspace,
                 out,
             );
             out.push_str("\n          to label %");
@@ -1897,6 +3147,7 @@ fn write_call(
     attrs: &[Attribute],
     attr_group: Option<u32>,
     metadata_ids: &FastHashMap<MetadataId, u32>,
+    program_addrspace: u32,
     out: &mut String,
 ) {
     out.push_str(tail.prefix());
@@ -1927,7 +3178,6 @@ fn write_call(
             _ => 0,
         },
     };
-    let program_addrspace = program_address_space(module);
     if mnemonic != "callbr" && (callee_addrspace != 0 || program_addrspace != 0) {
         out.push_str("addrspace(");
         write_u64(out, u64::from(callee_addrspace));
@@ -2020,10 +3270,6 @@ fn write_gep_flags(flags: u32, out: &mut String) {
     if flags & 0b100 != 0 {
         out.push_str("nuw ");
     }
-}
-
-fn program_address_space(module: &Module) -> u32 {
-    module.program_address_space()
 }
 
 fn write_callee(
@@ -2164,26 +3410,34 @@ fn write_constant_cached(
     let constant: &Constant = module.constant(id);
     match &constant.kind {
         ConstKind::Int(value) => {
-            let bits = module.types.get(constant.ty).int_bits().unwrap_or(32);
-            if bits == 1 {
-                out.push_str(if *value & 1 == 1 { "true" } else { "false" });
-            } else {
-                let masked = if bits >= 128 {
-                    *value
-                } else {
-                    *value & ((1u128 << bits) - 1)
-                };
-                let signed = if bits >= 128 {
-                    masked as i128
-                } else {
-                    let shift = 128 - bits;
-                    ((masked << shift) as i128) >> shift
-                };
-                write_i128(out, signed);
+            if let Type::Vector { elem, .. } = module.types.get(constant.ty) {
+                write_splat_scalar_int(module, *elem, *value, out);
+                return;
             }
+            write_scalar_int(module, constant.ty, *value, out);
         }
-        ConstKind::Float(bits) => write_float(module, constant.ty, *bits, out),
-        ConstKind::Float128(bits) => write_float128(module, constant.ty, *bits, out),
+        ConstKind::Float(bits) => {
+            if let Type::Vector { elem, .. } = module.types.get(constant.ty) {
+                out.push_str("splat (");
+                write_type(out, &module.types, *elem);
+                out.push(' ');
+                write_float(module, *elem, *bits, out);
+                out.push(')');
+                return;
+            }
+            write_float(module, constant.ty, *bits, out)
+        }
+        ConstKind::Float128(bits) => {
+            if let Type::Vector { elem, .. } = module.types.get(constant.ty) {
+                out.push_str("splat (");
+                write_type(out, &module.types, *elem);
+                out.push(' ');
+                write_float128(module, *elem, *bits, out);
+                out.push(')');
+                return;
+            }
+            write_float128(module, constant.ty, *bits, out)
+        }
         ConstKind::Null => out.push_str(if matches!(module.types.get(constant.ty), Type::Token) {
             "none"
         } else {
@@ -2254,16 +3508,27 @@ fn write_constant_cached(
             write_quoted_bytes(out, constraints);
         }
         ConstKind::Aggregate(elems) => {
-            if elems.len() == 1
-                && let Type::Vector { scalable: true, .. } = module.types.get(constant.ty)
-            {
-                let elem = elems[0];
-                out.push_str("splat (");
-                write_type(out, &module.types, module.constant(elem).ty);
-                out.push(' ');
-                write_constant_cached(module, elem, out, block_slot_cache);
-                out.push(')');
-                return;
+            if !elems.is_empty() && matches!(module.types.get(constant.ty), Type::Vector { .. }) {
+                let first = elems[0];
+                let first_kind = &module.constant(first).kind;
+                if elems
+                    .iter()
+                    .all(|elem| module.constant(*elem).kind == *first_kind)
+                {
+                    if matches!(
+                        first_kind,
+                        ConstKind::Int(0) | ConstKind::Float(0) | ConstKind::Null
+                    ) {
+                        out.push_str("zeroinitializer");
+                    } else {
+                        out.push_str("splat (");
+                        write_type(out, &module.types, module.constant(first).ty);
+                        out.push(' ');
+                        write_constant_cached(module, first, out, block_slot_cache);
+                        out.push(')');
+                    }
+                    return;
+                }
             }
             let (open, close, padded) = match module.types.get(constant.ty) {
                 Type::Array { .. } => ("[", "]", false),
@@ -2305,6 +3570,70 @@ fn operand_is_null(module: &Module, operand: Operand) -> bool {
         operand.kind(),
         OperandKind::Const(id) if matches!(module.constant(id).kind, ConstKind::Null)
     )
+}
+
+fn scalable_splat_value(
+    module: &Module,
+    result_ty: TypeId,
+    lhs: Operand,
+    rhs: Operand,
+    mask: Operand,
+) -> Option<(TypeId, ConstId)> {
+    if !matches!(
+        module.types.get(result_ty),
+        Type::Vector { scalable: true, .. }
+    ) {
+        return None;
+    }
+    let OperandKind::Const(lhs_id) = lhs.kind() else {
+        return None;
+    };
+    let (vector, value, index) = match &module.constant(lhs_id).kind {
+        ConstKind::Expr(ConstExpr::InsertElement {
+            vector,
+            value,
+            index,
+        }) => (*vector, *value, *index),
+        _ => return None,
+    };
+    let OperandKind::Const(vector_id) = vector.kind() else {
+        return None;
+    };
+    if !matches!(module.constant(vector_id).kind, ConstKind::Poison) {
+        return None;
+    }
+    let OperandKind::Const(index_id) = index.kind() else {
+        return None;
+    };
+    if !matches!(
+        module.constant(index_id).kind,
+        ConstKind::Int(0) | ConstKind::ZeroInitializer
+    ) {
+        return None;
+    }
+    let OperandKind::Const(rhs_id) = rhs.kind() else {
+        return None;
+    };
+    if !matches!(module.constant(rhs_id).kind, ConstKind::Poison) {
+        return None;
+    }
+    let OperandKind::Const(mask_id) = mask.kind() else {
+        return None;
+    };
+    let mask_is_zero = match &module.constant(mask_id).kind {
+        ConstKind::ZeroInitializer => true,
+        ConstKind::Aggregate(elements) => elements
+            .iter()
+            .all(|element| matches!(module.constant(*element).kind, ConstKind::Int(0))),
+        _ => false,
+    };
+    if !mask_is_zero {
+        return None;
+    }
+    let OperandKind::Const(value_id) = value.kind() else {
+        return None;
+    };
+    Some((module.constant(value_id).ty, value_id))
 }
 
 fn write_const_expr(
@@ -2356,6 +3685,10 @@ fn write_const_expr(
             out.push_str("dso_local_equivalent ");
             write_const_value(module, *value, out, block_slot_cache);
         }
+        ConstExpr::NoCfi { value } => {
+            out.push_str("no_cfi ");
+            write_const_value(module, *value, out, block_slot_cache);
+        }
         ConstExpr::InsertElement {
             vector,
             value,
@@ -2369,7 +3702,24 @@ fn write_const_expr(
             write_const_operand(module, *index, out, block_slot_cache);
             out.push(')');
         }
+        ConstExpr::ExtractElement { vector, index } => {
+            out.push_str("extractelement (");
+            write_const_operand(module, *vector, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *index, out, block_slot_cache);
+            out.push(')');
+        }
         ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+            if let Some((value_ty, value)) =
+                scalable_splat_value(module, result_ty, *lhs, *rhs, *mask)
+            {
+                out.push_str("splat (");
+                write_type(out, &module.types, value_ty);
+                out.push(' ');
+                write_constant_cached(module, value, out, block_slot_cache);
+                out.push(')');
+                return;
+            }
             out.push_str("shufflevector (");
             write_const_operand(module, *lhs, out, block_slot_cache);
             out.push_str(", ");
@@ -2454,73 +3804,149 @@ fn write_const_value(
     }
 }
 
+fn write_scalar_int(module: &Module, ty: TypeId, value: u128, out: &mut String) {
+    let bits = module.types.get(ty).int_bits().unwrap_or(32);
+    if bits == 1 {
+        out.push_str(if value & 1 == 1 { "true" } else { "false" });
+    } else {
+        let masked = if bits >= 128 {
+            value
+        } else {
+            value & ((1u128 << bits) - 1)
+        };
+        let signed = if bits >= 128 {
+            masked as i128
+        } else {
+            let shift = 128 - bits;
+            ((masked << shift) as i128) >> shift
+        };
+        write_i128(out, signed);
+    }
+}
+
+fn write_splat_scalar_int(module: &Module, elem: TypeId, value: u128, out: &mut String) {
+    out.push_str("splat (");
+    write_type(out, &module.types, elem);
+    out.push(' ');
+    write_scalar_int(module, elem, value, out);
+    out.push(')');
+}
+
 fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {
     let kind = match module.types.get(ty) {
         Type::Float(kind) => *kind,
         _ => FloatKind::Double,
     };
+    if let Some(text) = crate::float::format_special(u128::from(bits), kind) {
+        out.push_str(&text);
+        return;
+    }
     match kind {
         FloatKind::Half => {
-            let _ = write!(out, "0xH{:04X}", bits & 0xffff);
+            let bits = (bits & 0xffff) as u16;
+            if let Some(text) = decimal_float_text(crate::float::half_to_f64(bits), |_| true) {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{:04X}", bits);
+            }
         }
         FloatKind::BFloat => {
-            let _ = write!(out, "0xR{:04X}", bits & 0xffff);
+            let bits = (bits & 0xffff) as u16;
+            if let Some(text) = decimal_float_text(crate::float::bfloat_to_f64(bits), |_| true) {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{:04X}", bits);
+            }
         }
         FloatKind::Float => {
             let bits = bits as u32;
-            if let Some(text) = decimal_float_text(f64::from(f32::from_bits(bits)), Some(bits)) {
+            if let Some(text) = decimal_float_text(f64::from(f32::from_bits(bits)), |value| {
+                (value as f32).to_bits() == bits
+            }) {
                 out.push_str(&text);
             } else {
-                let _ = write!(out, "0x{:016X}", f32_bits_to_f64_bits(bits));
+                let _ = write!(out, "f0x{bits:08X}");
             }
         }
         FloatKind::Double => {
-            if let Some(text) = decimal_float_text(f64::from_bits(bits), None) {
+            if let Some(text) =
+                decimal_float_text(f64::from_bits(bits), |value| value.to_bits() == bits)
+            {
                 out.push_str(&text);
             } else {
-                let _ = write!(out, "0x{:X}", bits);
+                let _ = write!(out, "f0x{bits:016X}");
             }
         }
         FloatKind::X86Fp80 => {
-            let _ = write!(out, "0xK{:020X}", bits);
+            let _ = write!(out, "f0x{:020X}", bits);
         }
         FloatKind::Fp128 => {
-            let _ = write!(out, "0xL{:032X}", bits);
+            let _ = write!(out, "f0x{:032X}", bits);
         }
         FloatKind::PpcFp128 => {
-            let _ = write!(out, "0xM{:032X}", bits);
+            let _ = write!(out, "f0x{:032X}", bits);
         }
     }
 }
 
 fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
-    match module.types.get(ty) {
-        Type::Float(FloatKind::X86Fp80) => {
-            let _ = write!(out, "0xK{:020X}", bits & ((1u128 << 80) - 1));
+    let kind = match module.types.get(ty) {
+        Type::Float(kind) => *kind,
+        _ => FloatKind::Fp128,
+    };
+    if let Some(text) = crate::float::format_special(bits, kind) {
+        out.push_str(&text);
+        return;
+    }
+    let exact = match kind {
+        FloatKind::Fp128 => crate::float::fp128_to_f64_exact(bits),
+        FloatKind::X86Fp80 => crate::float::x86_to_f64_exact(bits),
+        FloatKind::PpcFp128 => crate::float::ppc_to_f64_exact(bits),
+        _ => None,
+    };
+    if let Some(value) = exact
+        && let Some(text) = decimal_float_text(value, |parsed| parsed.to_bits() == value.to_bits())
+        && crate::parser::parse_float_bits(&text, kind) == Some(bits)
+    {
+        out.push_str(&text);
+        return;
+    }
+    match kind {
+        FloatKind::X86Fp80 => {
+            let mut bits = bits & ((1u128 << 80) - 1);
+            if (bits >> 64) & 0x7fff == 0 && bits & (1u128 << 63) != 0 {
+                bits |= 1u128 << 64;
+            }
+            let _ = write!(out, "f0x{bits:020X}");
         }
-        Type::Float(FloatKind::PpcFp128) => {
-            let _ = write!(out, "0xM{:032X}", bits);
+        FloatKind::PpcFp128 => {
+            let low = bits as u64;
+            let high = (bits >> 64) as u64;
+            let _ = write!(out, "f0x{low:016X}{high:016X}");
         }
         _ => {
-            let _ = write!(out, "0xL{:032X}", bits);
+            let _ = write!(out, "f0x{bits:032X}");
         }
     }
 }
 
-fn decimal_float_text(value: f64, f32_bits: Option<u32>) -> Option<String> {
+fn decimal_float_text(value: f64, round_trips: impl Fn(f64) -> bool) -> Option<String> {
     if !value.is_finite() {
         return None;
     }
-    let text = format!("{value:.6e}");
+    let text = format!("{value:.5e}");
     let parsed: f64 = text.parse().ok()?;
-    let round_trips = match f32_bits {
-        Some(bits) => (parsed as f32).to_bits() == bits,
-        None => parsed.to_bits() == value.to_bits(),
-    };
-    if !round_trips {
+    if !round_trips(parsed) {
         return None;
     }
     let (mantissa, exponent) = text.split_once('e')?;
+    let mut mantissa = mantissa.to_string();
+    while mantissa
+        .split_once('.')
+        .is_some_and(|(_, fraction)| fraction.len() < 6)
+    {
+        mantissa.push('0');
+    }
     let (sign, digits) = match exponent.strip_prefix('-') {
         Some(digits) => ('-', digits),
         None => ('+', exponent.strip_prefix('+').unwrap_or(exponent)),
@@ -2528,7 +3954,7 @@ fn decimal_float_text(value: f64, f32_bits: Option<u32>) -> Option<String> {
     let digits = digits.trim_start_matches('0');
     let digits = if digits.is_empty() { "0" } else { digits };
     let mut out = String::with_capacity(text.len() + 1);
-    out.push_str(mantissa);
+    out.push_str(&mantissa);
     out.push('e');
     out.push(sign);
     if digits.len() < 2 {
@@ -2536,20 +3962,6 @@ fn decimal_float_text(value: f64, f32_bits: Option<u32>) -> Option<String> {
     }
     out.push_str(digits);
     Some(out)
-}
-
-fn f32_bits_to_f64_bits(bits: u32) -> u64 {
-    let sign = ((bits >> 31) as u64) << 63;
-    let exp = ((bits >> 23) & 0xff) as u64;
-    let frac = (bits & 0x007f_ffff) as u64;
-    if exp == 0xff {
-        if frac == 0 {
-            return sign | 0x7ff0_0000_0000_0000;
-        }
-        let payload = (frac << 29).max(1);
-        return sign | 0x7ff0_0000_0000_0000 | payload;
-    }
-    (f32::from_bits(bits) as f64).to_bits()
 }
 
 fn write_int_flags(flags: IntFlags, out: &mut String) {

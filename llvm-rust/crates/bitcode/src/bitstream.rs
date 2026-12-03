@@ -42,6 +42,39 @@ struct RecordPlan {
     selected: Vec<(u32, usize, Vec<u32>)>,
 }
 
+#[derive(Debug, Default)]
+struct DeferredRecords {
+    records: Vec<(u32, usize, usize)>,
+    operands: Vec<u64>,
+}
+
+impl DeferredRecords {
+    fn clear(&mut self) {
+        self.records.clear();
+        self.operands.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    fn push(&mut self, code: u32, operands: &[u64]) {
+        let start = self.operands.len();
+        self.operands.extend_from_slice(operands);
+        self.records.push((code, start, operands.len()));
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, &[u64])> + '_ {
+        self.records
+            .iter()
+            .map(move |&(code, start, len)| (code, &self.operands[start..start + len]))
+    }
+}
+
 #[derive(Debug)]
 struct BlockFrame {
     prev_code_len: u32,
@@ -72,8 +105,8 @@ pub struct BitWriter {
     code_len: u32,
     blocks: Vec<BlockFrame>,
     abbrevs: Vec<Vec<AbbrevOp>>,
-    deferred: Option<(u32, Vec<(u32, Operands)>)>,
-    deferred_scratch: Option<Vec<(u32, Operands)>>,
+    deferred: Option<(u32, DeferredRecords)>,
+    deferred_scratch: Option<DeferredRecords>,
     plan_cache: Vec<(u32, u32, Arc<RecordPlan>)>,
     last_plan: Option<Arc<RecordPlan>>,
     function_blockinfo_plan: Option<Arc<RecordPlan>>,
@@ -205,6 +238,9 @@ impl BitWriter {
         Ok(())
     }
 
+    // These bit primitives are a handful of instructions but run once per
+    // record field; call overhead dominates when they stay out of line.
+    #[inline(always)]
     pub fn write_bits(&mut self, value: u64, bits: u32) {
         debug_assert!(bits > 0 && bits <= 32);
         let mask = if bits == 32 {
@@ -235,15 +271,46 @@ impl BitWriter {
         }
     }
 
-    pub fn write_vbr(&mut self, mut value: u64, chunk_bits: u32) {
+    #[inline(always)]
+    pub fn write_vbr(&mut self, value: u64, chunk_bits: u32) {
         debug_assert!(chunk_bits > 1 && chunk_bits <= 32);
+        // Six-bit chunks carry VST entries and instruction operands; keeping
+        // the mask and shifts constant avoids the generic VBR bookkeeping.
+        if chunk_bits == 6 {
+            self.write_vbr6(value);
+            return;
+        }
         let data_bits = chunk_bits - 1;
         let threshold = 1u64 << data_bits;
+        let mut value = value;
         while value >= threshold {
             self.write_bits((value & (threshold - 1)) | threshold, chunk_bits);
             value >>= data_bits;
         }
         self.write_bits(value, chunk_bits);
+    }
+
+    #[inline(always)]
+    fn write_vbr6(&mut self, mut value: u64) {
+        while value >= 32 {
+            self.write_bits6((value & 31) as u32 | 32);
+            value >>= 5;
+        }
+        self.write_bits6(value as u32);
+    }
+
+    #[inline(always)]
+    fn write_bits6(&mut self, value: u32) {
+        let value = value & 0x3f;
+        let bit = self.bit;
+        self.cur |= value << bit;
+        if bit + 6 >= 32 {
+            self.push_word(self.cur);
+            self.cur = value >> (32 - bit);
+            self.bit = bit + 6 - 32;
+        } else {
+            self.bit = bit + 6;
+        }
     }
 
     pub fn write_code(&mut self, value: u32) {
@@ -356,9 +423,7 @@ impl BitWriter {
 
     pub fn emit_record(&mut self, code: u32, operands: &[u64]) {
         if let Some((_, deferred)) = &mut self.deferred {
-            let mut record = Operands::with_capacity(operands.len());
-            record.extend(operands.iter().copied());
-            deferred.push((code, record));
+            deferred.push(code, operands);
             return;
         }
         self.emit_raw_record(code, operands);
@@ -416,14 +481,14 @@ impl BitWriter {
         self.deferred_scratch = Some(records);
     }
 
-    fn emit_records_with_abbrevs(&mut self, records: &[(u32, Operands)], key: u32) {
+    fn emit_records_with_abbrevs(&mut self, records: &DeferredRecords, key: u32) {
         let code_len = self.code_len;
         let capacity = (1usize << code_len)
             .saturating_sub(FIRST_APPLICATION_ABBREV as usize)
             .saturating_sub(self.abbrevs.len());
         if capacity == 0 || records.is_empty() {
-            for (code, operands) in records {
-                self.emit_raw_record(*code, operands);
+            for (code, operands) in records.iter() {
+                self.emit_raw_record(code, operands);
             }
             return;
         }
@@ -460,13 +525,13 @@ impl BitWriter {
         self.emit_with_plan(records, &plan, true);
     }
 
-    fn emit_with_plan(&mut self, records: &[(u32, Operands)], plan: &RecordPlan, define: bool) {
+    fn emit_with_plan(&mut self, records: &DeferredRecords, plan: &RecordPlan, define: bool) {
         let mut abbrevs: Vec<(u32, usize, u32, &[u32])> = Vec::with_capacity(plan.selected.len());
         for (index, (code, arity, widths)) in plan.selected.iter().enumerate() {
             if define
                 && !records
                     .iter()
-                    .any(|(record_code, operands)| record_code == code && operands.len() == *arity)
+                    .any(|(record_code, operands)| record_code == *code && operands.len() == *arity)
             {
                 continue;
             }
@@ -481,10 +546,10 @@ impl BitWriter {
             abbrevs.push((*code, *arity, abbrev, widths.as_slice()));
         }
 
-        for (code, operands) in records {
+        for (code, operands) in records.iter() {
             let entry = abbrevs
                 .iter()
-                .find(|(group_code, arity, _, _)| group_code == code && *arity == operands.len());
+                .find(|(group_code, arity, _, _)| *group_code == code && *arity == operands.len());
             if let Some((_, _, abbrev, widths)) = entry
                 && operands
                     .iter()
@@ -496,7 +561,7 @@ impl BitWriter {
                     self.write_bits(*value, *width);
                 }
             } else {
-                self.emit_raw_record(*code, operands);
+                self.emit_raw_record(code, operands);
             }
         }
     }
@@ -614,7 +679,8 @@ impl<'a> BitReader<'a> {
         self.seek(end)
     }
 
-    #[inline]
+    // See `write_bits`: record decoding calls this for every fixed field.
+    #[inline(always)]
     pub fn read_bits(&mut self, bits: u32) -> Result<u64> {
         if bits > 32 {
             return Err(Error::bitcode("invalid bit width"));
@@ -661,8 +727,11 @@ impl<'a> BitReader<'a> {
         Ok(bytes)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_vbr(&mut self, chunk_bits: u32) -> Result<u64> {
+        if chunk_bits == 6 {
+            return self.read_vbr6();
+        }
         let data_bits = chunk_bits - 1;
         let data_mask = (1u64 << data_bits) - 1;
         let continuation = 1u64 << data_bits;
@@ -677,6 +746,23 @@ impl<'a> BitReader<'a> {
             shift += data_bits;
             if shift > 64 {
                 return Err(Error::bitcode("VBR value too large"));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn read_vbr6(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let chunk = self.read_bits(6)?;
+            value |= (chunk & 31) << shift;
+            if chunk & 32 == 0 {
+                return Ok(value);
+            }
+            shift += 5;
+            if shift > 64 {
+                return Err(Error::bitcode("VBR value exceeds 64 bits"));
             }
         }
     }
@@ -702,7 +788,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-const INLINE_OPERANDS: usize = 8;
+const INLINE_OPERANDS: usize = 7;
 
 /// Record operands, keeping small records inline to avoid a heap allocation.
 #[derive(Clone, Debug)]
@@ -729,11 +815,21 @@ impl Operands {
         operands
     }
 
+    fn from_heap(heap: Vec<u64>) -> Self {
+        debug_assert!(heap.len() > INLINE_OPERANDS);
+        Self {
+            inline: [0; INLINE_OPERANDS],
+            len: 0,
+            heap,
+        }
+    }
+
     pub fn clear(&mut self) {
         self.len = 0;
         self.heap.clear();
     }
 
+    #[inline(always)]
     pub fn push(&mut self, value: u64) {
         if self.heap.capacity() == 0 {
             if self.len < INLINE_OPERANDS {
@@ -758,6 +854,7 @@ impl Default for Operands {
 impl core::ops::Deref for Operands {
     type Target = [u64];
 
+    #[inline(always)]
     fn deref(&self) -> &Self::Target {
         if self.heap.capacity() == 0 {
             &self.inline[..self.len]
@@ -1224,10 +1321,19 @@ fn read_unabbreviated(reader: &mut BitReader<'_>) -> Result<Record> {
             "record operand count exceeds the input size",
         ));
     }
-    let mut operands = Operands::with_capacity(count);
-    for _ in 0..count {
-        operands.push(reader.read_vbr(6)?);
-    }
+    let operands = if count > INLINE_OPERANDS {
+        let mut heap = Vec::with_capacity(count);
+        for _ in 0..count {
+            heap.push(reader.read_vbr(6)?);
+        }
+        Operands::from_heap(heap)
+    } else {
+        let mut operands = Operands::new();
+        for _ in 0..count {
+            operands.push(reader.read_vbr(6)?);
+        }
+        operands
+    };
     Ok(Record {
         code,
         operands,
@@ -1317,6 +1423,7 @@ fn read_abbreviated(reader: &mut BitReader<'_>, abbrev: &Abbrev) -> Result<Recor
     })
 }
 
+#[inline(always)]
 fn decode_field(reader: &mut BitReader<'_>, op: &AbbrevOp) -> Result<u64> {
     match op {
         AbbrevOp::Literal(value) => Ok(*value),
@@ -1330,7 +1437,7 @@ fn decode_field(reader: &mut BitReader<'_>, op: &AbbrevOp) -> Result<u64> {
     }
 }
 
-fn build_record_plan(records: &[(u32, Operands)], code_len: u32, capacity: usize) -> RecordPlan {
+fn build_record_plan(records: &DeferredRecords, code_len: u32, capacity: usize) -> RecordPlan {
     struct Group {
         code: u32,
         arity: usize,
@@ -1340,15 +1447,15 @@ fn build_record_plan(records: &[(u32, Operands)], code_len: u32, capacity: usize
     }
 
     let mut groups: Vec<Group> = Vec::new();
-    for (code, operands) in records {
+    for (code, operands) in records.iter() {
         let index = match groups
             .iter()
-            .position(|group| group.code == *code && group.arity == operands.len())
+            .position(|group| group.code == code && group.arity == operands.len())
         {
             Some(index) => index,
             None => {
                 groups.push(Group {
-                    code: *code,
+                    code,
                     arity: operands.len(),
                     count: 0,
                     raw_bits: 0,
@@ -1360,7 +1467,7 @@ fn build_record_plan(records: &[(u32, Operands)], code_len: u32, capacity: usize
         let group = &mut groups[index];
         group.count += 1;
         group.raw_bits += u64::from(code_len)
-            + vbr_bits(u64::from(*code), 6)
+            + vbr_bits(u64::from(code), 6)
             + vbr_bits(operands.len() as u64, 6)
             + operands
                 .iter()
@@ -1416,18 +1523,18 @@ fn build_record_plan(records: &[(u32, Operands)], code_len: u32, capacity: usize
     RecordPlan { shapes, selected }
 }
 
-fn plan_fits(plan: &RecordPlan, records: &[(u32, Operands)]) -> bool {
+fn plan_fits(plan: &RecordPlan, records: &DeferredRecords) -> bool {
     if plan.shapes.is_empty() {
         return false;
     }
     records.iter().all(|(code, operands)| {
-        if plan.shapes.binary_search(&(*code, operands.len())).is_err() {
+        if plan.shapes.binary_search(&(code, operands.len())).is_err() {
             return false;
         }
         match plan
             .selected
             .iter()
-            .find(|(group_code, arity, _)| group_code == code && *arity == operands.len())
+            .find(|(group_code, arity, _)| *group_code == code && *arity == operands.len())
         {
             Some((_, _, widths)) => operands
                 .iter()

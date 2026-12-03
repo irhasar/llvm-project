@@ -7,7 +7,7 @@ use std::rc::Rc;
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
-use crate::function::{FuncId, Function};
+use crate::function::{FuncId, Function, LocalId};
 use crate::inst::{InstKind, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
@@ -129,7 +129,7 @@ pub const GLOBAL_SANITIZE_NO_HWADDRESS: u8 = 2;
 pub const GLOBAL_SANITIZE_MEMTAG: u8 = 4;
 /// Bit for `sanitize_address_dyninit`.
 pub const GLOBAL_SANITIZE_ADDRESS_DYNINIT: u8 = 8;
-/// All global sanitizer bits understood by LLVM 19.
+/// All legacy global sanitizer bits.
 pub const GLOBAL_SANITIZE_ALL: u8 = GLOBAL_SANITIZE_NO_ADDRESS
     | GLOBAL_SANITIZE_NO_HWADDRESS
     | GLOBAL_SANITIZE_MEMTAG
@@ -245,11 +245,19 @@ pub enum Metadata {
     String(Rc<[u8]>),
     /// A typed constant wrapped as metadata, spelled `i32 3`.
     Value { ty: TypeId, value: ConstId },
+    /// A function-local value wrapped as metadata, spelled `i32 %x`.
+    LocalValue {
+        function: FuncId,
+        ty: TypeId,
+        local: LocalId,
+    },
     /// A generic metadata node, spelled `!{...}`.
     Node {
         distinct: bool,
         operands: Vec<MetadataOperand>,
     },
+    /// A specialized debug-info node, spelled `!DIFile(...)` and friends.
+    Debug(Box<crate::debug::DebugNode>),
 }
 
 /// Key for the scalar constant cache.
@@ -453,8 +461,6 @@ pub struct Module {
     pub source_filename: Option<String>,
     pub target_triple: Option<String>,
     pub data_layout: Option<String>,
-    /// Selects LLVM 19's target-extension layout rules while parsing.
-    pub llvm19_compat: bool,
     pub module_asm: Vec<String>,
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
@@ -567,6 +573,12 @@ impl Module {
     #[inline]
     pub fn intern(&mut self, name: &str) -> Symbol {
         self.interner.intern(name)
+    }
+
+    /// Returns whether the symbol can be printed without quotes.
+    #[inline]
+    pub fn name_is_unquoted(&self, symbol: Symbol) -> bool {
+        self.interner.is_unquoted(symbol)
     }
 
     /// Interns a custom synchronization scope name.
@@ -1166,7 +1178,10 @@ impl Module {
                         }
                         if !matches!(self.metadata(id), Metadata::Node { .. }) {
                             match self.metadata(id) {
-                                Metadata::Placeholder | Metadata::String(_) => {
+                                Metadata::Placeholder
+                                | Metadata::String(_)
+                                | Metadata::LocalValue { .. }
+                                | Metadata::Debug(_) => {
                                     canonical.insert(id, id);
                                 }
                                 Metadata::Value { value, .. } => {
@@ -1432,6 +1447,9 @@ impl Module {
                 for attachment in inst.metadata() {
                     stack.push(attachment.node);
                 }
+                for record in inst.debug_records() {
+                    record.push_metadata_refs(&mut stack);
+                }
                 let data = match &inst.kind {
                     InstKind::Call { data, .. }
                     | InstKind::Invoke { data, .. }
@@ -1453,15 +1471,28 @@ impl Module {
             }
         }
         while let Some(id) = stack.pop() {
+            if matches!(self.metadata(id), Metadata::LocalValue { .. }) {
+                continue;
+            }
             if !live.insert(id) {
                 continue;
             }
-            if let Metadata::Node { operands, .. } = self.metadata(id) {
-                for operand in operands {
-                    if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) = operand {
-                        stack.push(*child);
+            match self.metadata(id) {
+                Metadata::Node { operands, .. } => {
+                    for operand in operands {
+                        if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) =
+                            operand
+                        {
+                            stack.push(*child);
+                        }
                     }
                 }
+                Metadata::Debug(node) => {
+                    let mut refs = Vec::new();
+                    node.push_metadata_refs(&mut refs);
+                    stack.extend(refs);
+                }
+                _ => {}
             }
         }
         live
@@ -1472,6 +1503,40 @@ impl Module {
         self.metadata.get(id)
     }
 
+    fn is_printable_metadata(&self, id: MetadataId) -> bool {
+        match self.metadata(id) {
+            Metadata::Node { .. } => true,
+            Metadata::Debug(node) => !node.is_inline(),
+            _ => false,
+        }
+    }
+
+    fn push_printable_metadata_children(&self, id: MetadataId, stack: &mut Vec<MetadataId>) {
+        match self.metadata(id) {
+            Metadata::Node { operands, .. } => {
+                for operand in operands.iter().rev() {
+                    let (MetadataOperand::Node(child) | MetadataOperand::Inline(child)) = operand
+                    else {
+                        continue;
+                    };
+                    if self.is_printable_metadata(*child) {
+                        stack.push(*child);
+                    }
+                }
+            }
+            Metadata::Debug(node) => {
+                let mut refs = Vec::new();
+                node.push_metadata_refs(&mut refs);
+                for child in refs.into_iter().rev() {
+                    if self.is_printable_metadata(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Metadata nodes in LLVM's printer order: depth-first from named roots,
     /// then remaining definitions in record order.
     pub fn ordered_metadata(&self) -> Vec<MetadataId> {
@@ -1480,7 +1545,7 @@ impl Module {
         let mut stack = Vec::new();
         for (_, roots) in &self.named_metadata {
             for root in roots.iter().rev() {
-                if matches!(self.metadata(*root), Metadata::Node { .. }) {
+                if self.is_printable_metadata(*root) {
                     stack.push(*root);
                 }
             }
@@ -1489,37 +1554,35 @@ impl Module {
                     continue;
                 }
                 ordered.push(id);
-                let Metadata::Node { operands, .. } = self.metadata(id) else {
-                    continue;
-                };
-                for operand in operands.iter().rev() {
-                    let (MetadataOperand::Node(child) | MetadataOperand::Inline(child)) = operand
-                    else {
-                        continue;
-                    };
-                    if matches!(self.metadata(*child), Metadata::Node { .. }) {
-                        stack.push(*child);
-                    }
-                }
+                self.push_printable_metadata_children(id, &mut stack);
             }
         }
         let mut attachment_roots = Vec::new();
         for (_, global) in self.globals.iter() {
             for attachment in global.metadata() {
-                if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                if self.is_printable_metadata(attachment.node) {
                     attachment_roots.push(attachment.node);
                 }
             }
         }
         for (_, function) in self.functions.iter() {
             for attachment in function.metadata() {
-                if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                if self.is_printable_metadata(attachment.node) {
                     attachment_roots.push(attachment.node);
                 }
             }
             for (_, inst) in function.insts.iter() {
+                for record in inst.debug_records() {
+                    let mut refs = Vec::new();
+                    record.push_metadata_refs(&mut refs);
+                    for id in refs {
+                        if self.is_printable_metadata(id) {
+                            attachment_roots.push(id);
+                        }
+                    }
+                }
                 for attachment in inst.metadata() {
-                    if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                    if self.is_printable_metadata(attachment.node) {
                         attachment_roots.push(attachment.node);
                     }
                 }
@@ -1531,21 +1594,16 @@ impl Module {
                 continue;
             }
             ordered.push(id);
-            let Metadata::Node { operands, .. } = self.metadata(id) else {
-                continue;
-            };
-            for operand in operands.iter().rev() {
-                let (MetadataOperand::Node(child) | MetadataOperand::Inline(child)) = operand
-                else {
-                    continue;
-                };
-                if matches!(self.metadata(*child), Metadata::Node { .. }) {
-                    stack.push(*child);
-                }
-            }
+            self.push_printable_metadata_children(id, &mut stack);
         }
         for id in &self.metadata_nodes {
-            if seen.insert(*id) {
+            if seen.insert(*id)
+                && (self.is_printable_metadata(*id)
+                    || matches!(
+                        self.metadata(*id),
+                        Metadata::String(_) | Metadata::Value { .. }
+                    ))
+            {
                 ordered.push(*id);
             }
         }
@@ -1558,7 +1616,7 @@ impl Module {
             };
             for operand in operands.iter().rev() {
                 if let MetadataOperand::Inline(child) = operand
-                    && matches!(self.metadata(*child), Metadata::Node { .. })
+                    && self.is_printable_metadata(*child)
                 {
                     inline.push(*child);
                 }
@@ -1569,16 +1627,7 @@ impl Module {
                 continue;
             }
             ordered.push(id);
-            let Metadata::Node { operands, .. } = self.metadata(id) else {
-                continue;
-            };
-            for operand in operands.iter().rev() {
-                if let MetadataOperand::Inline(child) = operand
-                    && matches!(self.metadata(*child), Metadata::Node { .. })
-                {
-                    inline.push(*child);
-                }
-            }
+            self.push_printable_metadata_children(id, &mut inline);
         }
         ordered
     }
@@ -1720,6 +1769,16 @@ impl Module {
         self.record_global_order(id);
     }
 
+    /// Defines a global, reusing an existing placeholder when present.
+    pub fn define_global_or_insert(&mut self, global: Global) -> GlobalId {
+        if let Some(id) = self.global_named(global.name) {
+            self.define_global(id, global);
+            id
+        } else {
+            self.add_global(global)
+        }
+    }
+
     /// Adds a function.
     pub fn add_function(&mut self, function: Function) -> FuncId {
         let name = function.name;
@@ -1727,6 +1786,26 @@ impl Module {
         self.function_names.insert(name, id);
         self.record_function_order(id);
         id
+    }
+
+    /// Reserves a function slot without consulting the data layout.
+    pub fn reserve_function(&mut self, name: Symbol) -> FuncId {
+        if let Some(id) = self.function_named(name) {
+            return id;
+        }
+        let mut function = Function::new(name, INVALID_TYPE);
+        function.is_placeholder = true;
+        self.add_function(function)
+    }
+
+    /// Defines a function, reusing an existing placeholder when present.
+    pub fn define_function_or_insert(&mut self, function: Function) -> FuncId {
+        if let Some(id) = self.function_named(function.name) {
+            self.define_function(id, function);
+            id
+        } else {
+            self.add_function(function)
+        }
     }
 
     /// Looks up a function by name.
@@ -1809,7 +1888,7 @@ impl Module {
                         ConstExpr::Cast { value, .. } => {
                             rewrite_forward_operand(value, &function_to_global, &global_to_function)
                         }
-                        ConstExpr::DsoLocalEquivalent { value } => {
+                        ConstExpr::DsoLocalEquivalent { value } | ConstExpr::NoCfi { value } => {
                             rewrite_forward_operand(value, &function_to_global, &global_to_function)
                         }
                         ConstExpr::Binary { lhs, rhs, .. } => {
@@ -1831,6 +1910,17 @@ impl Module {
                                 &global_to_function,
                             ) | rewrite_forward_operand(
                                 value,
+                                &function_to_global,
+                                &global_to_function,
+                            ) | rewrite_forward_operand(
+                                index,
+                                &function_to_global,
+                                &global_to_function,
+                            )
+                        }
+                        ConstExpr::ExtractElement { vector, index } => {
+                            rewrite_forward_operand(
+                                vector,
                                 &function_to_global,
                                 &global_to_function,
                             ) | rewrite_forward_operand(
@@ -2212,6 +2302,19 @@ impl Module {
         ids
     }
 
+    fn is_debug_intrinsic_declaration(&self, id: FuncId) -> bool {
+        let function = &self.functions[id];
+        function.is_declaration
+            && matches!(
+                self.name(function.name),
+                "llvm.dbg.declare"
+                    | "llvm.dbg.value"
+                    | "llvm.dbg.addr"
+                    | "llvm.dbg.assign"
+                    | "llvm.dbg.label"
+            )
+    }
+
     /// Functions in definition order, skipping unresolved placeholders.
     pub fn ordered_functions(&self) -> Vec<FuncId> {
         let mut ids = Vec::with_capacity(self.functions.len());
@@ -2219,7 +2322,9 @@ impl Module {
             self.functions
                 .iter()
                 .filter(|(id, function)| {
-                    self.types.is_valid(function.ty) && !self.is_forward_function_placeholder(*id)
+                    self.types.is_valid(function.ty)
+                        && !self.is_forward_function_placeholder(*id)
+                        && !self.is_debug_intrinsic_declaration(*id)
                 })
                 .map(|(id, _)| id),
         );
@@ -2690,19 +2795,11 @@ mod tests {
         assert_eq!(module.abi_alignment(image), 4);
         assert_eq!(module.preferred_alignment(image), 4);
 
-        module.llvm19_compat = true;
-        assert!(module.is_sized_type(literal));
-        assert_eq!(module.type_store_size(literal), 4);
-        assert_eq!(module.abi_alignment(literal), 4);
-
         let padding = module.types.intern(Type::Target {
             name: "spirv.Padding".into(),
             types: Vec::new(),
             ints: vec![7],
         });
-        assert_eq!(module.type_store_size(padding), 4);
-        assert_eq!(module.abi_alignment(padding), 4);
-        module.llvm19_compat = false;
         assert_eq!(module.type_store_size(padding), 7);
         assert_eq!(module.abi_alignment(padding), 1);
 
@@ -3083,7 +3180,7 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
     }
 }
 
-/// Adds the LLVM 19 default layout entries that the assembly writer always
+/// Adds the default layout entries that the assembly writer always
 /// prints, so textual and bitcode round trips agree with `llvm-dis`.
 impl Module {
     /// Returns the data layout's default program address space.
@@ -3211,7 +3308,7 @@ impl Module {
 
     pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
         match self.types.get(ty) {
-            Type::Int(bits) => Some(u64::from(*bits)),
+            Type::Int(bits) | Type::Byte(bits) => Some(u64::from(*bits)),
             Type::Float(kind) => Some(u64::from(kind.bits())),
             Type::Pointer(addrspace) => Some(self.pointer_bits(*addrspace)),
             Type::Array { elem, len } => self.type_bit_width(*elem)?.checked_mul(*len),
@@ -3240,7 +3337,7 @@ impl Module {
     pub fn is_sized_type(&self, ty: TypeId) -> bool {
         if matches!(
             self.types.get(ty),
-            Type::Int(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
+            Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
         ) {
             return true;
         }
@@ -3260,7 +3357,7 @@ impl Module {
             return false;
         }
         let sized = match self.types.get(ty) {
-            Type::Int(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx => true,
+            Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx => true,
             Type::Array { elem, .. } | Type::Vector { elem, .. } => {
                 self.is_sized_type_inner(*elem, active, completed)
             }
@@ -3300,7 +3397,7 @@ impl Module {
             return *size;
         }
         let size = match self.types.get(ty) {
-            Type::Int(bits) => u64::from(*bits).div_ceil(8),
+            Type::Int(bits) | Type::Byte(bits) => u64::from(*bits).div_ceil(8),
             Type::Float(kind) => u64::from(kind.bits()).div_ceil(8),
             Type::Pointer(addrspace) => self.pointer_size(*addrspace),
             Type::Array { elem, len } => self
@@ -3348,11 +3445,6 @@ impl Module {
     fn integer_alignment(&self, bits: u32, preferred: bool) -> u64 {
         const DEFAULTS: [(u32, u64, u64); 5] =
             [(1, 1, 1), (8, 1, 1), (16, 2, 2), (32, 4, 4), (64, 4, 8)];
-        if self.data_layout.is_some()
-            && let Some((abi, pref)) = self.layout_spec(&format!("i{bits}"))
-        {
-            return if preferred { pref.unwrap_or(abi) } else { abi };
-        }
         let mut best: Option<(u32, u64, u64)> = None;
         let mut largest = DEFAULTS[4];
         let mut consider = |width: u32, abi: u64, pref: u64| {
@@ -3366,6 +3458,7 @@ impl Module {
         for &(width, abi, pref) in &DEFAULTS {
             consider(width, abi, pref);
         }
+        let mut exact = None;
         if let Some(layout) = self.data_layout.as_deref() {
             for part in layout.split('-') {
                 let Some(rest) = part.strip_prefix('i') else {
@@ -3381,12 +3474,16 @@ impl Module {
                 let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
                     continue;
                 };
-                let pref = values
-                    .next()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(abi);
+                let pref = values.next().and_then(|value| value.parse::<u64>().ok());
+                if width == bits {
+                    exact = Some((abi / 8, pref.map(|value| value / 8)));
+                }
+                let pref = pref.unwrap_or(abi);
                 consider(width, (abi / 8).max(1), (pref / 8).max(1));
             }
+        }
+        if let Some((abi, pref)) = exact {
+            return if preferred { pref.unwrap_or(abi) } else { abi };
         }
         let (_, abi, pref) = best.unwrap_or(largest);
         if preferred { pref } else { abi }
@@ -3402,7 +3499,7 @@ impl Module {
 
     fn scalar_alignment(&self, ty: TypeId, preferred: bool) -> Option<u64> {
         Some(match self.types.get(ty) {
-            Type::Int(bits) => self.integer_alignment(*bits, preferred),
+            Type::Int(bits) | Type::Byte(bits) => self.integer_alignment(*bits, preferred),
             Type::Float(kind) => {
                 let fallback = || {
                     let bytes = u64::from(kind.bits()).div_ceil(8);
@@ -3469,9 +3566,6 @@ impl Module {
     }
 
     fn target_layout(&self, name: &str, types: &[TypeId], ints: &[u32]) -> TargetLayout {
-        if self.llvm19_compat && name.starts_with("spirv.") {
-            return TargetLayout::Pointer(0);
-        }
         match name {
             "spirv.Image" | "spirv.SignedImage" => TargetLayout::Pointer(0),
             "spirv.IntegralConstant" | "spirv.Literal" => TargetLayout::Void,
