@@ -578,6 +578,32 @@ impl Function {
         self.param_count as usize
     }
 
+    /// Replaces this function's signature with a more complete declaration's.
+    pub fn copy_signature_from(&mut self, other: &Function) {
+        self.ty = other.ty;
+        self.param_count = other.param_count;
+        self.locals = other.locals.clone();
+        self.calling_conv = other.calling_conv;
+        self.ret_attrs = Arc::clone(&other.ret_attrs);
+        self.attrs = Arc::clone(&other.attrs);
+        if let Some(other_extras) = &other.extras {
+            self.extras_mut().param_attrs = other_extras.param_attrs.clone();
+        }
+    }
+
+    /// Replaces this function's signature and parameter locals.
+    pub fn replace_signature(&mut self, ty: TypeId, params: &[(Option<Symbol>, TypeId)]) {
+        self.ty = ty;
+        self.param_count = 0;
+        self.locals.clear();
+        if let Some(extras) = &mut self.extras {
+            extras.param_attrs.clear();
+        }
+        for (name, ty) in params {
+            self.add_param(*name, *ty, empty_attributes());
+        }
+    }
+
     /// Returns the attributes of parameter `index`.
     pub fn param_attrs(&self, index: usize) -> &[Attribute] {
         self.param_attrs_arc(index).map_or(&[], |attrs| attrs)
@@ -1275,6 +1301,45 @@ macro_rules! calling_convs {
             }
         }
     };
+}
+
+/// Maps a RISC-V vector-length-specific calling convention VLEN to its LLVM
+/// calling-convention number.
+pub fn riscv_vls_cc_from_vlen(vlen: u32) -> Option<u32> {
+    Some(match vlen {
+        32 => 112,
+        64 => 113,
+        128 => 114,
+        256 => 115,
+        512 => 116,
+        1024 => 117,
+        2048 => 118,
+        4096 => 119,
+        8192 => 120,
+        16384 => 121,
+        32768 => 122,
+        65536 => 123,
+        _ => return None,
+    })
+}
+
+/// Returns the VLEN encoded in a RISC-V VLS calling convention number.
+pub fn riscv_vls_cc_vlen(id: u32) -> Option<u32> {
+    Some(match id {
+        112 => 32,
+        113 => 64,
+        114 => 128,
+        115 => 256,
+        116 => 512,
+        117 => 1024,
+        118 => 2048,
+        119 => 4096,
+        120 => 8192,
+        121 => 16384,
+        122 => 32768,
+        123 => 65536,
+        _ => return None,
+    })
 }
 
 calling_convs! {

@@ -41,9 +41,12 @@ const METADATA_NAME: u32 = 4;
 const METADATA_DISTINCT_NODE: u32 = 5;
 const METADATA_LOCATION: u32 = 7;
 const METADATA_NAMED_NODE: u32 = 10;
+const METADATA_GENERIC_DEBUG: u32 = 12;
 const METADATA_SUBRANGE: u32 = 13;
 const METADATA_DERIVED_TYPE: u32 = 17;
+const METADATA_OBJC_PROPERTY: u32 = 30;
 const METADATA_NAMESPACE: u32 = 24;
+const METADATA_MODULE: u32 = 32;
 const METADATA_TEMPLATE_TYPE: u32 = 25;
 const METADATA_TEMPLATE_VALUE: u32 = 26;
 const METADATA_MACRO: u32 = 33;
@@ -64,6 +67,7 @@ const METADATA_LOCAL_VAR: u32 = 28;
 const METADATA_EXPRESSION: u32 = 29;
 const METADATA_ARG_LIST: u32 = 46;
 const METADATA_LABEL: u32 = 40;
+const METADATA_COMMON_BLOCK: u32 = 44;
 const METADATA_ASSIGN_ID: u32 = 47;
 const METADATA_ATTACHMENT: u32 = 11;
 const METADATA_KIND: u32 = 6;
@@ -406,6 +410,7 @@ struct Writer<'a> {
     function_attr_lists: FastHashMap<FuncId, u32>,
     function_aligns: FastHashMap<FuncId, u64>,
     group_attr_lists: FastHashMap<u32, (u32, Option<u64>)>,
+    global_attr_lists: FastHashMap<GlobalId, u32>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
     encoded_attr_cache: std::cell::RefCell<FastHashMap<String, Vec<u64>>>,
@@ -689,6 +694,7 @@ impl<'a> Writer<'a> {
             function_attr_lists: FastHashMap::default(),
             function_aligns: FastHashMap::default(),
             group_attr_lists: FastHashMap::default(),
+            global_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
             type_text_cache: std::cell::RefCell::new(FastHashMap::default()),
             encoded_attr_cache: std::cell::RefCell::new(FastHashMap::default()),
@@ -930,14 +936,21 @@ impl<'a> Writer<'a> {
                 name,
             } => {
                 if let Some(name) = name {
+                    // LLVM writes a numeric identified type as a named struct
+                    // with no name record; the reader assigns it a slot.
+                    let numeric = name.bytes().all(|byte| byte.is_ascii_digit());
                     if self.module.types.is_opaque(id) || !self.module.types.is_defined(id) {
-                        let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
-                        self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
+                        if !numeric {
+                            let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
+                            self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
+                        }
                         self.stream.emit_record(TYPE_OPAQUE, &[0]);
                         return Ok(());
                     }
-                    let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
-                    self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
+                    if !numeric {
+                        let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
+                        self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
+                    }
                     let mut operands = vec![*packed as u64];
                     for field in fields {
                         operands.push(self.type_index(*field)? as u64);
@@ -982,6 +995,10 @@ impl<'a> Writer<'a> {
         let list_hint = functions.len().min(262_144);
         self.paramattr_lists.reserve(list_hint);
         self.paramattr_list_ids.reserve(list_hint);
+        let globals: Vec<GlobalId> = self.module.globals.iter().map(|(id, _)| id).collect();
+        for global_id in globals {
+            self.write_attributes_for_global(global_id)?;
+        }
         for function_id in functions {
             if !self
                 .module
@@ -1168,6 +1185,22 @@ impl<'a> Writer<'a> {
         self.paramattr_list_ids.insert(Arc::clone(&list), id);
         self.paramattr_lists.push(list);
         id
+    }
+
+    fn write_attributes_for_global(&mut self, global_id: GlobalId) -> Result<()> {
+        let Some(group) = self.module.globals[global_id].attr_group else {
+            return Ok(());
+        };
+        let attrs = expand_function_attributes(self.module, &[Attribute(format!("#{group}"))])?;
+        if attrs.is_empty() {
+            return Ok(());
+        }
+        let mut entries = vec![(function_attr_index(), Arc::new(attrs))];
+        let list = self.add_attr_list(&mut entries);
+        if list != 0 {
+            self.global_attr_lists.insert(global_id, list);
+        }
+        Ok(())
     }
 
     fn write_attributes_for_function(
@@ -1363,7 +1396,7 @@ impl<'a> Writer<'a> {
                 externally_initialized as u64,
                 0,
                 self.comdat_bitcode_id(comdat),
-                0,
+                u64::from(self.global_attr_lists.get(&global_id).copied().unwrap_or(0)),
                 dso_local as u64,
                 partition_offset,
                 partition_len,
@@ -1902,6 +1935,7 @@ impl<'a> Writer<'a> {
             }
             DebugKind::Enumerator {
                 value,
+                value_high,
                 bit_width,
                 is_unsigned,
                 name,
@@ -1911,11 +1945,11 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_opt_id(*name)?);
                 let word_count = bit_width.div_ceil(64).max(1);
                 for index in 0..word_count {
-                    let shift = index * 64;
-                    let raw = if shift >= 128 {
-                        0
-                    } else {
-                        (*value >> shift) as u64
+                    let raw = match index {
+                        0 => *value as u64,
+                        1 => (*value >> 64) as u64,
+                        2 => *value_high,
+                        _ => 0,
                     };
                     let rotated = if (raw as i64) >= 0 {
                         raw << 1
@@ -1961,6 +1995,10 @@ impl<'a> Writer<'a> {
                 allocated,
                 rank,
                 annotations,
+                specification,
+                num_extra_inhabitants,
+                enum_kind,
+                bit_stride,
             } => {
                 let (flags_word, size, offset) = (
                     u64::from(node.distinct) | 2 | 4,
@@ -1989,6 +2027,10 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_opt_id(*allocated)?);
                 record.push(self.debug_opt_id(*rank)?);
                 record.push(self.debug_opt_id(*annotations)?);
+                record.push(u64::from(*num_extra_inhabitants));
+                record.push(self.debug_opt_id(*specification)?);
+                record.push(u64::from(enum_kind.unwrap_or(u32::MAX)));
+                record.push(self.debug_opt_id(*bit_stride)?);
                 self.stream.emit_record(METADATA_COMPOSITE_TYPE, &record);
             }
             DebugKind::SubroutineType { flags, cc, types } => {
@@ -2197,6 +2239,75 @@ impl<'a> Writer<'a> {
                 record.push(u64::from(*column));
                 record.push(coro_suspend_idx.map_or(u64::MAX, u64::from));
                 self.stream.emit_record(METADATA_LABEL, &record);
+            }
+            DebugKind::CommonBlock {
+                scope,
+                declaration,
+                name,
+                file,
+                line,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*declaration)?);
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                self.stream.emit_record(METADATA_COMMON_BLOCK, &record);
+            }
+            DebugKind::Module {
+                file,
+                scope,
+                name,
+                config_macros,
+                include_path,
+                apinotes,
+                line,
+                is_decl,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*file)?);
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*config_macros)?);
+                record.push(self.debug_opt_id(*include_path)?);
+                record.push(self.debug_opt_id(*apinotes)?);
+                record.push(u64::from(*line));
+                record.push(u64::from(*is_decl));
+                self.stream.emit_record(METADATA_MODULE, &record);
+            }
+            DebugKind::ObjCProperty {
+                name,
+                file,
+                line,
+                setter,
+                getter,
+                attributes,
+                ty,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*setter)?);
+                record.push(self.debug_opt_id(*getter)?);
+                record.push(u64::from(*attributes));
+                record.push(self.debug_opt_id(*ty)?);
+                self.stream.emit_record(METADATA_OBJC_PROPERTY, &record);
+            }
+            DebugKind::Generic {
+                tag,
+                header,
+                operands,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(u64::from(*tag));
+                record.push(0);
+                record.push(self.debug_opt_id(*header)?);
+                for operand in operands {
+                    record.push(self.debug_opt_id(Some(*operand))?);
+                }
+                self.stream.emit_record(METADATA_GENERIC_DEBUG, &record);
             }
             DebugKind::AssignId => {
                 record.push(u64::from(node.distinct));
@@ -3760,10 +3871,119 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
 
     let mut state = vec![0u8; module.types.len()];
     let mut order = Vec::with_capacity(module.types.len());
-    for (id, _) in module.types.iter() {
+    for (id, ty) in module.types.iter() {
+        if unused_opaque_type(module, id, ty) {
+            continue;
+        }
         visit(module, id, &mut state, &mut order);
     }
     order
+}
+
+fn unused_opaque_type(module: &Module, id: TypeId, ty: &Type) -> bool {
+    match ty {
+        Type::Opaque => !type_id_used(module, id),
+        Type::Struct { name, fields, .. } => {
+            name.is_some() && fields.is_empty() && !type_id_used(module, id)
+        }
+        _ => false,
+    }
+}
+
+fn type_id_used(module: &Module, target: TypeId) -> bool {
+    for (id, ty) in module.types.iter() {
+        if id == target || matches!(ty, Type::Opaque) {
+            continue;
+        }
+        if matches!(ty, Type::Struct { name: Some(_), fields, .. } if fields.is_empty()) {
+            continue;
+        }
+        if type_contains(module, id, target) {
+            return true;
+        }
+    }
+    for global in module.globals.values() {
+        if global.ty == target {
+            return true;
+        }
+        if let Some(init) = global.init
+            && module.constant(init).ty == target
+        {
+            return true;
+        }
+    }
+    for (_, function) in module.functions.iter() {
+        if function.ty == target {
+            return true;
+        }
+    }
+    for (_, constant) in module.constants.iter() {
+        if constant.ty == target {
+            return true;
+        }
+    }
+    let Type::Struct {
+        name: Some(name), ..
+    } = module.types.get(target)
+    else {
+        return false;
+    };
+    let needle = format!("%{name}");
+    if module
+        .attr_groups()
+        .iter()
+        .any(|(_, text)| text.contains(&needle))
+    {
+        return true;
+    }
+    let references = |attrs: &[Attribute]| attrs.iter().any(|attr| attr.0.contains(&needle));
+    for function in module.functions.values() {
+        if references(&function.ret_attrs) || references(&function.attrs) {
+            return true;
+        }
+        for index in 0..function.param_count() {
+            if references(function.param_attrs(index)) {
+                return true;
+            }
+        }
+        for inst in function.insts.values() {
+            let data = match &inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            if references(&data.ret_attrs) || references(&data.attrs) {
+                return true;
+            }
+            if data.arg_attrs.iter().any(|attrs| references(attrs)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn type_contains(module: &Module, id: TypeId, target: TypeId) -> bool {
+    if id == target {
+        return true;
+    }
+    match module.types.get(id) {
+        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+            type_contains(module, *elem, target)
+        }
+        Type::Struct { fields, .. } => fields
+            .iter()
+            .any(|field| type_contains(module, *field, target)),
+        Type::Target { types, .. } => types.iter().any(|ty| type_contains(module, *ty, target)),
+        Type::Function { ret, params, .. } => {
+            type_contains(module, *ret, target)
+                || params
+                    .iter()
+                    .any(|param| type_contains(module, *param, target))
+        }
+        _ => false,
+    }
 }
 
 fn unnamed_addr_code(unnamed: bool, local: bool) -> u64 {
@@ -3903,6 +4123,7 @@ fn cast_code(op: CastOp) -> u32 {
         CastOp::FPExt => 8,
         CastOp::PtrToInt => 9,
         CastOp::IntToPtr => 10,
+        CastOp::PtrToAddr => 13,
         CastOp::BitCast => 11,
         CastOp::AddrSpaceCast => 12,
     }
@@ -3993,6 +4214,7 @@ fn encode_cast_op(op: CastOp) -> u64 {
         CastOp::FPExt => 8,
         CastOp::PtrToInt => 9,
         CastOp::IntToPtr => 10,
+        CastOp::PtrToAddr => 13,
         CastOp::BitCast => 11,
         CastOp::AddrSpaceCast => 12,
     }
@@ -4139,7 +4361,8 @@ mod tests {
 
     #[test]
     fn metadata_call_operands_use_zero_based_ids() {
-        let mut module = llvm_rust_ir::parse_module("!0 = !\"a\"\n!1 = !\"b\"\n").expect("parse");
+        let mut module =
+            llvm_rust_ir::parse_module("!named = !{!0}\n!0 = !{!\"a\", !\"b\"}\n").expect("parse");
         let ids: Vec<MetadataId> = module
             .metadata
             .iter()

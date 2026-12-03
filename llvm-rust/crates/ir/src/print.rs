@@ -20,6 +20,21 @@ use crate::names::{
     write_quoted_bytes,
 };
 use crate::ty::{FloatKind, Type, TypeId, write_i128, write_type, write_u64};
+
+fn write_optional_calling_conv(out: &mut String, calling_conv: u32) {
+    if let Some(vlen) = crate::riscv_vls_cc_vlen(calling_conv) {
+        out.push_str("riscv_vls_cc(");
+        write_u64(out, u64::from(vlen));
+        out.push_str(") ");
+    } else if let Some(name) = crate::calling_conv_name(calling_conv) {
+        out.push_str(name);
+        out.push(' ');
+    } else if calling_conv != 0 {
+        out.push_str("cc ");
+        write_u64(out, u64::from(calling_conv));
+        out.push(' ');
+    }
+}
 use crate::value::{Operand, OperandKind};
 
 /// Prints a module in canonical textual form.
@@ -74,6 +89,7 @@ fn print_module_into(
     chunked: bool,
 ) -> std::io::Result<()> {
     let program_addrspace = module.program_address_space();
+    let mut emitted_blank = false;
     if let Some(value) = &module.source_filename {
         out.push_str("source_filename = ");
         write_quoted_bytes(out, value.as_bytes());
@@ -97,10 +113,22 @@ fn print_module_into(
         out.push('\n');
     }
     if !module.module_asm.is_empty() {
+        out.push_str("module asm\n");
         for text in &module.module_asm {
-            out.push_str("module asm ");
-            write_quoted_bytes(out, text.as_bytes());
-            out.push('\n');
+            let mut rest = text.as_str();
+            loop {
+                let (front, next) = match rest.split_once('\n') {
+                    Some((front, next)) => (front, next),
+                    None => (rest, ""),
+                };
+                out.push_str("    ");
+                write_quoted_bytes(out, front.as_bytes());
+                out.push('\n');
+                if next.is_empty() {
+                    break;
+                }
+                rest = next;
+            }
         }
         out.push('\n');
     }
@@ -189,6 +217,7 @@ fn print_module_into(
         out.push('\n');
     }
     if chunked && !out.is_empty() {
+        emitted_blank = out.ends_with("\n\n");
         emit(out)?;
         out.clear();
     }
@@ -235,6 +264,12 @@ fn print_module_into(
         if let Some(text) = function_attr_text(module, function, &group_map) {
             let _ = writeln!(out, "; Function Attrs: {text}");
         }
+        if function.is_declaration {
+            let name = module.name(function.name);
+            if name.starts_with("llvm.") && !crate::intrinsics::is_known_intrinsic(name) {
+                let _ = writeln!(out, "; Unknown intrinsic");
+            }
+        }
         print_function(
             module,
             id,
@@ -246,13 +281,23 @@ fn print_module_into(
             out,
         );
         if chunked && !out.is_empty() {
+            emitted_blank = out.ends_with("\n\n");
             emit(out)?;
             out.clear();
         }
     }
 
     if !group_texts.is_empty() {
-        out.push('\n');
+        if out.is_empty() {
+            if !emitted_blank {
+                out.push('\n');
+            }
+        } else {
+            while out.ends_with('\n') {
+                out.pop();
+            }
+            out.push_str("\n\n");
+        }
         for (group, text) in group_texts.iter().enumerate() {
             let _ = writeln!(out, "attributes #{group} = {{ {text} }}");
         }
@@ -432,6 +477,10 @@ fn write_debug_string(
         return;
     }
     write_debug_ref(module, value, ids, out);
+}
+
+fn debug_string_is_empty(module: &Module, id: MetadataId) -> bool {
+    matches!(module.metadata(id), Metadata::String(text) if text.is_empty())
 }
 
 fn write_debug_required_string(module: &Module, value: Option<MetadataId>, out: &mut String) {
@@ -667,7 +716,7 @@ fn write_debug_node(
         } => {
             if *tag != 0x24 {
                 debug_field(out, &mut first, "tag");
-                write_u64(out, u64::from(*tag));
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
             }
             if name.is_some() {
                 debug_field(out, &mut first, "name");
@@ -1004,18 +1053,22 @@ fn write_debug_node(
         }
         DebugKind::Enumerator {
             value,
+            value_high,
             is_unsigned,
             name,
             ..
         } => {
             debug_field(out, &mut first, "name");
-            write_debug_string(module, *name, ids, out);
-            debug_field(out, &mut first, "value");
-            if *is_unsigned {
-                let _ = write!(out, "{value}");
-            } else {
-                let _ = write!(out, "{}", *value as i128);
+            match name {
+                Some(name) => write_debug_string(module, Some(*name), ids, out),
+                None => out.push_str("\"\""),
             }
+            debug_field(out, &mut first, "value");
+            out.push_str(&debug::format_decimal_wide(
+                *value,
+                *value_high,
+                !*is_unsigned,
+            ));
             if *is_unsigned {
                 debug_field(out, &mut first, "isUnsigned");
                 out.push_str("true");
@@ -1066,6 +1119,10 @@ fn write_debug_node(
             allocated,
             rank,
             annotations,
+            specification,
+            num_extra_inhabitants,
+            enum_kind,
+            bit_stride,
         } => {
             if *tag != 0 {
                 debug_field(out, &mut first, "tag");
@@ -1102,6 +1159,10 @@ fn write_debug_node(
             if !debug_int_or_meta_is_zero(module, *offset) {
                 debug_field(out, &mut first, "offset");
                 write_debug_int_or_meta(module, *offset, ids, out);
+            }
+            if *num_extra_inhabitants != 0 {
+                debug_field(out, &mut first, "num_extra_inhabitants");
+                write_u64(out, u64::from(*num_extra_inhabitants));
             }
             if *flags != 0 {
                 debug_field(out, &mut first, "flags");
@@ -1154,6 +1215,22 @@ fn write_debug_node(
             if annotations.is_some() {
                 debug_field(out, &mut first, "annotations");
                 write_debug_ref(module, *annotations, ids, out);
+            }
+            if specification.is_some() {
+                debug_field(out, &mut first, "specification");
+                write_debug_ref(module, *specification, ids, out);
+            }
+            if let Some(enum_kind) = *enum_kind {
+                debug_field(out, &mut first, "enumKind");
+                write_debug_enum(
+                    out,
+                    u64::from(enum_kind),
+                    debug::enum_kind_name(u64::from(enum_kind)),
+                );
+            }
+            if bit_stride.is_some() {
+                debug_field(out, &mut first, "bitStride");
+                write_debug_ref(module, *bit_stride, ids, out);
             }
         }
         DebugKind::SubroutineType { flags, cc, types } => {
@@ -1209,19 +1286,19 @@ fn write_debug_node(
             }
             debug_field(out, &mut first, "file");
             write_debug_ref(module, *file, ids, out);
-            if producer.is_some() {
+            if producer.is_some_and(|id| !debug_string_is_empty(module, id)) {
                 debug_field(out, &mut first, "producer");
                 write_debug_string(module, *producer, ids, out);
             }
             debug_field(out, &mut first, "isOptimized");
             out.push_str(if *is_optimized { "true" } else { "false" });
-            if flags.is_some() {
+            if flags.is_some_and(|id| !debug_string_is_empty(module, id)) {
                 debug_field(out, &mut first, "flags");
                 write_debug_string(module, *flags, ids, out);
             }
             debug_field(out, &mut first, "runtimeVersion");
             write_u64(out, u64::from(*runtime_version));
-            if split_debug_filename.is_some() {
+            if split_debug_filename.is_some_and(|id| !debug_string_is_empty(module, id)) {
                 debug_field(out, &mut first, "splitDebugFilename");
                 write_debug_string(module, *split_debug_filename, ids, out);
             }
@@ -1340,7 +1417,7 @@ fn write_debug_node(
                 debug_field(out, &mut first, "containingType");
                 write_debug_ref(module, *containing_type, ids, out);
             }
-            if *virtual_index != 0 {
+            if *virtual_index != 0 || *sp_flags & 3 != 0 {
                 debug_field(out, &mut first, "virtualIndex");
                 write_u64(out, u64::from(*virtual_index));
             }
@@ -1495,9 +1572,25 @@ fn write_debug_node(
             write_u64(out, u64::from(*discriminator));
         }
         DebugKind::Expression { elements } => {
-            for element in elements {
+            let mut index = 0;
+            while index < elements.len() {
+                let op = elements[index];
                 debug_value_sep(out, &mut first);
-                write_debug_enum(out, *element, debug::expression_op_name(*element));
+                write_debug_enum(out, op, debug::expression_op_name(op));
+                index += 1;
+                let operands = debug::expression_op_size(op).saturating_sub(1);
+                for operand_index in 0..operands {
+                    let Some(value) = elements.get(index) else {
+                        break;
+                    };
+                    debug_value_sep(out, &mut first);
+                    if op == 0x1001 && operand_index == 1 {
+                        write_debug_enum(out, *value, debug::attribute_encoding_name(*value));
+                    } else {
+                        write_u64(out, *value);
+                    }
+                    index += 1;
+                }
             }
         }
         DebugKind::ArgList { values } => {
@@ -1540,6 +1633,130 @@ fn write_debug_node(
             if let Some(index) = coro_suspend_idx {
                 debug_field(out, &mut first, "coroSuspendIdx");
                 write_u64(out, u64::from(*index));
+            }
+        }
+        DebugKind::CommonBlock {
+            scope,
+            declaration,
+            name,
+            file,
+            line,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            debug_field(out, &mut first, "declaration");
+            write_debug_ref(module, *declaration, ids, out);
+            debug_field(out, &mut first, "name");
+            write_debug_string(module, *name, ids, out);
+            debug_field(out, &mut first, "file");
+            write_debug_ref(module, *file, ids, out);
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+        }
+        DebugKind::Module {
+            file,
+            scope,
+            name,
+            config_macros,
+            include_path,
+            apinotes,
+            line,
+            is_decl,
+        } => {
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if config_macros.is_some() {
+                debug_field(out, &mut first, "configMacros");
+                write_debug_string(module, *config_macros, ids, out);
+            }
+            if include_path.is_some() {
+                debug_field(out, &mut first, "includePath");
+                write_debug_string(module, *include_path, ids, out);
+            }
+            if apinotes.is_some() {
+                debug_field(out, &mut first, "apinotes");
+                write_debug_string(module, *apinotes, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if *is_decl {
+                debug_field(out, &mut first, "isDecl");
+                out.push_str("true");
+            }
+        }
+        DebugKind::ObjCProperty {
+            name,
+            file,
+            line,
+            setter,
+            getter,
+            attributes,
+            ty,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if setter.is_some() {
+                debug_field(out, &mut first, "setter");
+                write_debug_string(module, *setter, ids, out);
+            }
+            if getter.is_some() {
+                debug_field(out, &mut first, "getter");
+                write_debug_string(module, *getter, ids, out);
+            }
+            if *attributes != 0 {
+                debug_field(out, &mut first, "attributes");
+                write_u64(out, u64::from(*attributes));
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+        }
+        DebugKind::Generic {
+            tag,
+            header,
+            operands,
+        } => {
+            debug_field(out, &mut first, "tag");
+            write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            if header.is_some() {
+                debug_field(out, &mut first, "header");
+                write_debug_string(module, *header, ids, out);
+            }
+            if !operands.is_empty() {
+                debug_field(out, &mut first, "operands");
+                out.push('{');
+                for (index, operand) in operands.iter().enumerate() {
+                    if index != 0 {
+                        out.push_str(", ");
+                    }
+                    write_debug_ref(module, Some(*operand), ids, out);
+                }
+                out.push('}');
             }
         }
         DebugKind::AssignId => {}
@@ -1651,6 +1868,22 @@ fn group_body_text(text: &str) -> String {
         out.push(ch);
         index += ch.len_utf8();
     }
+    let attrs = crate::parser::split_attribute_body(&out);
+    if attrs.iter().any(|attr| attr.starts_with('"'))
+        && attrs.iter().any(|attr| !attr.starts_with('"'))
+    {
+        let mut enums = Vec::with_capacity(attrs.len());
+        let mut strings = Vec::new();
+        for attr in attrs {
+            if attr.starts_with('"') {
+                strings.push(attr);
+            } else {
+                enums.push(attr);
+            }
+        }
+        enums.extend(strings);
+        return enums.join(" ");
+    }
     out
 }
 
@@ -1719,7 +1952,7 @@ fn inline_group_text(function: &Function) -> String {
         .join(" ")
 }
 
-fn ordered_named_types(module: &Module) -> Vec<TypeId> {
+pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
     let mut seen = FastHashSet::default();
     let mut ordered = Vec::with_capacity(module.named_types.len());
     for id in module
@@ -2108,6 +2341,10 @@ fn print_global(
         out.push_str(", align ");
         write_i128(out, i128::from(align));
     }
+    if let Some(group) = global.attr_group {
+        out.push_str(" #");
+        write_u64(out, u64::from(group));
+    }
     write_global_attachments(module, global, metadata_ids, out);
     out.push('\n');
 }
@@ -2168,18 +2405,7 @@ fn print_function(
     {
         out.push_str("dso_local ");
     }
-    match crate::calling_conv_name(function.calling_conv) {
-        Some(name) => {
-            out.push_str(name);
-            out.push(' ');
-        }
-        None if function.calling_conv != 0 => {
-            out.push_str("cc ");
-            write_u64(out, u64::from(function.calling_conv));
-            out.push(' ');
-        }
-        None => {}
-    }
+    write_optional_calling_conv(out, function.calling_conv);
     for attr in function.ret_attrs.iter() {
         out.push_str(&attr.0);
         out.push(' ');
@@ -2308,7 +2534,7 @@ fn print_function(
                 out.push_str("No predecessors!");
             } else {
                 out.push_str("preds = ");
-                for (position, pred) in preds.iter().enumerate() {
+                for (position, pred) in preds.iter().rev().enumerate() {
                     if position > 0 {
                         out.push_str(", ");
                     }
@@ -2503,9 +2729,6 @@ fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
             }
         }
     }
-    for list in &mut predecessors {
-        list.reverse();
-    }
     predecessors
 }
 
@@ -2593,7 +2816,7 @@ fn write_instruction(
                 out.push_str(", align ");
                 write_i128(out, i128::from(align.get()));
             }
-            if *addrspace != module.alloca_address_space() {
+            if *addrspace != 0 {
                 out.push_str(", addrspace(");
                 write_i128(out, i128::from(*addrspace));
                 out.push(')');
@@ -2971,15 +3194,30 @@ fn write_instruction(
             flags,
         } => {
             out.push_str(op.as_str());
-            if *op == CastOp::Trunc {
-                if *flags & 1 != 0 {
-                    out.push_str(" nuw");
+            match *op {
+                CastOp::Trunc => {
+                    if *flags & 1 != 0 {
+                        out.push_str(" nuw");
+                    }
+                    if *flags & 2 != 0 {
+                        out.push_str(" nsw");
+                    }
                 }
-                if *flags & 2 != 0 {
-                    out.push_str(" nsw");
+                CastOp::ZExt => {
+                    if *flags & 1 != 0 {
+                        out.push_str(" nneg");
+                    }
                 }
-            } else if *flags & 1 != 0 {
-                out.push_str(" nneg");
+                CastOp::UIToFP => {
+                    write_fastmath(FastMath::from_bits(u64::from(*flags >> 1)), out);
+                    if *flags & 1 != 0 {
+                        out.push_str(" nneg");
+                    }
+                }
+                op if op.is_fp_cast() => {
+                    write_fastmath(FastMath::from_bits(u64::from(*flags)), out);
+                }
+                _ => {}
             }
             out.push(' ');
             write_operand(module, function, *value, metadata_ids, out);
@@ -3129,6 +3367,67 @@ fn write_instruction(
     }
 }
 
+fn fpclass_mask_names(mask: u128) -> String {
+    const NAMES: [(u128, &str); 16] = [
+        (1023, "all"),
+        (3, "nan"),
+        (1, "snan"),
+        (2, "qnan"),
+        (516, "inf"),
+        (4, "ninf"),
+        (512, "pinf"),
+        (96, "zero"),
+        (32, "nzero"),
+        (64, "pzero"),
+        (144, "sub"),
+        (16, "nsub"),
+        (128, "psub"),
+        (264, "norm"),
+        (8, "nnorm"),
+        (256, "pnorm"),
+    ];
+    if mask == 0 {
+        return "none".to_string();
+    }
+    let mut remaining = mask;
+    let mut text = String::new();
+    for (bits, name) in NAMES {
+        if remaining & bits == bits {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(name);
+            remaining &= !bits;
+        }
+    }
+    text
+}
+
+fn pretty_arg_comment(
+    module: &Module,
+    callee: Operand,
+    index: usize,
+    arg: Operand,
+) -> Option<String> {
+    if index != 1 {
+        return None;
+    }
+    let OperandKind::Function(id) = callee.kind() else {
+        return None;
+    };
+    let name = module.name(module.functions[id].name);
+    if !name.starts_with("llvm.is.fpclass.") {
+        return None;
+    }
+    let OperandKind::Const(id) = arg.kind() else {
+        return None;
+    };
+    let ConstKind::Int(mask) = module.constant(id).kind else {
+        return None;
+    };
+    Some(format!("({})", fpclass_mask_names(mask)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_call(
     module: &Module,
@@ -3154,18 +3453,7 @@ fn write_call(
     out.push_str(mnemonic);
     write_fastmath(fastmath, out);
     out.push(' ');
-    match crate::calling_conv_name(calling_conv) {
-        Some(name) => {
-            out.push_str(name);
-            out.push(' ');
-        }
-        None if calling_conv != 0 => {
-            out.push_str("cc ");
-            write_u64(out, u64::from(calling_conv));
-            out.push(' ');
-        }
-        None => {}
-    }
+    write_optional_calling_conv(out, calling_conv);
     for attr in ret_attrs {
         out.push_str(&attr.0);
         out.push(' ');
@@ -3194,6 +3482,11 @@ fn write_call(
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
+        }
+        if let Some(comment) = pretty_arg_comment(module, callee, index, *arg) {
+            out.push_str("/* ");
+            out.push_str(&comment);
+            out.push_str(" */ ");
         }
         write_type(out, &module.types, arg.ty);
         out.push(' ');
@@ -3438,11 +3731,15 @@ fn write_constant_cached(
             }
             write_float128(module, constant.ty, *bits, out)
         }
-        ConstKind::Null => out.push_str(if matches!(module.types.get(constant.ty), Type::Token) {
-            "none"
-        } else {
-            "null"
-        }),
+        ConstKind::Null => match module.types.get(constant.ty) {
+            Type::Token => out.push_str("none"),
+            Type::Vector { elem, .. } => {
+                out.push_str("splat (");
+                write_type(out, &module.types, *elem);
+                out.push_str(" null)");
+            }
+            _ => out.push_str("null"),
+        },
         ConstKind::Undef => out.push_str("undef"),
         ConstKind::Poison => out.push_str("poison"),
         ConstKind::ZeroInitializer => out.push_str("zeroinitializer"),
@@ -3508,6 +3805,18 @@ fn write_constant_cached(
             write_quoted_bytes(out, constraints);
         }
         ConstKind::Aggregate(elems) => {
+            if !elems.is_empty() && elems.iter().all(|elem| is_zero_constant(module, *elem)) {
+                out.push_str("zeroinitializer");
+                return;
+            }
+            if let Type::Array { elem, .. } = module.types.get(constant.ty)
+                && matches!(module.types.get(*elem), Type::Int(8) | Type::Byte(8))
+                && let Some(bytes) = byte_array_bytes(module, elems)
+            {
+                out.push('c');
+                write_quoted_bytes(out, &bytes);
+                return;
+            }
             if !elems.is_empty() && matches!(module.types.get(constant.ty), Type::Vector { .. }) {
                 let first = elems[0];
                 let first_kind = &module.constant(first).kind;
@@ -3515,10 +3824,18 @@ fn write_constant_cached(
                     .iter()
                     .all(|elem| module.constant(*elem).kind == *first_kind)
                 {
-                    if matches!(
-                        first_kind,
-                        ConstKind::Int(0) | ConstKind::Float(0) | ConstKind::Null
-                    ) {
+                    let fixed_pointer = matches!(
+                        module.types.get(constant.ty),
+                        Type::Vector {
+                            scalable: false,
+                            elem,
+                            ..
+                        } if matches!(module.types.get(*elem), Type::Pointer(_))
+                    );
+                    if fixed_pointer && !matches!(first_kind, ConstKind::Null) {
+                        // LLVM prints fixed vectors of non-null pointers as an
+                        // explicit element list rather than a splat.
+                    } else if matches!(first_kind, ConstKind::Int(0) | ConstKind::Float(0)) {
                         out.push_str("zeroinitializer");
                     } else {
                         out.push_str("splat (");
@@ -3527,7 +3844,9 @@ fn write_constant_cached(
                         write_constant_cached(module, first, out, block_slot_cache);
                         out.push(')');
                     }
-                    return;
+                    if !fixed_pointer || matches!(first_kind, ConstKind::Null) {
+                        return;
+                    }
                 }
             }
             let (open, close, padded) = match module.types.get(constant.ty) {
@@ -3585,6 +3904,13 @@ fn scalable_splat_value(
     ) {
         return None;
     }
+    let Type::Vector { elem, .. } = module.types.get(result_ty) else {
+        return None;
+    };
+    // LLVM only folds scalable splats back for non-pointer element types.
+    if matches!(module.types.get(*elem), Type::Pointer(_)) {
+        return None;
+    }
     let OperandKind::Const(lhs_id) = lhs.kind() else {
         return None;
     };
@@ -3634,6 +3960,26 @@ fn scalable_splat_value(
         return None;
     };
     Some((module.constant(value_id).ty, value_id))
+}
+
+fn is_zero_constant(module: &Module, id: ConstId) -> bool {
+    match &module.constant(id).kind {
+        ConstKind::Int(0) | ConstKind::Null | ConstKind::ZeroInitializer => true,
+        ConstKind::Float(0) | ConstKind::Float128(0) => true,
+        ConstKind::Aggregate(elems) => elems.iter().all(|elem| is_zero_constant(module, *elem)),
+        _ => false,
+    }
+}
+
+fn byte_array_bytes(module: &Module, elems: &[ConstId]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(elems.len());
+    for elem in elems {
+        let ConstKind::Int(value) = module.constant(*elem).kind else {
+            return None;
+        };
+        bytes.push(u8::try_from(value).ok()?);
+    }
+    Some(bytes)
 }
 
 fn write_const_expr(
@@ -3730,10 +4076,12 @@ fn write_const_expr(
         }
         ConstExpr::Ptrauth { operands } => {
             out.push_str("ptrauth (");
-            let has_addr = operands.len() > 3 && !operand_is_null(module, operands[3]);
+            let has_deact = operands.len() > 4 && !operand_is_null(module, operands[4]);
+            let has_addr =
+                has_deact || (operands.len() > 3 && !operand_is_null(module, operands[3]));
             let has_disc =
                 operands.len() > 2 && (has_addr || !operand_is_zero(module, operands[2]));
-            let shown = 2 + usize::from(has_disc) + usize::from(has_addr);
+            let shown = 2 + usize::from(has_disc) + usize::from(has_addr) + usize::from(has_deact);
             for (index, operand) in operands.iter().take(shown).enumerate() {
                 if index > 0 {
                     out.push_str(", ");
@@ -3806,7 +4154,7 @@ fn write_const_value(
 
 fn write_scalar_int(module: &Module, ty: TypeId, value: u128, out: &mut String) {
     let bits = module.types.get(ty).int_bits().unwrap_or(32);
-    if bits == 1 {
+    if matches!(module.types.get(ty), Type::Int(1)) {
         out.push_str(if value & 1 == 1 { "true" } else { "false" });
     } else {
         let masked = if bits >= 128 {
@@ -3923,6 +4271,15 @@ fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
             let low = bits as u64;
             let high = (bits >> 64) as u64;
             let _ = write!(out, "f0x{low:016X}{high:016X}");
+        }
+        FloatKind::Fp128 => {
+            if let Some(text) = crate::float::fp128_decimal_text(bits)
+                && crate::parser::parse_float_bits(&text, kind) == Some(bits)
+            {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{bits:032X}");
+            }
         }
         _ => {
             let _ = write!(out, "f0x{bits:032X}");

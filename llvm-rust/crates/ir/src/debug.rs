@@ -9,14 +9,14 @@
 use crate::module::MetadataId;
 
 /// A specialized debug metadata node.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DebugNode {
     pub distinct: bool,
     pub kind: DebugKind,
 }
 
 /// The supported specialized debug metadata kinds.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DebugKind {
     File {
         filename: Option<MetadataId>,
@@ -209,6 +209,7 @@ pub enum DebugKind {
     },
     Enumerator {
         value: u128,
+        value_high: u64,
         bit_width: u32,
         is_unsigned: bool,
         name: Option<MetadataId>,
@@ -241,6 +242,41 @@ pub enum DebugKind {
         allocated: Option<MetadataId>,
         rank: Option<MetadataId>,
         annotations: Option<MetadataId>,
+        specification: Option<MetadataId>,
+        num_extra_inhabitants: u32,
+        enum_kind: Option<u32>,
+        bit_stride: Option<MetadataId>,
+    },
+    CommonBlock {
+        scope: Option<MetadataId>,
+        declaration: Option<MetadataId>,
+        name: Option<MetadataId>,
+        file: Option<MetadataId>,
+        line: u32,
+    },
+    Module {
+        file: Option<MetadataId>,
+        scope: Option<MetadataId>,
+        name: Option<MetadataId>,
+        config_macros: Option<MetadataId>,
+        include_path: Option<MetadataId>,
+        apinotes: Option<MetadataId>,
+        line: u32,
+        is_decl: bool,
+    },
+    ObjCProperty {
+        name: Option<MetadataId>,
+        file: Option<MetadataId>,
+        line: u32,
+        setter: Option<MetadataId>,
+        getter: Option<MetadataId>,
+        attributes: u32,
+        ty: Option<MetadataId>,
+    },
+    Generic {
+        tag: u32,
+        header: Option<MetadataId>,
+        operands: Vec<MetadataId>,
     },
     AssignId,
 }
@@ -357,10 +393,267 @@ pub fn is_tag(name: &str) -> bool {
             | "DIMacroFile"
             | "DITemplateTypeParameter"
             | "DITemplateValueParameter"
+            | "DICommonBlock"
+            | "DIModule"
+            | "DIObjCProperty"
+            | "GenericDINode"
     )
 }
 
+impl DebugKind {
+    /// Rewrites every metadata reference in place.
+    pub fn remap_metadata_refs(&mut self, f: impl Fn(MetadataId) -> MetadataId + Copy) {
+        macro_rules! remap {
+            ($($field:ident),* $(,)?) => {{
+                $(if let Some(id) = $field.as_mut() {
+                    *id = f(*id);
+                })*
+            }};
+        }
+        match self {
+            DebugKind::File {
+                filename,
+                directory,
+                checksum,
+                source,
+                ..
+            } => remap!(filename, directory, checksum, source),
+            DebugKind::BasicType {
+                name,
+                scope,
+                file,
+                size,
+                ..
+            } => remap!(name, scope, file, size),
+            DebugKind::SubroutineType { types, .. } => remap!(types),
+            DebugKind::CompileUnit {
+                file,
+                producer,
+                flags,
+                split_debug_filename,
+                enums,
+                retained_types,
+                globals,
+                imports,
+                macros,
+                sysroot,
+                sdk,
+                ..
+            } => remap!(
+                file,
+                producer,
+                flags,
+                split_debug_filename,
+                enums,
+                retained_types,
+                globals,
+                imports,
+                macros,
+                sysroot,
+                sdk
+            ),
+            DebugKind::Subprogram {
+                scope,
+                name,
+                linkage_name,
+                file,
+                ty,
+                containing_type,
+                unit,
+                template_params,
+                declaration,
+                retained_nodes,
+                thrown_types,
+                annotations,
+                target_func_name,
+                ..
+            } => remap!(
+                scope,
+                name,
+                linkage_name,
+                file,
+                ty,
+                containing_type,
+                unit,
+                template_params,
+                declaration,
+                retained_nodes,
+                thrown_types,
+                annotations,
+                target_func_name
+            ),
+            DebugKind::Location {
+                scope, inlined_at, ..
+            } => remap!(scope, inlined_at),
+            DebugKind::LocalVariable {
+                scope,
+                name,
+                file,
+                ty,
+                annotations,
+                ..
+            } => remap!(scope, name, file, ty, annotations),
+            DebugKind::LexicalBlock { scope, file, .. } => remap!(scope, file),
+            DebugKind::LexicalBlockFile { scope, file, .. } => remap!(scope, file),
+            DebugKind::Expression { .. } | DebugKind::AssignId => {}
+            DebugKind::ArgList { values } => {
+                for id in values {
+                    *id = f(*id);
+                }
+            }
+            DebugKind::Label {
+                scope, name, file, ..
+            } => remap!(scope, name, file),
+            DebugKind::Macro { name, value, .. } => remap!(name, value),
+            DebugKind::MacroFile { file, nodes, .. } => remap!(file, nodes),
+            DebugKind::TemplateTypeParameter { name, ty, .. } => remap!(name, ty),
+            DebugKind::TemplateValueParameter {
+                name, ty, value, ..
+            } => {
+                remap!(name, ty, value)
+            }
+            DebugKind::Namespace { scope, name, .. } => remap!(scope, name),
+            DebugKind::ImportedEntity {
+                name,
+                scope,
+                entity,
+                file,
+                elements,
+                ..
+            } => remap!(name, scope, entity, file, elements),
+            DebugKind::GlobalVariable {
+                name,
+                linkage_name,
+                scope,
+                file,
+                ty,
+                declaration,
+                template_params,
+                annotations,
+                ..
+            } => remap!(
+                name,
+                linkage_name,
+                scope,
+                file,
+                ty,
+                declaration,
+                template_params,
+                annotations
+            ),
+            DebugKind::GlobalVariableExpression {
+                variable,
+                expression,
+            } => remap!(variable, expression),
+            DebugKind::DerivedType {
+                name,
+                scope,
+                file,
+                base_type,
+                size,
+                offset,
+                extra_data,
+                annotations,
+                ..
+            } => remap!(
+                name,
+                scope,
+                file,
+                base_type,
+                size,
+                offset,
+                extra_data,
+                annotations
+            ),
+            DebugKind::Enumerator { name, .. } => remap!(name),
+            DebugKind::Subrange {
+                count,
+                lower_bound,
+                upper_bound,
+                stride,
+            } => remap!(count, lower_bound, upper_bound, stride),
+            DebugKind::CompositeType {
+                name,
+                scope,
+                file,
+                base_type,
+                size,
+                offset,
+                elements,
+                vtable_holder,
+                template_params,
+                identifier,
+                discriminator,
+                data_location,
+                associated,
+                allocated,
+                rank,
+                annotations,
+                specification,
+                bit_stride,
+                ..
+            } => remap!(
+                name,
+                scope,
+                file,
+                base_type,
+                size,
+                offset,
+                elements,
+                vtable_holder,
+                template_params,
+                identifier,
+                discriminator,
+                data_location,
+                associated,
+                allocated,
+                rank,
+                annotations,
+                specification,
+                bit_stride
+            ),
+            DebugKind::CommonBlock {
+                scope,
+                declaration,
+                name,
+                file,
+                ..
+            } => remap!(scope, declaration, name, file),
+            DebugKind::Module {
+                file,
+                scope,
+                name,
+                config_macros,
+                include_path,
+                apinotes,
+                ..
+            } => remap!(file, scope, name, config_macros, include_path, apinotes),
+            DebugKind::ObjCProperty {
+                name,
+                file,
+                setter,
+                getter,
+                ty,
+                ..
+            } => remap!(name, file, setter, getter, ty),
+            DebugKind::Generic {
+                header, operands, ..
+            } => {
+                remap!(header);
+                for id in operands {
+                    *id = f(*id);
+                }
+            }
+        }
+    }
+}
+
 impl DebugNode {
+    /// Rewrites every metadata reference in the node.
+    pub fn remap_metadata_refs(&mut self, f: impl Fn(MetadataId) -> MetadataId + Copy) {
+        self.kind.remap_metadata_refs(f);
+    }
+
     /// Returns the textual tag, without the leading `!`.
     pub const fn tag(&self) -> &'static str {
         match self.kind {
@@ -388,6 +681,10 @@ impl DebugNode {
             DebugKind::Enumerator { .. } => "DIEnumerator",
             DebugKind::Subrange { .. } => "DISubrange",
             DebugKind::CompositeType { .. } => "DICompositeType",
+            DebugKind::CommonBlock { .. } => "DICommonBlock",
+            DebugKind::Module { .. } => "DIModule",
+            DebugKind::ObjCProperty { .. } => "DIObjCProperty",
+            DebugKind::Generic { .. } => "GenericDINode",
             DebugKind::AssignId => "DIAssignID",
         }
     }
@@ -641,6 +938,8 @@ impl DebugNode {
                 allocated,
                 rank,
                 annotations,
+                specification,
+                bit_stride,
                 ..
             } => {
                 push(*name);
@@ -659,6 +958,56 @@ impl DebugNode {
                 push(*allocated);
                 push(*rank);
                 push(*annotations);
+                push(*specification);
+                push(*bit_stride);
+            }
+            DebugKind::CommonBlock {
+                scope,
+                declaration,
+                name,
+                file,
+                ..
+            } => {
+                push(*scope);
+                push(*declaration);
+                push(*name);
+                push(*file);
+            }
+            DebugKind::Module {
+                file,
+                scope,
+                name,
+                config_macros,
+                include_path,
+                apinotes,
+                ..
+            } => {
+                push(*file);
+                push(*scope);
+                push(*name);
+                push(*config_macros);
+                push(*include_path);
+                push(*apinotes);
+            }
+            DebugKind::ObjCProperty {
+                name,
+                file,
+                setter,
+                getter,
+                ty,
+                ..
+            } => {
+                push(*name);
+                push(*file);
+                push(*setter);
+                push(*getter);
+                push(*ty);
+            }
+            DebugKind::Generic {
+                header, operands, ..
+            } => {
+                push(*header);
+                out.extend(operands.iter().copied());
             }
         }
     }
@@ -667,11 +1016,13 @@ impl DebugNode {
 /// Parses a `DW_TAG_*` name.
 pub fn parse_tag(name: &str) -> Option<u64> {
     Some(match name {
+        "DW_TAG_entry_point" => 0x03,
         "DW_TAG_base_type" => 0x24,
         "DW_TAG_pointer_type" => 0x0f,
         "DW_TAG_reference_type" => 0x10,
         "DW_TAG_string_type" => 0x12,
         "DW_TAG_const_type" => 0x26,
+        "DW_TAG_variant_part" => 0x33,
         "DW_TAG_volatile_type" => 0x35,
         "DW_TAG_restrict_type" => 0x37,
         "DW_TAG_atomic_type" => 0x47,
@@ -693,6 +1044,7 @@ pub fn parse_tag(name: &str) -> Option<u64> {
         "DW_TAG_variable" => 0x34,
         "DW_TAG_formal_parameter" => 0x05,
         "DW_TAG_unspecified_parameters" => 0x18,
+        "DW_TAG_unspecified_type" => 0x3b,
         "DW_TAG_namespace" => 0x39,
         "DW_TAG_module" => 0x1e,
         "DW_TAG_imported_module" => 0x3a,
@@ -735,24 +1087,141 @@ pub fn macinfo_name(value: u64) -> Option<&'static str> {
 }
 
 /// Returns the APInt bit width LLVM assigns to a `DIEnumerator` value.
-pub fn enumerator_bit_width(value: u128, is_unsigned: bool) -> u32 {
+pub fn enumerator_bit_width(value: u128, value_high: u64, is_unsigned: bool) -> u32 {
+    let limbs = [value as u64, (value >> 64) as u64, value_high];
     if is_unsigned {
-        return (128u32 - value.leading_zeros()).max(1);
+        return wide_bit_length(limbs).max(1);
     }
-    let signed = value as i128;
-    if signed >= 0 {
-        (128 - value.leading_zeros())
-            .saturating_add(1)
-            .clamp(1, 128)
-    } else {
-        let magnitude = signed.wrapping_neg() as u128 - 1;
-        (128 - magnitude.leading_zeros()).saturating_add(1).max(1)
+    if limbs[2] & (1 << 63) == 0 {
+        return (wide_bit_length(limbs) + 1).clamp(1, 192);
     }
+    let magnitude = wide_negate(limbs);
+    let magnitude = wide_sub_one(magnitude);
+    (wide_bit_length(magnitude) + 1).max(1)
+}
+
+fn wide_bit_length(limbs: [u64; 3]) -> u32 {
+    for (index, limb) in limbs.iter().enumerate().rev() {
+        if *limb != 0 {
+            return index as u32 * 64 + (64 - limb.leading_zeros());
+        }
+    }
+    0
+}
+
+fn wide_negate(mut limbs: [u64; 3]) -> [u64; 3] {
+    let mut carry = 1u64;
+    for limb in &mut limbs {
+        let (value, overflow) = (!*limb).overflowing_add(carry);
+        *limb = value;
+        carry = u64::from(overflow);
+    }
+    limbs
+}
+
+fn wide_sub_one(mut limbs: [u64; 3]) -> [u64; 3] {
+    let mut borrow = 1u64;
+    for limb in &mut limbs {
+        let (value, overflow) = limb.overflowing_sub(borrow);
+        *limb = value;
+        borrow = u64::from(overflow);
+    }
+    limbs
+}
+
+/// Parses a decimal literal into a 192-bit unsigned magnitude.
+pub fn parse_decimal_wide(text: &str) -> Option<(u128, u64)> {
+    let mut limbs = [0u64; 3];
+    for byte in text.bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        let mut carry = u128::from(byte - b'0');
+        for limb in &mut limbs {
+            let value = u128::from(*limb) * 10 + carry;
+            *limb = value as u64;
+            carry = value >> 64;
+        }
+        if carry != 0 {
+            return None;
+        }
+    }
+    Some((
+        u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
+        limbs[2],
+    ))
+}
+
+/// Formats a 192-bit value as a signed decimal literal.
+pub fn format_decimal_wide(value: u128, value_high: u64, signed: bool) -> String {
+    let mut limbs = [value as u64, (value >> 64) as u64, value_high];
+    let negative = signed && limbs[2] & (1 << 63) != 0;
+    if negative {
+        limbs = wide_negate(limbs);
+    }
+    let mut digits = Vec::with_capacity(48);
+    if limbs.iter().all(|limb| *limb == 0) {
+        digits.push(b'0');
+    }
+    while limbs.iter().any(|limb| *limb != 0) {
+        let mut remainder = 0u128;
+        for limb in limbs.iter_mut().rev() {
+            let current = (remainder << 64) | u128::from(*limb);
+            *limb = (current / 10) as u64;
+            remainder = current % 10;
+        }
+        digits.push(b'0' + remainder as u8);
+    }
+    if negative {
+        digits.push(b'-');
+    }
+    digits.reverse();
+    String::from_utf8(digits).expect("decimal digits are ASCII")
+}
+
+/// Negates a 192-bit magnitude.
+pub fn negate_wide(value: u128, value_high: u64) -> (u128, u64) {
+    let limbs = wide_negate([value as u64, (value >> 64) as u64, value_high]);
+    (
+        u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
+        limbs[2],
+    )
+}
+
+/// Sign-extends or masks a 192-bit value to `bits` bits.
+pub fn mask_wide(value: u128, value_high: u64, bits: u32, signed: bool) -> (u128, u64) {
+    if bits >= 192 {
+        return (value, value_high);
+    }
+    let mut limbs = [value as u64, (value >> 64) as u64, value_high];
+    let fill = signed && bits > 0 && {
+        let index = (bits - 1) as usize / 64;
+        limbs[index] & (1 << ((bits - 1) % 64)) != 0
+    };
+    for (index, limb) in limbs.iter_mut().enumerate() {
+        let start = index as u32 * 64;
+        if start >= bits {
+            *limb = if fill { u64::MAX } else { 0 };
+        } else if start + 64 > bits {
+            let keep = bits - start;
+            let mask = if keep == 64 {
+                u64::MAX
+            } else {
+                (1u64 << keep) - 1
+            };
+            *limb = if fill { *limb | !mask } else { *limb & mask };
+        }
+    }
+    (
+        u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
+        limbs[2],
+    )
 }
 
 /// Formats a `DW_TAG_*` value.
 pub fn tag_name(value: u64) -> Option<&'static str> {
     Some(match value {
+        0x03 => "DW_TAG_entry_point",
         0x24 => "DW_TAG_base_type",
         0x0f => "DW_TAG_pointer_type",
         0x10 => "DW_TAG_reference_type",
@@ -776,9 +1245,11 @@ pub fn tag_name(value: u64) -> Option<&'static str> {
         0x20 => "DW_TAG_set_type",
         0x2a => "DW_TAG_friend",
         0x43 => "DW_TAG_template_alias",
+        0x33 => "DW_TAG_variant_part",
         0x34 => "DW_TAG_variable",
         0x05 => "DW_TAG_formal_parameter",
         0x18 => "DW_TAG_unspecified_parameters",
+        0x3b => "DW_TAG_unspecified_type",
         0x39 => "DW_TAG_namespace",
         0x1e => "DW_TAG_module",
         0x3a => "DW_TAG_imported_module",
@@ -1068,6 +1539,16 @@ pub fn attribute_encoding_name(value: u64) -> Option<&'static str> {
     })
 }
 
+/// Parses a `DW_VIRTUALITY_*` name.
+pub fn parse_virtuality(name: &str) -> Option<u64> {
+    Some(match name {
+        "DW_VIRTUALITY_none" => 0,
+        "DW_VIRTUALITY_virtual" => 1,
+        "DW_VIRTUALITY_pure_virtual" => 2,
+        _ => return None,
+    })
+}
+
 /// Parses a `DW_CC_*` name.
 pub fn parse_calling_convention(name: &str) -> Option<u64> {
     Some(match name {
@@ -1076,6 +1557,28 @@ pub fn parse_calling_convention(name: &str) -> Option<u64> {
         "DW_CC_nocall" => 0x03,
         "DW_CC_pass_by_reference" => 0x04,
         "DW_CC_pass_by_value" => 0x05,
+        "DW_CC_GNU_renesas_sh" => 0x40,
+        "DW_CC_GNU_borland_fastcall_i386" => 0x41,
+        "DW_CC_BORLAND_safecall" => 0xb0,
+        "DW_CC_BORLAND_stdcall" => 0xb1,
+        "DW_CC_BORLAND_pascal" => 0xb2,
+        "DW_CC_BORLAND_msfastcall" => 0xb3,
+        "DW_CC_BORLAND_msreturn" => 0xb4,
+        "DW_CC_BORLAND_thiscall" => 0xb5,
+        "DW_CC_BORLAND_fastcall" => 0xb6,
+        "DW_CC_LLVM_vectorcall" => 0xc0,
+        "DW_CC_LLVM_Win64" => 0xc1,
+        "DW_CC_LLVM_X86_64SysV" => 0xc2,
+        "DW_CC_LLVM_AAPCS" => 0xc3,
+        "DW_CC_LLVM_AAPCS_VFP" => 0xc4,
+        "DW_CC_LLVM_IntelOclBicc" => 0xc5,
+        "DW_CC_LLVM_SpirFunction" => 0xc6,
+        "DW_CC_LLVM_DeviceKernel" => 0xc7,
+        "DW_CC_LLVM_Swift" => 0xc8,
+        "DW_CC_LLVM_PreserveMost" => 0xc9,
+        "DW_CC_LLVM_PreserveAll" => 0xca,
+        "DW_CC_LLVM_X86RegCall" => 0xcb,
+        "DW_CC_LLVM_M68kRTD" => 0xcc,
         _ => return None,
     })
 }
@@ -1088,11 +1591,49 @@ pub fn calling_convention_name(value: u64) -> Option<&'static str> {
         0x03 => "DW_CC_nocall",
         0x04 => "DW_CC_pass_by_reference",
         0x05 => "DW_CC_pass_by_value",
+        0x40 => "DW_CC_GNU_renesas_sh",
+        0x41 => "DW_CC_GNU_borland_fastcall_i386",
+        0xb0 => "DW_CC_BORLAND_safecall",
+        0xb1 => "DW_CC_BORLAND_stdcall",
+        0xb2 => "DW_CC_BORLAND_pascal",
+        0xb3 => "DW_CC_BORLAND_msfastcall",
+        0xb4 => "DW_CC_BORLAND_msreturn",
+        0xb5 => "DW_CC_BORLAND_thiscall",
+        0xb6 => "DW_CC_BORLAND_fastcall",
+        0xc0 => "DW_CC_LLVM_vectorcall",
+        0xc1 => "DW_CC_LLVM_Win64",
+        0xc2 => "DW_CC_LLVM_X86_64SysV",
+        0xc3 => "DW_CC_LLVM_AAPCS",
+        0xc4 => "DW_CC_LLVM_AAPCS_VFP",
+        0xc5 => "DW_CC_LLVM_IntelOclBicc",
+        0xc6 => "DW_CC_LLVM_SpirFunction",
+        0xc7 => "DW_CC_LLVM_DeviceKernel",
+        0xc8 => "DW_CC_LLVM_Swift",
+        0xc9 => "DW_CC_LLVM_PreserveMost",
+        0xca => "DW_CC_LLVM_PreserveAll",
+        0xcb => "DW_CC_LLVM_X86RegCall",
+        0xcc => "DW_CC_LLVM_M68kRTD",
         _ => return None,
     })
 }
 
 /// Parses a `DICompileUnit::DebugEmissionKind` name.
+pub fn parse_enum_kind(name: &str) -> Option<u64> {
+    Some(match name {
+        "DW_APPLE_ENUM_KIND_Closed" => 0,
+        "DW_APPLE_ENUM_KIND_Open" => 1,
+        _ => return None,
+    })
+}
+
+pub fn enum_kind_name(value: u64) -> Option<&'static str> {
+    Some(match value {
+        0 => "DW_APPLE_ENUM_KIND_Closed",
+        1 => "DW_APPLE_ENUM_KIND_Open",
+        _ => return None,
+    })
+}
+
 pub fn parse_emission_kind(name: &str) -> Option<u64> {
     Some(match name {
         "NoDebug" => 0,
@@ -1120,6 +1661,7 @@ pub fn parse_name_table_kind(name: &str) -> Option<u64> {
         "Default" => 0,
         "GNU" => 1,
         "None" => 2,
+        "Apple" => 3,
         _ => return None,
     })
 }
@@ -1130,6 +1672,7 @@ pub fn name_table_kind_name(value: u64) -> Option<&'static str> {
         0 => "Default",
         1 => "GNU",
         2 => "None",
+        3 => "Apple",
         _ => return None,
     })
 }
@@ -1251,16 +1794,31 @@ pub fn di_flag_name(bit: u64) -> Option<&'static str> {
     })
 }
 
+/// Number of expression elements consumed by an opcode, including the opcode.
+pub fn expression_op_size(op: u64) -> usize {
+    if (0x70..=0x8f).contains(&op) {
+        return 2;
+    }
+    match op {
+        0x1001 | 0x1000 | 0x1006 | 0x1007 | 0x92 => 3,
+        0x10 | 0x11 | 0x55 | 0x23 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
+        _ => 1,
+    }
+}
+
 /// Parses a `DW_OP_*` expression opcode.
 pub fn parse_expression_op(name: &str) -> Option<u64> {
     Some(match name {
         "DW_OP_deref" => 0x06,
+        "DW_OP_constu" => 0x10,
         "DW_OP_plus" => 0x22,
         "DW_OP_plus_uconst" => 0x23,
         "DW_OP_dup" => 0x12,
         "DW_OP_drop" => 0x13,
         "DW_OP_over" => 0x14,
         "DW_OP_swap" => 0x16,
+        "DW_OP_rot" => 0x17,
+        "DW_OP_xderef" => 0x18,
         "DW_OP_LLVM_fragment" => 0x1000,
         "DW_OP_LLVM_convert" => 0x1001,
         "DW_OP_LLVM_tag_offset" => 0x1002,
@@ -1269,6 +1827,7 @@ pub fn parse_expression_op(name: &str) -> Option<u64> {
         "DW_OP_LLVM_arg" => 0x1005,
         "DW_OP_LLVM_extract_bits_sext" => 0x1006,
         "DW_OP_LLVM_extract_bits_zext" => 0x1007,
+        "DW_OP_stack_value" => 0x9f,
         _ => return None,
     })
 }
@@ -1277,12 +1836,15 @@ pub fn parse_expression_op(name: &str) -> Option<u64> {
 pub fn expression_op_name(value: u64) -> Option<&'static str> {
     Some(match value {
         0x06 => "DW_OP_deref",
+        0x10 => "DW_OP_constu",
         0x22 => "DW_OP_plus",
         0x23 => "DW_OP_plus_uconst",
         0x12 => "DW_OP_dup",
         0x13 => "DW_OP_drop",
         0x14 => "DW_OP_over",
         0x16 => "DW_OP_swap",
+        0x17 => "DW_OP_rot",
+        0x18 => "DW_OP_xderef",
         0x1000 => "DW_OP_LLVM_fragment",
         0x1001 => "DW_OP_LLVM_convert",
         0x1002 => "DW_OP_LLVM_tag_offset",
@@ -1291,6 +1853,7 @@ pub fn expression_op_name(value: u64) -> Option<&'static str> {
         0x1005 => "DW_OP_LLVM_arg",
         0x1006 => "DW_OP_LLVM_extract_bits_sext",
         0x1007 => "DW_OP_LLVM_extract_bits_zext",
+        0x9f => "DW_OP_stack_value",
         _ => return None,
     })
 }

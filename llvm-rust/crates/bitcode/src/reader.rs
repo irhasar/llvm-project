@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use llvm_rust_ir::debug::{DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use llvm_rust_ir::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
@@ -44,9 +44,12 @@ const METADATA_NAME: u64 = 4;
 const METADATA_DISTINCT_NODE: u64 = 5;
 const METADATA_LOCATION: u64 = 7;
 const METADATA_NAMED_NODE: u64 = 10;
+const METADATA_GENERIC_DEBUG: u64 = 12;
 const METADATA_SUBRANGE: u64 = 13;
 const METADATA_DERIVED_TYPE: u64 = 17;
+const METADATA_OBJC_PROPERTY: u64 = 30;
 const METADATA_NAMESPACE: u64 = 24;
+const METADATA_MODULE: u64 = 32;
 const METADATA_TEMPLATE_TYPE: u64 = 25;
 const METADATA_TEMPLATE_VALUE: u64 = 26;
 const METADATA_MACRO: u64 = 33;
@@ -67,6 +70,7 @@ const METADATA_LOCAL_VAR: u64 = 28;
 const METADATA_EXPRESSION: u64 = 29;
 const METADATA_ARG_LIST: u64 = 46;
 const METADATA_LABEL: u64 = 40;
+const METADATA_COMMON_BLOCK: u64 = 44;
 const METADATA_ASSIGN_ID: u64 = 47;
 const METADATA_ATTACHMENT: u64 = 11;
 const METADATA_KIND: u64 = 6;
@@ -145,6 +149,7 @@ const CST_CE_INSERTELT: u64 = 15;
 const CST_CE_SHUFFLEVEC: u64 = 16;
 const CST_CE_SHUFVEC_EX: u64 = 19;
 const CST_PTRAUTH: u64 = 33;
+const CST_PTRAUTH2: u64 = 34;
 const CST_CE_GEP_WITH_INRANGE: u64 = 31;
 const CST_CE_GEP: u64 = 32;
 const CST_POISON: u64 = 26;
@@ -310,6 +315,8 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     reader.resolve_personalities()?;
     reader.resolve_globals()?;
     reader.resolve_block_addresses()?;
+    reader.module.drop_invalid_debug_info();
+    reader.module.assign_numeric_type_names();
     reader.module.assign_unnamed_slots();
     Ok(reader.module)
 }
@@ -532,6 +539,7 @@ impl Reader {
 
     fn read_types(&mut self, block: &Block) -> Result<()> {
         let mut pending_name: Option<String> = None;
+        let mut unnamed_struct = 0usize;
         for record in block.records() {
             match record.code {
                 1 => {}
@@ -572,9 +580,11 @@ impl Reader {
                     self.types.push(id);
                 }
                 TYPE_STRUCT_NAMED => {
-                    let name = pending_name
-                        .take()
-                        .unwrap_or_else(|| format!("__unnamed_type_{}", self.types.len()));
+                    let name = pending_name.take().unwrap_or_else(|| {
+                        let name = format!("__unnamed_type_{unnamed_struct}");
+                        unnamed_struct += 1;
+                        name
+                    });
                     let id = self.module.types.named(&name);
                     self.types.push(id);
                     let packed = record.operands.first().copied().unwrap_or(0) != 0;
@@ -742,6 +752,22 @@ impl Reader {
             record.operands.get(16).copied().unwrap_or(0),
             record.operands.get(17).copied().unwrap_or(0),
         )?;
+        let attr_id = record.operands.get(14).copied().unwrap_or(0);
+        let attr_group = if attr_id == 0 {
+            None
+        } else {
+            let attrs = self
+                .attribute_list(attr_id)?
+                .iter()
+                .find(|(index, _)| *index == u32::MAX)
+                .map(|(_, attrs)| Arc::clone(attrs))
+                .unwrap_or_default();
+            if attrs.is_empty() {
+                None
+            } else {
+                Some(self.attribute_group(&attrs)?)
+            }
+        };
         let sanitizer = record.operands.get(18).copied().unwrap_or(0);
         if sanitizer & !u64::from(GLOBAL_SANITIZE_ALL) != 0 {
             return Err(Error::bitcode(format!(
@@ -774,6 +800,7 @@ impl Reader {
             sanitize_memtag: sanitizer & 4 != 0,
             sanitize_address_dyninit: sanitizer & 8 != 0,
             comdat,
+            attr_group,
             metadata: None,
         });
         if unnamed {
@@ -860,6 +887,7 @@ impl Reader {
             sanitize_memtag: false,
             sanitize_address_dyninit: false,
             comdat: None,
+            attr_group: None,
             metadata: None,
         });
         if unnamed {
@@ -1424,8 +1452,8 @@ impl Reader {
         } else {
             (64, 2, 1)
         };
-        if bit_width == 0 || bit_width > 128 {
-            return Err(Error::bitcode("DIEnumerator width is not in 1..=128"));
+        if bit_width == 0 || bit_width > 192 {
+            return Err(Error::bitcode("DIEnumerator width is not in 1..=192"));
         }
         let declared_words = if is_big_int {
             usize::try_from(bit_width.div_ceil(64))
@@ -1442,31 +1470,28 @@ impl Reader {
         } else {
             1
         };
-        if word_count > declared_words || word_count > 2 {
+        if word_count > declared_words || word_count > 3 {
             return Err(Error::bitcode("invalid DIEnumerator record"));
         }
-        let mut decoded = 0u128;
+        let mut limbs = [0u64; 3];
         for (index, word) in record.operands[value_index..value_index + word_count]
             .iter()
             .enumerate()
         {
-            decoded |= (decode_signed(*word) as u64 as u128) << (index * 64);
+            limbs[index] = decode_signed(*word) as u64;
         }
-        let value = if bit_width >= 128 {
-            decoded
-        } else {
-            let mask = (1u128 << bit_width) - 1;
-            let mut value = decoded & mask;
-            if !is_unsigned && value & (1u128 << (bit_width - 1)) != 0 {
-                value |= !mask;
-            }
-            value
-        };
+        let (value, value_high) = debug::mask_wide(
+            u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
+            limbs[2],
+            bit_width,
+            !is_unsigned,
+        );
         let name = self.debug_metadata_opt(record.operands[name_index])?;
         self.push_debug(
             distinct,
             DebugKind::Enumerator {
                 value,
+                value_high,
                 bit_width,
                 is_unsigned,
                 name,
@@ -1527,6 +1552,11 @@ impl Reader {
         let allocated = self.debug_metadata_opt(opt(19))?;
         let rank = self.debug_metadata_opt(opt(20))?;
         let annotations = self.debug_metadata_opt(opt(21))?;
+        let num_extra_inhabitants = opt(22) as u32;
+        let specification = self.debug_metadata_opt(opt(23))?;
+        let enum_kind =
+            (operands.len() > 24 && operands[24] != u64::from(u32::MAX)).then(|| opt(24) as u32);
+        let bit_stride = self.debug_metadata_opt(opt(25))?;
         self.push_debug(
             distinct,
             DebugKind::CompositeType {
@@ -1551,6 +1581,10 @@ impl Reader {
                 allocated,
                 rank,
                 annotations,
+                specification,
+                num_extra_inhabitants,
+                enum_kind,
+                bit_stride,
             },
         )
     }
@@ -1965,6 +1999,109 @@ impl Reader {
         self.push_debug(record.operands[0] != 0, DebugKind::AssignId)
     }
 
+    fn read_debug_common_block(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() != 6 {
+            return Err(Error::bitcode("invalid DICommonBlock record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let scope = self.debug_metadata_opt(record.operands[1])?;
+        let declaration = self.debug_metadata_opt(record.operands[2])?;
+        let name = self.debug_metadata_opt(record.operands[3])?;
+        let file = self.debug_metadata_opt(record.operands[4])?;
+        let line = Self::debug_u32(record.operands[5]);
+        self.push_debug(
+            distinct,
+            DebugKind::CommonBlock {
+                scope,
+                declaration,
+                name,
+                file,
+                line,
+            },
+        )
+    }
+
+    fn read_debug_module(&mut self, record: &Record) -> Result<()> {
+        if !(8..=9).contains(&record.operands.len()) {
+            return Err(Error::bitcode("invalid DIModule record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let file = self.debug_metadata_opt(record.operands[1])?;
+        let scope = self.debug_metadata_opt(record.operands[2])?;
+        let name = self.debug_metadata_opt(record.operands[3])?;
+        let config_macros = self.debug_metadata_opt(record.operands[4])?;
+        let include_path = self.debug_metadata_opt(record.operands[5])?;
+        let apinotes = self.debug_metadata_opt(record.operands[6])?;
+        let line = Self::debug_u32(record.operands[7]);
+        let is_decl = record.operands.get(8).is_some_and(|value| *value != 0);
+        self.push_debug(
+            distinct,
+            DebugKind::Module {
+                file,
+                scope,
+                name,
+                config_macros,
+                include_path,
+                apinotes,
+                line,
+                is_decl,
+            },
+        )
+    }
+
+    fn read_debug_objc_property(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() != 8 {
+            return Err(Error::bitcode("invalid DIObjCProperty record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let name = self.debug_metadata_opt(record.operands[1])?;
+        let file = self.debug_metadata_opt(record.operands[2])?;
+        let line = Self::debug_u32(record.operands[3]);
+        let setter = self.debug_metadata_opt(record.operands[4])?;
+        let getter = self.debug_metadata_opt(record.operands[5])?;
+        let attributes = Self::debug_u32(record.operands[6]);
+        let ty = self.debug_metadata_opt(record.operands[7])?;
+        self.push_debug(
+            distinct,
+            DebugKind::ObjCProperty {
+                name,
+                file,
+                line,
+                setter,
+                getter,
+                attributes,
+                ty,
+            },
+        )
+    }
+
+    fn read_debug_generic(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 3 {
+            return Err(Error::bitcode("invalid GenericDINode record"));
+        }
+        let distinct = record.operands[0] & 1 != 0;
+        let tag = Self::debug_u32(record.operands[1]);
+        let header = if record.operands.len() > 3 {
+            self.debug_metadata_opt(record.operands[3])?
+        } else {
+            None
+        };
+        let mut operands = Vec::with_capacity(record.operands.len().saturating_sub(4));
+        for value in record.operands.iter().skip(4) {
+            if let Some(id) = self.debug_metadata_opt(*value)? {
+                operands.push(id);
+            }
+        }
+        self.push_debug(
+            distinct,
+            DebugKind::Generic {
+                tag,
+                header,
+                operands,
+            },
+        )
+    }
+
     fn read_metadata_block(
         &mut self,
         block: &Block,
@@ -2094,6 +2231,10 @@ impl Reader {
                 METADATA_ARG_LIST => self.read_debug_arg_list(record)?,
                 METADATA_LABEL => self.read_debug_label(record)?,
                 METADATA_ASSIGN_ID => self.read_debug_assign_id(record)?,
+                METADATA_COMMON_BLOCK => self.read_debug_common_block(record)?,
+                METADATA_MODULE => self.read_debug_module(record)?,
+                METADATA_OBJC_PROPERTY => self.read_debug_objc_property(record)?,
+                METADATA_GENERIC_DEBUG => self.read_debug_generic(record)?,
                 METADATA_GLOBAL_DECL_ATTACHMENT => self.read_global_decl_attachment(record)?,
                 METADATA_INDEX_OFFSET | METADATA_INDEX => {}
                 6 => {}
@@ -2402,6 +2543,7 @@ impl Reader {
                 | CST_CE_SHUFFLEVEC
                 | CST_CE_SHUFVEC_EX
                 | CST_PTRAUTH
+                | CST_PTRAUTH2
                 | CST_DSO_LOCAL_EQUIVALENT
                 | CST_NO_CFI_VALUE
                 | CST_CE_GEP_WITH_INRANGE
@@ -2485,6 +2627,11 @@ impl Reader {
             CST_NULL => match self.module.types.get(ty) {
                 Type::Int(_) | Type::Byte(_) => ConstKind::Int(0),
                 Type::Float(_) => ConstKind::Float(0),
+                Type::Vector { elem, .. }
+                    if matches!(self.module.types.get(*elem), Type::Pointer(_)) =>
+                {
+                    ConstKind::Null
+                }
                 Type::Array { .. }
                 | Type::Struct { .. }
                 | Type::Vector { .. }
@@ -2580,7 +2727,16 @@ impl Reader {
                 ConstKind::Int(value)
             }
             CST_FLOAT => {
-                let kind = match self.module.types.get(ty) {
+                let scalar_ty = match self.module.types.get(ty) {
+                    Type::Float(_) => ty,
+                    Type::Vector { elem, .. }
+                        if matches!(self.module.types.get(*elem), Type::Float(_)) =>
+                    {
+                        *elem
+                    }
+                    _ => return Err(Error::bitcode("float constant without a float type")),
+                };
+                let kind = match self.module.types.get(scalar_ty) {
                     Type::Float(kind) => *kind,
                     _ => return Err(Error::bitcode("float constant without a float type")),
                 };
@@ -2743,7 +2899,7 @@ impl Reader {
                     mask: Operand::constant(self.module.constant(mask).ty, mask),
                 })
             }
-            CST_PTRAUTH => {
+            CST_PTRAUTH | CST_PTRAUTH2 => {
                 let mut operands = Vec::new();
                 for operand in &record.operands {
                     let id = self.resolve_const_in(*operand as u32, locals, local_base)?;
@@ -2785,6 +2941,8 @@ impl Reader {
                     });
                     index += 2;
                 }
+                self.module
+                    .normalize_gep_indices(source_ty, ty, &mut operands);
                 let mut operands = operands.into_iter();
                 let ptr = operands
                     .next()
@@ -2837,6 +2995,8 @@ impl Reader {
                     });
                     index += 2;
                 }
+                self.module
+                    .normalize_gep_indices(source_ty, ty, &mut operands);
                 let mut operands = operands.into_iter();
                 let ptr = operands
                     .next()
@@ -5062,6 +5222,7 @@ fn cast_from_code(code: u32) -> Result<CastOp> {
         10 => CastOp::IntToPtr,
         11 => CastOp::BitCast,
         12 => CastOp::AddrSpaceCast,
+        13 => CastOp::PtrToAddr,
         _ => return Err(Error::bitcode(format!("unknown cast operator {code}"))),
     })
 }
@@ -5343,6 +5504,7 @@ fn decode_cast_op(code: u64) -> Option<CastOp> {
         10 => CastOp::IntToPtr,
         11 => CastOp::BitCast,
         12 => CastOp::AddrSpaceCast,
+        13 => CastOp::PtrToAddr,
         _ => return None,
     })
 }
