@@ -121,7 +121,7 @@ pub fn parse_module_with_release<'a>(
                 UseListTarget::Block(order.block?)
             } else {
                 match order.key? {
-                    UseKey::Local(id) => UseListTarget::Local(id),
+                    UseKey::Local { local, .. } => UseListTarget::Local(local),
                     UseKey::Const(id) => UseListTarget::Const(id),
                     UseKey::Global(id) => UseListTarget::Global(id),
                     UseKey::Function(id) => UseListTarget::Function(id),
@@ -5894,7 +5894,7 @@ pub(crate) fn append_deref_expression(elements: &mut Vec<u64>) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum UseKey {
-    Local(LocalId),
+    Local { function: FuncId, local: LocalId },
     Const(ConstId),
     Global(GlobalId),
     Function(FuncId),
@@ -6253,7 +6253,10 @@ impl<'a> Parser<'a> {
 
     fn operand_use_key(&self, operand: Operand) -> Option<UseKey> {
         match operand.kind() {
-            OperandKind::Local(id) => Some(UseKey::Local(id)),
+            OperandKind::Local(id) => self.current_function.map(|function| UseKey::Local {
+                function,
+                local: id,
+            }),
             OperandKind::Const(id) => self.constant_use_key(id),
             OperandKind::Global(id) => Some(UseKey::Global(id)),
             OperandKind::Function(id) => Some(UseKey::Function(id)),
@@ -6285,7 +6288,7 @@ impl<'a> Parser<'a> {
             };
             self.record_uses = previous;
             let (key, actual_ty) = result?;
-            if actual_ty != ty && matches!(key, Some(UseKey::Local(_))) {
+            if actual_ty != ty && matches!(key, Some(UseKey::Local { .. })) {
                 return Err(self.error(format!(
                     "uselistorder type '{}' does not match the value type '{}'",
                     self.module.types.display(ty),
@@ -10096,15 +10099,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn record_operand_use(&mut self, operand: Operand) {
+    fn record_operand_use(&mut self, operand: Operand) -> Result<()> {
         let key = match operand.kind() {
-            OperandKind::Local(id) => UseKey::Local(id),
-            OperandKind::Const(_) => return,
+            OperandKind::Local(id) => {
+                let Some(function) = self.current_function else {
+                    return Err(self.error("invalid use of function-local name"));
+                };
+                UseKey::Local {
+                    function,
+                    local: id,
+                }
+            }
+            OperandKind::Const(_) => return Ok(()),
             OperandKind::Global(id) => UseKey::Global(id),
             OperandKind::Function(id) => UseKey::Function(id),
-            OperandKind::Metadata(_) => return,
+            OperandKind::Metadata(_) => return Ok(()),
         };
         self.record_use(key);
+        Ok(())
     }
 
     fn parse_constant_inner(&mut self, ty: TypeId) -> Result<ConstId> {
@@ -11136,7 +11148,7 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         let operand = self.parse_value_inner(function, ty)?;
-        self.record_operand_use(operand);
+        self.record_operand_use(operand)?;
         Ok(operand)
     }
 
@@ -11196,7 +11208,7 @@ impl<'a> Parser<'a> {
                 local_ty
             };
             let operand = Operand::local(local_ty, local);
-            self.record_operand_use(operand);
+            self.record_operand_use(operand)?;
             return Ok(operand);
         }
         self.parse_value(function, ty)
@@ -11219,7 +11231,7 @@ impl<'a> Parser<'a> {
                 function.set_local_name_is_slot(local, true);
             }
             let operand = Operand::local(function.local_type(local), local);
-            self.record_operand_use(operand);
+            self.record_operand_use(operand)?;
             return Ok(operand);
         }
         self.parse_value(function, ty)
@@ -11504,7 +11516,7 @@ impl<'a> Parser<'a> {
                 .types
                 .pointer_in(self.module.functions[id].addrspace);
             let operand = Operand::function(ty, id);
-            self.record_operand_use(operand);
+            self.record_operand_use(operand)?;
             Ok((ty, operand))
         } else if let Some(id) = self.module.global_named(symbol) {
             let ty = self
@@ -11512,7 +11524,7 @@ impl<'a> Parser<'a> {
                 .types
                 .pointer_in(self.module.globals[id].addrspace);
             let operand = Operand::global(ty, id);
-            self.record_operand_use(operand);
+            self.record_operand_use(operand)?;
             Ok((ty, operand))
         } else {
             let id = self.module.function_or_insert(symbol);
@@ -11520,7 +11532,7 @@ impl<'a> Parser<'a> {
             let addrspace = expected_addrspace.unwrap_or_else(|| self.program_address_space());
             let ty = self.module.types.pointer_in(addrspace);
             let operand = Operand::function(ty, id);
-            self.record_operand_use(operand);
+            self.record_operand_use(operand)?;
             Ok((ty, operand))
         }
     }
