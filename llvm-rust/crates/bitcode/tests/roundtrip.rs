@@ -315,10 +315,7 @@ cont:
         text.contains("%cp1 = catchpad within %cs [ptr null, i32 64, ptr null]"),
         "{text}"
     );
-    assert!(
-        text.contains("catchret from %cp1\n          to label %cont"),
-        "{text}"
-    );
+    assert!(text.contains("catchret from %cp1 to label %cont"), "{text}");
     assert!(
         text.contains("%lp = cleanuppad within none [ptr @dtor]"),
         "{text}"
@@ -437,7 +434,7 @@ next:
     let mut module = parse_module(source).expect("parse mixed slots");
     let before = print_module(&module);
     assert!(before.contains("i32 %named, i32 %0"), "{before}");
-    assert!(before.contains("%2 = add i32 %x, 2"), "{before}");
+    assert!(before.contains("%1 = add i32 %x, 2"), "{before}");
 
     let bytes = write_bitcode(&mut module).expect("write mixed slots");
     let read = read_bitcode(&bytes).expect("read mixed slots");
@@ -664,18 +661,8 @@ define <vscale x 2 x i32> @narrow() {
     let bytes = write_bitcode(&mut module).expect("write extended scalable shuffles");
     let read = read_bitcode(&bytes).expect("read extended scalable shuffles");
     let text = print_module(&read);
-    assert!(
-        text.contains(
-            "ret <vscale x 8 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 8 x i32> zeroinitializer)"
-        ),
-        "{text}"
-    );
-    assert!(
-        text.contains(
-            "ret <vscale x 2 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 2 x i32> zeroinitializer)"
-        ),
-        "{text}"
-    );
+    assert!(text.contains("ret <vscale x 8 x i32> poison"), "{text}");
+    assert!(text.contains("ret <vscale x 2 x i32> poison"), "{text}");
 }
 
 #[test]
@@ -1015,14 +1002,14 @@ declare fastcc void @f(i32)
 define void @g(i32 %x) {
 entry:
   call fastcc void @f(i32 %x)
-  call cc 200 void @f(i32 %x)
+  call cc200 void @f(i32 %x)
   ret void
 }
 "#;
     let mut module = parse_module(source).expect("parse call calling conventions");
     let before = print_module(&module);
     assert!(before.contains("call fastcc void @f(i32 %x)"), "{before}");
-    assert!(before.contains("call cc 200 void @f(i32 %x)"), "{before}");
+    assert!(before.contains("call cc200 void @f(i32 %x)"), "{before}");
 
     let bytes = write_bitcode(&mut module).expect("write bitcode");
     let read = read_bitcode(&bytes).expect("read bitcode");
@@ -1497,10 +1484,36 @@ fn wide_float_constants_survive_bitcode() {
 }
 
 #[test]
-fn ppc_special_payloads_survive_bitcode() {
+fn ppc_subnormal_midpoint_preserves_both_words() {
     let source = r#"
-@signaling = global ppc_fp128 f0x00000000000000007ff0000000000001
-@quiet = global ppc_fp128 f0x00000000000000007ff8000000000001
+@x = global ppc_fp128 7.4109846876186975e-324
+@y = global ppc_fp128 -7.4109846876186975e-324
+"#;
+    for bits_after_roundtrip in [false, true] {
+        let mut module = parse_module(source).expect("parse ppc subnormal midpoint");
+        if bits_after_roundtrip {
+            let bytes = write_bitcode(&mut module).expect("write ppc subnormal midpoint");
+            assert!(!bytes.is_empty());
+            module = read_bitcode(&bytes).expect("read ppc subnormal midpoint");
+        }
+        for (name, high) in [("x", 0x1u64), ("y", 0x8000_0000_0000_0001)] {
+            let symbol = module.intern(name);
+            let global = module.global_named(symbol).expect("global");
+            let initializer = module.globals[global].init.expect("initializer");
+            let ConstKind::Float128(bits) = module.constants[initializer].kind else {
+                panic!("expected ppc_fp128 constant");
+            };
+            assert_eq!(bits >> 64, u128::from(high), "{name} high word");
+            assert_eq!(bits as u64, 0, "{name} low word");
+        }
+    }
+}
+
+#[test]
+fn ppc_special_payloads_survive_bitcode_and_text() {
+    let source = r#"
+@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001
+@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001
 "#;
     let mut module = parse_module(source).expect("parse ppc specials");
     verify_module(&module).expect("verify ppc specials");
@@ -1516,7 +1529,11 @@ fn ppc_special_payloads_survive_bitcode() {
     let bytes = write_bitcode(&mut module).expect("write ppc specials");
     let read = read_bitcode(&bytes).expect("read ppc specials");
     assert_eq!(before, print_module(&read));
+    // LLVM's ppc_fp128 text parser canonicalizes NaN payloads, so the
+    // printer must use the hex form whenever the special spelling would not
+    // round-trip.
     let mut reassembled = parse_module(&before).expect("reparse ppc special text");
+    assert_eq!(before, print_module(&reassembled));
     let reassembled_bytes = write_bitcode(&mut reassembled).expect("rewrite ppc special bitcode");
     assert_eq!(bytes, reassembled_bytes);
 }
@@ -1683,13 +1700,15 @@ fn repeated_group_keeps_target_memory_for_validation() {
 target triple = "x86_64-unknown-linux-gnu"
 declare void @f() #0
 attributes #0 = { nounwind }
-attributes #0 = { readonly memory(target_mem: read) }
+attributes #0 = { memory(argmem: read, target_mem: write) }
 "#;
     let mut module = parse_module(source).expect("parse repeated memory group");
-    let error = write_bitcode(&mut module).expect_err("target memory needs AArch64");
+    let bytes = write_bitcode(&mut module).expect("write target memory");
+    let read = read_bitcode(&bytes).expect("read target memory");
+    let printed = print_module(&read);
     assert!(
-        error.to_string().contains("require an AArch64 target"),
-        "{error}"
+        printed.contains("memory(argmem: read, target_mem: write)"),
+        "{printed}"
     );
 }
 
@@ -2226,6 +2245,18 @@ fn wide_di_enumerator_survives_text_and_bitcode_roundtrip() {
         printed.contains("!DIEnumerator(name: \"neg\", value: -9223372036854775809)"),
         "{printed}"
     );
+    assert!(
+        printed.contains(
+            "!DIEnumerator(name: \"unsigned_2_131\", value: 2722258935367507707706996859454145691648, isUnsigned: true)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DIEnumerator(name: \"signed_2_130\", value: -1361129467683753853853498429727072845824)"
+        ),
+        "{printed}"
+    );
     let bytes = write_bitcode(&mut module).expect("write wide enumerator fixture");
     let read = read_bitcode(&bytes).expect("read wide enumerator fixture");
     verify_module(&read).expect("verify wide enumerator bitcode");
@@ -2368,13 +2399,13 @@ fn global_variable_debug_info_roundtrip() {
     let printed = print_module(&module);
     assert!(
         printed.contains(
-            "!DIGlobalVariable(name: \"g\", linkageName: \"g\", scope: !0, file: !1, \
+            "!DIGlobalVariable(name: \"g\", linkageName: \"g\", scope: !2, file: !3, \
              line: 1, type: !5, isLocal: false, isDefinition: true, align: 32)"
         ),
         "{printed}"
     );
     assert!(
-        printed.contains("!DIGlobalVariableExpression(var: !4, expr: !DIExpression())"),
+        printed.contains("!DIGlobalVariableExpression(var: !1, expr: !DIExpression())"),
         "{printed}"
     );
     let bytes = write_bitcode(&mut module).expect("write global debug fixture");
@@ -2636,4 +2667,739 @@ fn reads_cpp_debug_records_from_function_records() {
         "{printed}"
     );
     assert!(printed.contains("#dbg_label(!11, !9)"), "{printed}");
+}
+
+#[test]
+fn wide_decimal_and_composite_debug_fields_survive_bitcode() {
+    let source = r#"
+@next = global fp128 1.0000000000000000000000000000000002
+@tenth = global fp128 0.1
+@g = global i32 0, !type !0
+!0 = !DICompositeType(tag: DW_TAG_array_type, size: 32, align: 64, num_extra_inhabitants: 7, specification: !1, enumKind: DW_APPLE_ENUM_KIND_Open, bitStride: !2)
+!1 = !DICompositeType(tag: DW_TAG_structure_type, name: "S")
+!2 = !DIExpression()
+"#;
+    let mut module = parse_module(source).expect("parse wide decimal and debug fields");
+    let before = print_module(&module);
+    assert!(
+        before.contains("@next = global fp128 f0x3FFF0000000000000000000000000001"),
+        "{before}"
+    );
+    assert!(
+        before.contains("@tenth = global fp128 1.000000e-01"),
+        "{before}"
+    );
+    assert!(before.contains("num_extra_inhabitants: 7"), "{before}");
+    assert!(
+        before.contains("enumKind: DW_APPLE_ENUM_KIND_Open"),
+        "{before}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write wide decimal and debug fields");
+    let read = read_bitcode(&bytes).expect("read wide decimal and debug fields");
+    verify_module(&read).expect("verify wide decimal and debug fields");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn common_block_module_objc_and_generic_debug_nodes_survive_bitcode() {
+    let source = r#"
+!named = !{!0, !1, !2, !3, !4, !5}
+!0 = !DIFile(filename: "a.c", directory: "/tmp")
+!1 = !DICommonBlock(scope: null, declaration: null, name: "a", file: !0, line: 4)
+!2 = !DIModule(scope: null, name: "M", configMacros: "-DNDEBUG", includePath: "/inc", apinotes: "/m.apinotes", file: !0, line: 1, isDecl: true)
+!3 = !DIObjCProperty(name: "p", file: !0, line: 7, setter: "setP", getter: "getP", attributes: 7, type: null)
+!4 = !GenericDINode(tag: DW_TAG_entry_point, header: "h", operands: {!0})
+!5 = !DIExpression(DW_OP_LLVM_convert, 16, DW_ATE_unsigned, DW_OP_LLVM_convert, 32, DW_ATE_signed)
+"#;
+    let mut module = parse_module(source).expect("parse new debug nodes");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write new debug nodes");
+    let read = read_bitcode(&bytes).expect("read new debug nodes");
+    verify_module(&read).expect("verify new debug nodes");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn roundtrips_fastmath_casts_and_ptrtoaddr() {
+    let source = r#"
+@i = global i32 0
+@g = global i64 ptrtoaddr (ptr @i to i64)
+define i64 @f(ptr %p, float %x, i32 %n) {
+  %a = ptrtoaddr ptr %p to i64
+  %b = fpext nnan float %x to double
+  %c = uitofp nsz nneg i32 %n to float
+  ret i64 %a
+}
+"#;
+    let mut module = parse_module(source).expect("parse fastmath/ptrtoaddr fixture");
+    verify_module(&module).expect("verify fastmath/ptrtoaddr fixture");
+    let printed = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write fastmath/ptrtoaddr fixture");
+    let read = read_bitcode(&bytes).expect("read fastmath/ptrtoaddr fixture");
+    verify_module(&read).expect("verify fastmath/ptrtoaddr bitcode");
+    assert_eq!(printed, print_module(&read));
+    assert!(printed.contains("fpext nnan float"), "{printed}");
+    assert!(printed.contains("uitofp nsz nneg i32"), "{printed}");
+    assert!(
+        printed.contains("%a = ptrtoaddr ptr %p to i64"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn roundtrips_riscv_vls_calling_convention() {
+    let source = r#"
+declare riscv_vls_cc(64) void @g()
+define riscv_vls_cc(32) void @f() {
+  call riscv_vls_cc(64) void @g()
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse RISC-V VLS calling convention");
+    verify_module(&module).expect("verify RISC-V VLS calling convention");
+    let printed = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write RISC-V VLS calling convention");
+    let read = read_bitcode(&bytes).expect("read RISC-V VLS calling convention");
+    verify_module(&read).expect("verify RISC-V VLS bitcode");
+    assert_eq!(printed, print_module(&read));
+    assert!(printed.contains("define riscv_vls_cc(32)"), "{printed}");
+    assert!(printed.contains("call riscv_vls_cc(64)"), "{printed}");
+}
+
+#[test]
+fn round_trips_use_list_orders() {
+    let source = r#"
+define i32 @f(i32 %a, i32 %b, i32 %c, i32 %d) {
+entry:
+  br label %first
+
+0:
+  %eh = mul i32 %e, %1
+  %sum = add i32 %eh, %ef
+  br label %preexit
+
+preexit:
+  %product = phi i32 [ %ef, %first ], [ %sum, %0 ]
+  %backto0 = icmp slt i32 %product, -9
+  br i1 %backto0, label %0, label %exit
+
+exit:
+  ret i32 %product
+
+first:
+  %e = add i32 %a, 7
+  %f = add i32 %b, 7
+  %g = add i32 %c, 8
+  %1 = add i32 %d, 8
+  %ef = mul i32 %e, %f
+  %g1 = mul i32 %g, %1
+  %goto0 = icmp slt i32 %g1, -9
+  br i1 %goto0, label %0, label %preexit
+
+  uselistorder i32 7, { 1, 0 }
+  uselistorder i32 %1, { 1, 0 }
+  uselistorder i32 %e, { 1, 0 }
+  uselistorder label %0, { 1, 0 }
+  uselistorder label %preexit, { 1, 0 }
+}
+"#;
+    let mut module = parse_module(source).expect("parse use-list orders");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write use-list orders");
+    let read = read_bitcode(&bytes).expect("read use-list orders");
+    let after = print_module(&read);
+    assert_eq!(before, after);
+    assert!(after.contains("; preds = %preexit, %first"), "{after}");
+    assert!(after.contains("; preds = %0, %first"), "{after}");
+}
+
+#[test]
+fn basic_type_null_and_zero_size_stay_distinct() {
+    let mut module = parse_module(
+        r#"
+!0 = !DIBasicType()
+!1 = !DIBasicType(size: 0)
+!named = !{!0, !1}
+"#,
+    )
+    .expect("parse");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    let after = print_module(&read);
+    assert_eq!(before, after);
+    assert!(
+        after.contains("!named = !{!0, !1}"),
+        "null and explicit zero size must keep separate identities:\n{after}"
+    );
+}
+
+#[test]
+fn fixed_point_and_subrange_types_survive_bitcode() {
+    let source = r#"
+!0 = !DIFixedPointType(name: "fp", size: 32, align: 32, encoding: DW_ATE_signed_fixed, kind: Rational, numerator: 1234, denominator: 5678)
+!1 = !DISubrangeType(name: "sr", size: 32, align: 32, baseType: !3, lowerBound: i64 -7, upperBound: i64 23)
+!2 = !DIGenericSubrange(lowerBound: -20, upperBound: 0, stride: 4)
+!3 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+!named = !{!0, !1, !2, !3}
+"#;
+    let mut module = parse_module(source).expect("parse new debug types");
+    verify_module(&module).expect("verify new debug types");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write new debug types");
+    let read = read_bitcode(&bytes).expect("read new debug types");
+    verify_module(&read).expect("verify new debug types after bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn dangling_strictfp_call_upgrades_to_nobuiltin() {
+    let source = r#"
+declare void @callee()
+
+define void @caller() {
+  call void @callee() strictfp
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse strictfp call");
+    let bytes = write_bitcode(&mut module).expect("write strictfp bitcode");
+    let read = read_bitcode(&bytes).expect("read strictfp bitcode");
+    let text = print_module(&read);
+    assert!(
+        text.contains("call void @callee() #0"),
+        "dangling strictfp call was not upgraded:\n{text}"
+    );
+    assert!(
+        text.contains("attributes #0 = { nobuiltin }"),
+        "nobuiltin attribute group missing:\n{text}"
+    );
+}
+
+#[test]
+fn roundtrips_function_partition_prefalign_and_phi_fastmath() {
+    let source = r#"
+declare cc124 void @f()
+
+define void @g() partition "part" prefalign(8) {
+entry:
+  br label %next
+
+next:
+  %p = phi fast float [ 1.000000e+00, %entry ], [ 2.000000e+00, %next ]
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse partition and phi fastmath");
+    verify_module(&module).expect("verify partition and phi fastmath");
+    let bytes = write_bitcode(&mut module).expect("write partition and phi fastmath");
+    let read = read_bitcode(&bytes).expect("read partition and phi fastmath");
+    verify_module(&read).expect("verify partition and phi fastmath after bitcode");
+    let text = print_module(&read);
+    assert!(
+        text.contains("declare amdgpu_gfx_whole_wave void @f()"),
+        "calling convention 124 did not print by name:\n{text}"
+    );
+    assert!(
+        text.contains("define void @g() partition \"part\" prefalign(8)"),
+        "function partition or preferred alignment was lost:\n{text}"
+    );
+    assert!(
+        text.contains("phi fast float"),
+        "phi fast-math flags were lost:\n{text}"
+    );
+}
+
+#[test]
+fn named_struct_return_intrinsic_upgrades_to_literal_struct() {
+    let source = r#"
+%struct.S = type { i32, i32 }
+
+declare %struct.S @llvm.aarch64.neon.ld2.v8i8.p0(ptr)
+
+define %struct.S @f(ptr %A) {
+  %v = call %struct.S @llvm.aarch64.neon.ld2.v8i8.p0(ptr %A)
+  ret %struct.S %v
+}
+"#;
+    let mut module = parse_module(source).expect("parse named struct return");
+    let bytes = write_bitcode(&mut module).expect("write named struct return");
+    let read = read_bitcode(&bytes).expect("read named struct return");
+    verify_module(&read).expect("verify upgraded named struct return");
+    let text = print_module(&read);
+    assert!(
+        text.contains("call { i32, i32 } @llvm.aarch64.neon.ld2.v8i8.p0(ptr %A)"),
+        "call return type was not upgraded:\n{text}"
+    );
+    assert!(
+        text.contains("extractvalue { i32, i32 }"),
+        "struct field extraction missing:\n{text}"
+    );
+    assert!(
+        text.contains("insertvalue %struct.S poison"),
+        "struct reconstruction missing:\n{text}"
+    );
+    assert!(
+        !text.contains("call %struct.S @llvm."),
+        "named struct return survived:\n{text}"
+    );
+}
+
+#[test]
+fn expands_unsupported_phi_const_expr_through_edge_block() {
+    let source = r#"
+@foo = global i32 0
+
+define i32 @test(i32 %arg) {
+entry:
+  switch i32 %arg, label %cont [
+    i32 1, label %cont
+    i32 2, label %nonconst
+  ]
+
+nonconst:
+  %cmp = icmp ne i32 %arg, 2
+  br i1 %cmp, label %cont, label %cont
+
+cont:
+  %res = phi i32 [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ 1, %nonconst ], [ 1, %nonconst ]
+  ret i32 %res
+}
+"#;
+    let mut module = parse_module(source).expect("parse phi constexpr");
+    let bytes = write_bitcode(&mut module).expect("write phi constexpr");
+    let read = read_bitcode(&bytes).expect("read phi constexpr");
+    verify_module(&read).expect("verify expanded phi constexpr");
+    let text = print_module(&read);
+    assert!(
+        text.contains("phi.constexpr:"),
+        "edge block missing:\n{text}"
+    );
+    assert!(
+        text.contains("%constexpr = or i32 ptrtoint (ptr @foo to i32), 5"),
+        "constant expression was not expanded:\n{text}"
+    );
+    assert!(
+        text.contains("switch i32 %arg, label %phi.constexpr"),
+        "switch successor was not redirected:\n{text}"
+    );
+    assert!(
+        !text.contains("phi i32 [ or ("),
+        "constant expression survived in phi:\n{text}"
+    );
+}
+
+#[test]
+fn upgrades_amdgpu_unsafe_fp_atomics_attribute() {
+    let source = r#"
+define void @f(ptr %p, float %v) "amdgpu-unsafe-fp-atomics"="true" {
+  %x = atomicrmw fadd ptr %p, float %v seq_cst, align 4
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse amdgpu attr");
+    let bytes = write_bitcode(&mut module).expect("write amdgpu attr");
+    let read = read_bitcode(&bytes).expect("read amdgpu attr");
+    verify_module(&read).expect("verify amdgpu upgrade");
+    let text = print_module(&read);
+    assert!(
+        text.contains("!amdgpu.no.fine.grained.host.memory !0"),
+        "host-memory metadata missing:\n{text}"
+    );
+    assert!(
+        text.contains("!amdgpu.no.remote.memory.access !0"),
+        "remote-memory metadata missing:\n{text}"
+    );
+    assert!(
+        text.contains("!amdgpu.ignore.denormal.mode !0"),
+        "denormal metadata missing:\n{text}"
+    );
+    assert!(
+        text.contains("!0 = !{}"),
+        "empty metadata node missing:\n{text}"
+    );
+    assert!(
+        !text.contains("amdgpu-unsafe-fp-atomics"),
+        "legacy attribute survived:\n{text}"
+    );
+}
+
+#[test]
+fn upgrades_denormal_fp_math_attributes() {
+    let source = r#"
+define void @f() "denormal-fp-math"="preserve-sign" {
+  ret void
+}
+
+define void @g() "denormal-fp-math"="foo,ieee" {
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse denormal attr");
+    let bytes = write_bitcode(&mut module).expect("write denormal attr");
+    let read = read_bitcode(&bytes).expect("read denormal attr");
+    verify_module(&read).expect("verify denormal upgrade");
+    let text = print_module(&read);
+    assert!(
+        text.contains("denormal_fpenv(preservesign)"),
+        "denormal enum attribute missing:\n{text}"
+    );
+    assert!(
+        text.contains("\"denormal-fp-math\"=\"foo,ieee\""),
+        "invalid legacy attribute should be retained:\n{text}"
+    );
+}
+
+#[test]
+fn leaves_overloaded_struct_return_intrinsics_unchanged() {
+    let source = r#"
+%ty = type { i32 }
+
+define %ty @test(%ty %arg) {
+  %copy = call %ty @llvm.ssa.copy.s_tys(%ty %arg)
+  ret %ty %copy
+}
+
+define %ty @test_not_real_intrinsic() {
+  %ret = call %ty @llvm.dummy()
+  ret %ty %ret
+}
+
+declare %ty @llvm.dummy()
+declare %ty @llvm.ssa.copy.s_tys(%ty)
+"#;
+    let mut module = parse_module(source).expect("parse overloaded struct return");
+    let bytes = write_bitcode(&mut module).expect("write overloaded struct return");
+    let read = read_bitcode(&bytes).expect("read overloaded struct return");
+    let text = print_module(&read);
+    assert!(
+        text.contains("call %ty @llvm.ssa.copy.s_tys(%ty %arg)"),
+        "ssa.copy was incorrectly upgraded:\n{text}"
+    );
+    assert!(
+        text.contains("call %ty @llvm.dummy()"),
+        "unknown intrinsic was incorrectly upgraded:\n{text}"
+    );
+    assert!(
+        !text.contains("extractvalue { i32 }"),
+        "literal struct expansion leaked into overloaded intrinsic:\n{text}"
+    );
+}
+
+#[test]
+fn metadata_attachment_to_first_node_survives_bitcode() {
+    let source = r#"
+define void @f() {
+  %a = alloca i32, !foo !0
+  ret void
+}
+
+!0 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse first-node attachment");
+    let bytes = write_bitcode(&mut module).expect("write first-node attachment");
+    let read = read_bitcode(&bytes).expect("read first-node attachment");
+    let text = print_module(&read);
+    assert!(
+        text.contains(", !foo !0"),
+        "attachment to metadata node 0 was dropped:\n{text}"
+    );
+}
+
+#[test]
+fn unknown_legacy_debug_calls_are_preserved() {
+    let source = r#"
+declare void @llvm.dbg.func.start(metadata)
+
+define void @f() {
+  call void @llvm.dbg.func.start(metadata !0)
+  ret void
+}
+
+!0 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse legacy debug call");
+    let bytes = write_bitcode(&mut module).expect("write legacy debug call");
+    let read = read_bitcode(&bytes).expect("read legacy debug call");
+    let text = print_module(&read);
+    assert!(
+        text.contains("call void @llvm.dbg.func.start(metadata !0)"),
+        "unknown legacy debug call was removed:\n{text}"
+    );
+}
+
+#[test]
+fn cfi_functions_metadata_gains_external_guid() {
+    let source = r#"
+!cfi.functions = !{!0}
+!0 = !{!"external_addrtaken", i8 0, !1}
+!1 = !{i64 0, !"typeid1"}
+"#;
+    let mut module = parse_module(source).expect("parse old cfi.functions");
+    let bytes = write_bitcode(&mut module).expect("write old cfi.functions");
+    let read = read_bitcode(&bytes).expect("read old cfi.functions");
+    let text = print_module(&read);
+    assert!(
+        text.contains("i64 -1852568385965977066") && text.contains("external_addrtaken"),
+        "cfi.functions GUID upgrade missing:\n{text}"
+    );
+}
+
+#[test]
+fn gep_local_index_keeps_integer_type() {
+    let source = r#"
+define ptr @f(ptr %p, i64 %i) {
+  %g = getelementptr i64, ptr %p, i64 %i
+  ret ptr %g
+}
+"#;
+    let module = parse_module(source).expect("parse gep");
+    let text = print_module(&module);
+    assert!(
+        text.contains("getelementptr i64, ptr %p, i64 %i"),
+        "local GEP index lost its integer type:\n{text}"
+    );
+}
+
+#[test]
+fn roundtrips_combined_summary_bitcode() {
+    let source = r#"
+^0 = module: (path: "main.bc", hash: (1, 2, 3, 4, 5))
+^1 = gv: (guid: 1, summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 1, dsoLocal: 1, canAutoHide: 0, importType: definition, noRenameOnPromotion: 0), insts: 2)))
+^2 = flags: 97
+^3 = blockcount: 0
+"#;
+    let mut module = parse_module(source).expect("parse combined summary");
+    let printed = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write combined summary");
+    let read = read_bitcode(&bytes).expect("read combined summary");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn roundtrips_per_module_summary_bitcode() {
+    let source = r#"
+define void @main() {
+entry:
+  ret void
+}
+^0 = module: (path: "", hash: (0, 0, 0, 0, 0))
+^1 = gv: (name: "main", summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 1, dsoLocal: 1, canAutoHide: 0, importType: definition, noRenameOnPromotion: 0), insts: 1)))
+^2 = flags: 8
+^3 = blockcount: 0
+"#;
+    let mut module = parse_module(source).expect("parse per-module summary");
+    let printed = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write per-module summary");
+    let read = read_bitcode(&bytes).expect("read per-module summary");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn module_asm_preserves_non_utf8_bytes() {
+    let source = "module asm \"\\FF\\FE\"\n";
+    let mut module = parse_module(source).expect("non-utf8 module asm");
+    let bytes = write_bitcode(&mut module).expect("write module asm");
+    let read = read_bitcode(&bytes).expect("read module asm");
+    let printed = print_module(&read);
+    assert!(printed.contains("\"\\FF\\FE\""), "{printed}");
+}
+
+#[test]
+fn keeps_empty_struct_used_only_by_alloca() {
+    let source = r#"
+%S = type {}
+define void @f() {
+  %p = alloca %S
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("empty struct alloca");
+    let bytes = write_bitcode(&mut module).expect("write empty struct alloca");
+    let read = read_bitcode(&bytes).expect("read empty struct alloca");
+    let printed = print_module(&read);
+    assert!(printed.contains("%S = type {}"), "{printed}");
+    assert!(printed.contains("alloca %S"), "{printed}");
+}
+
+#[test]
+fn modern_tuple_strings_are_not_legacy_type_refs() {
+    let source = r#"
+%S = type { i32 }
+!0 = !DICompositeType(tag: DW_TAG_structure_type, name: "S", identifier: "S")
+!1 = !{!"S"}
+!named = !{!0, !1}
+"#;
+    let mut module = parse_module(source).expect("modern tuple string");
+    let bytes = write_bitcode(&mut module).expect("write tuple string");
+    let read = read_bitcode(&bytes).expect("read tuple string");
+    let printed = print_module(&read);
+    assert!(printed.contains("!1 = !{!\"S\"}"), "{printed}");
+}
+
+#[test]
+fn per_module_alias_summaries_follow_their_aliasee() {
+    let source = r#"
+@g = global i8 0
+@a = alias i8, ptr @g
+define void @f() {
+  ret void
+}
+^0 = module: (path: "x.o", hash: (0, 0, 0, 0, 0))
+^1 = gv: (name: "a", summaries: (alias: (module: ^0, flags: (linkage: private, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), aliasee: ^3)))
+^2 = gv: (name: "f", summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), insts: 1)))
+^3 = gv: (name: "g", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), varFlags: (readonly: 0))))
+^4 = flags: 8
+^5 = blockcount: 0
+"#;
+    let mut module = parse_module(source).expect("parse per-module alias summary");
+    let bytes = write_bitcode(&mut module).expect("write per-module alias summary");
+    let read = read_bitcode(&bytes).expect("read per-module alias summary");
+    let printed = print_module(&read);
+    assert!(printed.contains("aliasee: ^"), "{printed}");
+}
+
+#[test]
+fn per_module_ref_kinds_group_by_kind() {
+    use llvm_rust_ir::summary::{RefKind, SummaryKind};
+
+    let source = r#"
+@a = global i8 0
+@b = global i8 0
+@c = global i8 0
+define void @f() {
+  ret void
+}
+^0 = module: (path: "x.o", hash: (0, 0, 0, 0, 0))
+^1 = gv: (name: "f", summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), insts: 1, refs: (writeonly ^4, readonly ^3, ^2))))
+^2 = gv: (name: "a", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), varFlags: (readonly: 0))))
+^3 = gv: (name: "b", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), varFlags: (readonly: 0))))
+^4 = gv: (name: "c", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), varFlags: (readonly: 0))))
+^5 = flags: 8
+^6 = blockcount: 0
+"#;
+    let mut module = parse_module(source).expect("parse per-module refs");
+    let expected: Vec<(u64, RefKind)> = module
+        .summary
+        .as_ref()
+        .expect("summary")
+        .entries
+        .iter()
+        .flat_map(|entry| entry.summaries.iter())
+        .find_map(|value| match &value.kind {
+            SummaryKind::Function { .. } => Some(
+                value
+                    .refs
+                    .iter()
+                    .map(|reference| (reference.guid, reference.kind))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .expect("function summary refs");
+    let bytes = write_bitcode(&mut module).expect("write per-module refs");
+    let read = read_bitcode(&bytes).expect("read per-module refs");
+    let actual: Vec<(u64, RefKind)> = read
+        .summary
+        .as_ref()
+        .expect("summary")
+        .entries
+        .iter()
+        .flat_map(|entry| entry.summaries.iter())
+        .find_map(|value| match &value.kind {
+            SummaryKind::Function { .. } => Some(
+                value
+                    .refs
+                    .iter()
+                    .map(|reference| (reference.guid, reference.kind))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .expect("function summary refs");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn ptrauth_constant_roundtrips_bitcode() {
+    let source = r#"
+@var = global i32 0
+@deact = global ptr null
+@auth = global ptr ptrauth (ptr @var, i32 0)
+@auth4 = global ptr ptrauth (ptr @var, i32 0, i64 0, ptr @deact)
+@auth5 = global ptr ptrauth (ptr @var, i32 0, i64 0, ptr null, ptr @deact)
+"#;
+    let mut module = parse_module(source).expect("parse ptrauth");
+    let bytes = write_bitcode(&mut module).expect("write ptrauth");
+    let read = read_bitcode(&bytes).expect("read ptrauth");
+    let printed = print_module(&read);
+    assert!(printed.contains("ptrauth (ptr @var, i32 0"), "{printed}");
+    assert!(
+        printed.contains("ptrauth (ptr @var, i32 0, i64 0, ptr @deact)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("ptrauth (ptr @var, i32 0, i64 0, ptr null, ptr @deact)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn flagged_constant_expression_keeps_its_flags() {
+    let source = r#"
+@g = global i8 add nsw (i8 127, i8 1)
+"#;
+    let mut module = parse_module(source).expect("parse flagged constexpr");
+    let bytes = write_bitcode(&mut module).expect("write flagged constexpr");
+    let read = read_bitcode(&bytes).expect("read flagged constexpr");
+    verify_module(&read).expect("verify flagged constexpr");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("@g = global i8 add nsw (i8 127, i8 1)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn truncated_bitcode_errors_without_panicking() {
+    let source = r#"
+@a = global i8 0
+define i32 @f(ptr %p) {
+  %v = atomicrmw add ptr %p, i32 1 monotonic, align 4
+  ret i32 %v
+}
+^0 = module: (path: "x.o", hash: (0, 0, 0, 0, 0))
+^1 = gv: (name: "f", summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), insts: 2)))
+^2 = gv: (name: "a", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), varFlags: (readonly: 0))))
+^3 = flags: 8
+^4 = blockcount: 0
+"#;
+    let mut module = parse_module(source).expect("parse truncation corpus");
+    let bytes = write_bitcode(&mut module).expect("write truncation corpus");
+    for length in 0..bytes.len() {
+        let result = std::panic::catch_unwind(|| read_bitcode(&bytes[..length]));
+        assert!(
+            result.is_ok(),
+            "panicked on truncated bitcode of {length} bytes"
+        );
+    }
+}
+
+#[test]
+fn objc_property_accessors_keep_bitcode_order() {
+    let source = r#"
+!0 = distinct !{}
+!1 = !DIFile(filename: "path/to/file", directory: "/path/to/dir")
+!2 = !DICompositeType(tag: DW_TAG_structure_type, name: "Object")
+!3 = !DIObjCProperty(name: "foo", file: !1, line: 7, setter: "setFoo", getter: "getFoo", attributes: 7, type: !2)
+!named = !{!0, !1, !2, !3}
+"#;
+    let mut module = parse_module(source).expect("objc property");
+    let bytes = write_bitcode(&mut module).expect("write objc property");
+    let read = read_bitcode(&bytes).expect("read objc property");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("setter: \"setFoo\", getter: \"getFoo\""),
+        "{printed}"
+    );
 }

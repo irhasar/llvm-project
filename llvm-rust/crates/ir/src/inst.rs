@@ -124,6 +124,7 @@ pub enum CastOp {
     FPTrunc,
     FPExt,
     PtrToInt,
+    PtrToAddr,
     IntToPtr,
     BitCast,
     AddrSpaceCast,
@@ -143,10 +144,19 @@ impl CastOp {
             Self::FPTrunc => "fptrunc",
             Self::FPExt => "fpext",
             Self::PtrToInt => "ptrtoint",
+            Self::PtrToAddr => "ptrtoaddr",
             Self::IntToPtr => "inttoptr",
             Self::BitCast => "bitcast",
             Self::AddrSpaceCast => "addrspacecast",
         }
+    }
+
+    /// Returns true for casts that carry fast-math flags.
+    pub const fn is_fp_cast(self) -> bool {
+        matches!(
+            self,
+            Self::FPToUI | Self::FPToSI | Self::UIToFP | Self::SIToFP | Self::FPTrunc | Self::FPExt
+        )
     }
 
     /// Parses a mnemonic.
@@ -162,6 +172,7 @@ impl CastOp {
             "fptrunc" => Self::FPTrunc,
             "fpext" => Self::FPExt,
             "ptrtoint" => Self::PtrToInt,
+            "ptrtoaddr" => Self::PtrToAddr,
             "inttoptr" => Self::IntToPtr,
             "bitcast" => Self::BitCast,
             "addrspacecast" => Self::AddrSpaceCast,
@@ -200,6 +211,23 @@ impl IcmpPred {
             Self::Slt => "slt",
             Self::Sle => "sle",
         }
+    }
+
+    /// Decodes a bitcode predicate.
+    pub const fn from_code(code: u64) -> Option<Self> {
+        Some(match code {
+            0 => Self::Eq,
+            1 => Self::Ne,
+            2 => Self::Ugt,
+            3 => Self::Uge,
+            4 => Self::Ult,
+            5 => Self::Ule,
+            6 => Self::Sgt,
+            7 => Self::Sge,
+            8 => Self::Slt,
+            9 => Self::Sle,
+            _ => return None,
+        })
     }
 
     /// Parses a predicate.
@@ -262,6 +290,29 @@ impl FcmpPred {
             Self::Uno => "uno",
             Self::True => "true",
         }
+    }
+
+    /// Decodes a bitcode predicate.
+    pub const fn from_code(code: u64) -> Option<Self> {
+        Some(match code {
+            0 => Self::False,
+            1 => Self::Oeq,
+            2 => Self::Ogt,
+            3 => Self::Oge,
+            4 => Self::Olt,
+            5 => Self::Ole,
+            6 => Self::One,
+            7 => Self::Ord,
+            8 => Self::Ueq,
+            9 => Self::Ugt,
+            10 => Self::Uge,
+            11 => Self::Ult,
+            12 => Self::Ule,
+            13 => Self::Une,
+            14 => Self::Uno,
+            15 => Self::True,
+            _ => return None,
+        })
     }
 
     /// Parses a predicate.
@@ -370,6 +421,43 @@ impl FastMath {
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// Returns the LLVM bitcode encoding of these flags.
+    pub const fn to_bits(self) -> u64 {
+        if self.fast() {
+            return 0xfe;
+        }
+        ((self.0 & Self::NNAN != 0) as u64) << 1
+            | ((self.0 & Self::NINF != 0) as u64) << 2
+            | ((self.0 & Self::NSZ != 0) as u64) << 3
+            | ((self.0 & Self::ARCP != 0) as u64) << 4
+            | ((self.0 & Self::CONTRACT != 0) as u64) << 5
+            | ((self.0 & Self::AFN != 0) as u64) << 6
+            | ((self.0 & Self::REASSOC != 0) as u64) << 7
+    }
+
+    /// Decodes an LLVM bitcode flag word.
+    pub fn from_bits(bits: u64) -> Self {
+        let mut flags = Self::default();
+        if bits & 1 != 0 || bits & 0xfe == 0xfe {
+            flags.set("fast");
+            return flags;
+        }
+        for (bit, name) in [
+            (1, "nnan"),
+            (2, "ninf"),
+            (3, "nsz"),
+            (4, "arcp"),
+            (5, "contract"),
+            (6, "afn"),
+            (7, "reassoc"),
+        ] {
+            if bits & (1 << bit) != 0 {
+                flags.set(name);
+            }
+        }
+        flags
     }
 
     /// Adds one flag by name. Returns false for an unknown name.
@@ -925,6 +1013,7 @@ pub enum InstKind {
         count: Option<Operand>,
         align: Alignment,
         inalloca: bool,
+        swifterror: bool,
         addrspace: u32,
     },
     Load {
@@ -1005,6 +1094,7 @@ pub enum InstKind {
     },
     Phi {
         incoming: Vec<(Operand, BlockId)>,
+        fastmath: FastMath,
     },
     Select {
         cond: Operand,

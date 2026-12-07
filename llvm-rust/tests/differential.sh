@@ -37,6 +37,7 @@ fi
 V2_BIN=${LLVM_V2_BIN:-$PREFERRED_BIN}
 
 CARGO=${CARGO:-cargo}
+BIN_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -44,6 +45,27 @@ trap 'rm -rf "$TMP"' EXIT
 
 normalize() {
     grep -v '^source_filename\|^; ModuleID' "$1"
+}
+
+# C++'s textual ppc_fp128 parser drops NaN payloads. A single text pass can
+# still print the payload-bearing spelling, so canonicalize to a fixed point
+# before comparing reader outputs.
+canonicalize_ll() {
+    local oracle=$1 input=$2 output=$3
+    local current=$input
+    local step="$output.step"
+    local snapshot="$output.snapshot"
+    for _ in 1 2 3 4; do
+        "$oracle/llvm-as" "$current" -o "$output.bc" 2>/dev/null &&
+            "$oracle/llvm-dis" "$output.bc" -o "$step" 2>/dev/null || return 1
+        if cmp -s "$current" "$step"; then
+            cp "$step" "$output"
+            return 0
+        fi
+        cp "$step" "$snapshot"
+        current=$snapshot
+    done
+    cp "$step" "$output"
 }
 
 oracle_accepts_text() {
@@ -94,7 +116,7 @@ run_case() {
             SKIP=$((SKIP + 1))
             return
         fi
-        if ! ./target/debug/llvm-dis-rust "${rust_flags[@]}" "$input" -o "$rust_ll"; then
+        if ! "$BIN_DIR"/llvm-dis-rust "${rust_flags[@]}" "$input" -o "$rust_ll"; then
             note_fail "reader decode: $label $name"
             return
         fi
@@ -104,12 +126,15 @@ run_case() {
         if ! "$oracle/llvm-as" "$rust_ll" -o "$read_bc" 2>/dev/null ||
             ! "$oracle/llvm-dis" "$read_bc" -o "$read_canon" 2>/dev/null; then
             note_fail "reader reassemble: $label $name"
-        elif ! diff -u <(normalize "$cpp_ll") <(normalize "$read_canon") >"$TMP/$name-reader-canon.diff"; then
+        elif ! canonicalize_ll "$oracle" "$cpp_ll" "$TMP/$name-cpp-canon.ll" ||
+            ! canonicalize_ll "$oracle" "$read_canon" "$TMP/$name-read-canon.ll"; then
+            note_fail "reader fixture canonicalize: $label $name"
+        elif ! diff -u <(normalize "$TMP/$name-cpp-canon.ll") <(normalize "$TMP/$name-read-canon.ll") >"$TMP/$name-reader-canon.diff"; then
             echo "FAIL reader fixture canonical: $label $name"
             cat "$TMP/$name-reader-canon.diff"
             FAIL=$((FAIL + 1))
         fi
-        if ! ./target/debug/llvm-as-rust "${rust_flags[@]}" "$rust_ll" -o "$rust_bc"; then
+        if ! "$BIN_DIR"/llvm-as-rust "${rust_flags[@]}" "$rust_ll" -o "$rust_bc"; then
             note_fail "reader rewrite: $label $name"
         else
             if ! "$oracle/llvm-bcanalyzer" "$rust_bc" >/dev/null 2>&1; then
@@ -129,7 +154,7 @@ run_case() {
             SKIP=$((SKIP + 1))
             return
         fi
-        if ! ./target/debug/llvm-as-rust "${rust_flags[@]}" "$input" -o "$rust_bc"; then
+        if ! "$BIN_DIR"/llvm-as-rust "${rust_flags[@]}" "$input" -o "$rust_bc"; then
             note_fail "writer encode: $label $name"
             return
         fi
@@ -144,7 +169,7 @@ run_case() {
         if ! "$oracle/llvm-bcanalyzer" "$rust_bc" >/dev/null 2>&1; then
             note_fail "bcanalyzer writer: $label $name"
         fi
-        if ! ./target/debug/llvm-dis-rust "${rust_flags[@]}" "$cpp_bc" -o "$read_ll"; then
+        if ! "$BIN_DIR"/llvm-dis-rust "${rust_flags[@]}" "$cpp_bc" -o "$read_ll"; then
             note_fail "reader decode: $label $name"
         elif ! "$oracle/llvm-as" "$read_ll" -o "$read_bc" 2>/dev/null ||
             ! "$oracle/llvm-dis" "$read_bc" -o "$read_canon" 2>/dev/null; then
@@ -153,7 +178,10 @@ run_case() {
             if ! "$oracle/llvm-bcanalyzer" "$read_bc" >/dev/null 2>&1; then
                 note_fail "bcanalyzer reader: $label $name"
             fi
-            if ! diff -u <(normalize "$cpp_ll") <(normalize "$read_canon") >"$TMP/$name-reader.diff"; then
+            if ! canonicalize_ll "$oracle" "$cpp_ll" "$TMP/$name-cpp-canon.ll" ||
+                ! canonicalize_ll "$oracle" "$read_canon" "$TMP/$name-read-canon.ll"; then
+                note_fail "reader canonicalize: $label $name"
+            elif ! diff -u <(normalize "$TMP/$name-cpp-canon.ll") <(normalize "$TMP/$name-read-canon.ll") >"$TMP/$name-reader.diff"; then
                 echo "FAIL reader: $label $name"
                 cat "$TMP/$name-reader.diff"
                 FAIL=$((FAIL + 1))

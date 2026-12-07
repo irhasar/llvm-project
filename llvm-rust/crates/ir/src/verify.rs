@@ -1,17 +1,18 @@
 //! Structural verifier for the first Track B IR slice.
 
-use llvm_rust_support::Error;
+use llvm_rust_support::{Error, Symbol};
 
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
+use crate::debug::{DebugKind, DebugNode};
 use crate::function::{Function, LocalId};
 use crate::inst::{
-    AtomicOrdering, AtomicRmwOp, Attribute, CallData, CmpXchgData, InsertValueData, InstKind,
-    Instruction, LandingPadClause, MetadataAttachment,
+    AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
+    InsertValueData, InstKind, Instruction, LandingPadClause, MetadataAttachment,
 };
-use crate::linkage::Linkage;
+use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
-use crate::ty::{Type, TypeId};
+use crate::ty::{Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
 
 /// Verification error type.
@@ -25,11 +26,16 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
         if let Type::Struct {
             name: Some(name), ..
         } = ty
-            && !module.types.is_defined(id)
         {
-            errors.push(Error::verify(format!(
-                "type %{name} is referenced but never defined"
-            )));
+            if !module.types.is_defined(id) {
+                errors.push(Error::verify(format!(
+                    "type %{name} is referenced but never defined"
+                )));
+            } else if type_has_direct_cycle(&module.types, id, &mut Vec::new(), &mut Vec::new()) {
+                errors.push(Error::verify(format!(
+                    "identified structure type '{name}' is recursive"
+                )));
+            }
         }
     }
 
@@ -64,6 +70,28 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
             continue;
         }
+        if global.kind == GlobalKind::Variable
+            && (!is_first_class_type(module, global.ty)
+                || (global.init.is_some() && !module.is_sized_type(global.ty)))
+        {
+            errors.push(Error::verify(format!(
+                "invalid type for global variable @{}",
+                module.name(global.name)
+            )));
+            continue;
+        }
+        verify_symbol_visibility(
+            module,
+            if global.kind.is_alias() {
+                "alias"
+            } else {
+                "global"
+            },
+            global.name,
+            global.linkage,
+            global.visibility,
+            &mut errors,
+        );
         if let Some(comdat) = global.comdat
             && module.comdat_named(comdat).is_none()
         {
@@ -169,6 +197,9 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
     }
 
     for (id, function) in module.functions.iter() {
+        if function.is_placeholder && module.name(function.name).starts_with(".remangle.") {
+            continue;
+        }
         if !module.types.is_valid(function.ty) {
             if module.global_named(function.name).is_some()
                 || module.name(function.name).starts_with("llvm.")
@@ -188,6 +219,14 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
             continue;
         };
+        verify_symbol_visibility(
+            module,
+            "function",
+            function.name,
+            function.linkage,
+            function.visibility,
+            &mut errors,
+        );
         if params.len() != function.param_count() {
             errors.push(Error::verify(format!(
                 "function @{} parameter count does not match its type",
@@ -198,6 +237,12 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                 if function.local_type(index as u32) != *expected {
                     errors.push(Error::verify(format!(
                         "parameter {index} of @{} does not match the function type",
+                        module.name(function.name)
+                    )));
+                }
+                if matches!(module.types.get(*expected), Type::Void | Type::Label) {
+                    errors.push(Error::verify(format!(
+                        "invalid type for function argument in @{}",
                         module.name(function.name)
                     )));
                 }
@@ -213,6 +258,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
         }
         verify_function_attributes(module, function, ret, &params, &mut errors);
+        verify_intrinsic_signature(module, function, ret, &params, &mut errors);
         if function.is_declaration {
             if function.comdat().is_some() {
                 errors.push(Error::verify(format!(
@@ -298,6 +344,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
             Metadata::Debug(node) => {
+                verify_debug_node(module, node, errors);
                 let mut refs = Vec::new();
                 node.push_metadata_refs(&mut refs);
                 for referenced in refs {
@@ -344,7 +391,29 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         }
         for (_, instruction) in function.insts.iter() {
             verify_attachments(module, instruction.metadata(), errors);
+            for attachment in instruction.metadata() {
+                if attachment.kind == "dbg"
+                    && !matches!(
+                        module.metadata(attachment.node),
+                        Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
+                    )
+                {
+                    errors.push(Error::verify(
+                        "invalid !dbg attachment: expected DILocation",
+                    ));
+                }
+            }
             for record in instruction.debug_records() {
+                if let Some(id) = record.debug_loc
+                    && !matches!(
+                        module.metadata(id),
+                        Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
+                    )
+                {
+                    errors.push(Error::verify(
+                        "invalid !dbg metadata for debug record: expected DILocation",
+                    ));
+                }
                 let mut refs = Vec::new();
                 record.push_metadata_refs(&mut refs);
                 for id in refs {
@@ -363,6 +432,678 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
     }
     for (_, global) in module.globals.iter() {
         verify_attachments(module, global.metadata(), errors);
+    }
+}
+
+fn verify_symbol_visibility(
+    module: &Module,
+    kind: &str,
+    name: Symbol,
+    linkage: Linkage,
+    visibility: Visibility,
+    errors: &mut Vec<VerifyError>,
+) {
+    if matches!(linkage, Linkage::Private | Linkage::Internal) && visibility != Visibility::Default
+    {
+        errors.push(Error::verify(format!(
+            "{kind} @{} with local linkage must have default visibility",
+            module.name(name)
+        )));
+    }
+}
+
+fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyError>) {
+    let what = node.tag();
+    match &node.kind {
+        DebugKind::File {
+            filename,
+            directory,
+            ..
+        } => {
+            if filename.is_none() {
+                errors.push(Error::verify(format!(
+                    "{what} is missing required field 'filename'"
+                )));
+            }
+            if directory.is_none() {
+                errors.push(Error::verify(format!(
+                    "{what} is missing required field 'directory'"
+                )));
+            }
+        }
+        DebugKind::CompileUnit {
+            language,
+            file,
+            emission_kind,
+            ..
+        } => {
+            if !node.distinct {
+                errors.push(Error::verify(
+                    "missing 'distinct', required for !DICompileUnit",
+                ));
+            }
+            if file.is_none() {
+                errors.push(Error::verify("'file' cannot be null on !DICompileUnit"));
+            }
+            if language & (1u64 << 63) == 0 && *language > 0xffff {
+                errors.push(Error::verify(
+                    "value for 'language' too large, limit is 65535",
+                ));
+            }
+            if *emission_kind > 3 {
+                errors.push(Error::verify("value for 'emissionKind' too large"));
+            }
+        }
+        DebugKind::Subprogram { ty, sp_flags, .. } => {
+            if ty.is_none() {
+                errors.push(Error::verify("'type' cannot be null on !DISubprogram"));
+            }
+            if *sp_flags & (1 << 3) != 0 && !node.distinct {
+                errors.push(Error::verify(
+                    "missing 'distinct', required for !DISubprogram that is a Definition",
+                ));
+            }
+        }
+        DebugKind::DerivedType { tag, .. } => {
+            if *tag == 0 || *tag > 0xffff {
+                errors.push(Error::verify("invalid or missing 'tag' on !DIDerivedType"));
+            }
+        }
+        DebugKind::CompositeType { tag, .. } => {
+            if *tag == 0 || *tag > 0xffff {
+                errors.push(Error::verify(
+                    "invalid or missing 'tag' on !DICompositeType",
+                ));
+            }
+        }
+        DebugKind::Enumerator { name, .. } => {
+            if name.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'name' on !DIEnumerator",
+                ));
+            }
+        }
+        DebugKind::ImportedEntity { tag, scope, .. } => {
+            if *tag == 0 || *tag > 0xffff {
+                errors.push(Error::verify(
+                    "invalid or missing 'tag' on !DIImportedEntity",
+                ));
+            }
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DIImportedEntity",
+                ));
+            }
+        }
+        DebugKind::LexicalBlock { scope, .. } => {
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DILexicalBlock",
+                ));
+            }
+        }
+        DebugKind::LexicalBlockFile { scope, .. } => {
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DILexicalBlockFile",
+                ));
+            }
+        }
+        DebugKind::LocalVariable { scope, arg, .. } => {
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DILocalVariable",
+                ));
+            }
+            if *arg > 0xffff {
+                errors.push(Error::verify("value for 'arg' too large, limit is 65535"));
+            }
+        }
+        DebugKind::Location { scope, .. } => {
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DILocation",
+                ));
+            }
+        }
+        DebugKind::GlobalVariable { name, .. } => {
+            if let Some(name) = name
+                && matches!(module.metadata(*name), Metadata::String(bytes) if bytes.is_empty())
+            {
+                errors.push(Error::verify("'name' cannot be empty on !DIGlobalVariable"));
+            }
+        }
+        DebugKind::Expression { elements } => {
+            if !valid_di_expression(elements) {
+                errors.push(Error::verify("invalid expression"));
+            }
+        }
+        DebugKind::Generic { tag, .. } if *tag == 0 || *tag > 0xffff => {
+            errors.push(Error::verify("invalid or missing 'tag' on !GenericDINode"));
+        }
+        _ => {}
+    }
+}
+
+fn di_expression_op_size(op: u64) -> usize {
+    match op {
+        0x70..=0x8f => 2,
+        0x1001 | 0x1000 | 0x1006 | 0x1007 | 0x92 => 3,
+        0x10 | 0x11 | 0x23 | 0x94 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
+        _ => 1,
+    }
+}
+
+pub(crate) fn valid_di_expression(elements: &[u64]) -> bool {
+    let mut index = 0usize;
+    while index < elements.len() {
+        let op = elements[index];
+        let size = di_expression_op_size(op);
+        if index + size > elements.len() {
+            return false;
+        }
+        match op {
+            0x50..=0x8f => return true,
+            0x1000 => return index + size == elements.len(),
+            0x9f => {
+                if index + size != elements.len() && elements[index + size] != 0x1000 {
+                    return false;
+                }
+            }
+            0x16 => {
+                if elements.len() == 1 {
+                    return false;
+                }
+            }
+            0x1003 => {
+                let first_op = if elements.len() >= 2 && elements[0] == 0x1005 && elements[1] == 0 {
+                    2
+                } else {
+                    0
+                };
+                if index != first_op || elements[index + 1] != 1 {
+                    return false;
+                }
+            }
+            0x06
+            | 0x10
+            | 0x11
+            | 0x12
+            | 0x14
+            | 0x17
+            | 0x18
+            | 0x19
+            | 0x1a
+            | 0x1b
+            | 0x1c
+            | 0x1d
+            | 0x1e
+            | 0x1f
+            | 0x20
+            | 0x21
+            | 0x22
+            | 0x23
+            | 0x24
+            | 0x25
+            | 0x26
+            | 0x27
+            | 0x29
+            | 0x2a
+            | 0x2b
+            | 0x2c
+            | 0x2d
+            | 0x2e
+            | 0x30..=0x4f
+            | 0x90
+            | 0x92
+            | 0x94
+            | 0x97
+            | 0x1001
+            | 0x1002
+            | 0x1004
+            | 0x1005
+            | 0x1006
+            | 0x1007 => {}
+            _ => return false,
+        }
+        index += size;
+    }
+    true
+}
+
+fn is_fp_select_type(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Float(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
+        Type::Array { elem, .. } => is_fp_select_type(module, *elem),
+        _ => false,
+    }
+}
+
+fn is_fp_scalar_or_vector(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Float(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
+        _ => false,
+    }
+}
+
+fn type_has_direct_cycle(
+    types: &TypeTable,
+    ty: TypeId,
+    active: &mut Vec<TypeId>,
+    done: &mut Vec<TypeId>,
+) -> bool {
+    if done.contains(&ty) {
+        return false;
+    }
+    if active.contains(&ty) {
+        return true;
+    }
+    active.push(ty);
+    let cycle = match types.get(ty) {
+        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+            type_has_direct_cycle(types, *elem, active, done)
+        }
+        Type::Struct { fields, .. } => fields
+            .iter()
+            .any(|field| type_has_direct_cycle(types, *field, active, done)),
+        _ => false,
+    };
+    active.pop();
+    if !cycle {
+        done.push(ty);
+    }
+    cycle
+}
+
+fn intrinsic_base_is(name: &str, base: &str) -> bool {
+    name == base
+        || name
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn is_int_or_int_vector(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Int(_) | Type::Byte(_) => true,
+        Type::Vector { elem, .. } => module.types.get(*elem).int_bits().is_some(),
+        _ => false,
+    }
+}
+
+fn verify_intrinsic_signature(
+    module: &Module,
+    function: &Function,
+    ret: TypeId,
+    params: &[TypeId],
+    errors: &mut Vec<VerifyError>,
+) {
+    let name = module.name(function.name);
+    if !name.starts_with("llvm.") {
+        return;
+    }
+    let unary_math = [
+        "llvm.ceil",
+        "llvm.floor",
+        "llvm.trunc",
+        "llvm.round",
+        "llvm.roundeven",
+        "llvm.nearbyint",
+        "llvm.rint",
+        "llvm.sqrt",
+        "llvm.fabs",
+        "llvm.sin",
+        "llvm.cos",
+        "llvm.exp",
+        "llvm.exp2",
+        "llvm.log",
+        "llvm.log2",
+        "llvm.log10",
+    ];
+    if ["llvm.memset", "llvm.memcpy", "llvm.memmove"]
+        .iter()
+        .any(|base| intrinsic_base_is(name, base))
+    {
+        if params.len() != 4 {
+            errors.push(Error::verify(format!(
+                "intrinsic has incorrect number of args. Expected 4, but got {}",
+                params.len()
+            )));
+        }
+        return;
+    }
+    if unary_math.iter().any(|base| intrinsic_base_is(name, base)) {
+        if params.len() != 1 {
+            errors.push(Error::verify(format!(
+                "intrinsic has incorrect number of args. Expected 1, but got {}",
+                params.len()
+            )));
+        } else if ret != params[0] || !is_fp_scalar_or_vector(module, ret) {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} must take and return the same floating-point type"
+            )));
+        }
+        return;
+    }
+    if ["llvm.umax", "llvm.umin", "llvm.smax", "llvm.smin"]
+        .iter()
+        .any(|base| intrinsic_base_is(name, base))
+    {
+        if params.len() != 2 {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} expects two arguments"
+            )));
+        } else if ret != params[0] || params[0] != params[1] || !is_int_or_int_vector(module, ret) {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} must use the same integer type for its return and arguments"
+            )));
+        }
+        return;
+    }
+    if name.starts_with("llvm.vector.reduce.fadd") {
+        let valid = params.len() == 2
+            && ret == params[0]
+            && matches!(module.types.get(params[1]), Type::Vector { elem, .. } if *elem == ret)
+            && is_fp_scalar_or_vector(module, ret);
+        if !valid {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} must take a scalar accumulator and a matching vector"
+            )));
+        }
+        return;
+    }
+    if name.starts_with("llvm.vector.deinterleave3") {
+        let Type::Struct { fields, .. } = module.types.get(ret) else {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} must return a struct of three vectors"
+            )));
+            return;
+        };
+        let Some((input_elem, input_len, input_scalable)) = (params.len() == 1)
+            .then(|| {
+                if let Type::Vector {
+                    elem,
+                    len,
+                    scalable,
+                } = module.types.get(params[0])
+                {
+                    Some((*elem, *len, *scalable))
+                } else {
+                    None
+                }
+            })
+            .flatten()
+        else {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} must take one vector argument"
+            )));
+            return;
+        };
+        if fields.len() != 3 || input_len % 3 != 0 {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} requires three output vectors and an input vector length divisible by 3"
+            )));
+            return;
+        }
+        let expected_len = input_len / 3;
+        let valid = fields.iter().all(|field| {
+            matches!(
+                module.types.get(*field),
+                Type::Vector {
+                    elem,
+                    len,
+                    scalable,
+                } if *elem == input_elem && *len == expected_len && *scalable == input_scalable
+            )
+        });
+        if !valid {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} output vectors must each be one third of the input vector"
+            )));
+        }
+    }
+}
+
+fn is_first_class_type(module: &Module, ty: TypeId) -> bool {
+    matches!(
+        module.types.get(ty),
+        Type::Int(_)
+            | Type::Byte(_)
+            | Type::Float(_)
+            | Type::Pointer(_)
+            | Type::Array { .. }
+            | Type::Vector { .. }
+            | Type::Struct { .. }
+            | Type::X86Mmx
+            | Type::Target { .. }
+    )
+}
+
+fn scalar_shape(module: &Module, ty: TypeId) -> Option<(TypeId, Option<u32>)> {
+    if !module.types.is_valid(ty) {
+        return None;
+    }
+    match module.types.get(ty) {
+        Type::Vector { elem, len, .. } => Some((*elem, Some(*len))),
+        _ => Some((ty, None)),
+    }
+}
+
+fn verify_cast(
+    module: &Module,
+    from: TypeId,
+    to: TypeId,
+    op: CastOp,
+    errors: &mut Vec<VerifyError>,
+) {
+    let Some((from_scalar, from_len)) = scalar_shape(module, from) else {
+        errors.push(Error::verify("cast source type is invalid"));
+        return;
+    };
+    let Some((to_scalar, to_len)) = scalar_shape(module, to) else {
+        errors.push(Error::verify("cast target type is invalid"));
+        return;
+    };
+    if from_len != to_len && op != CastOp::BitCast {
+        errors.push(Error::verify(format!(
+            "invalid cast opcode for cast from '{}' to '{}'",
+            module.types.display(from),
+            module.types.display(to)
+        )));
+        return;
+    }
+    let from_ty = module.types.get(from_scalar);
+    let to_ty = module.types.get(to_scalar);
+    let from_bits = module.type_bit_width(from_scalar);
+    let to_bits = module.type_bit_width(to_scalar);
+    let valid = match op {
+        CastOp::Trunc => {
+            from_ty.is_integer()
+                && to_ty.is_integer()
+                && from_bits.zip(to_bits).is_some_and(|(a, b)| a > b)
+        }
+        CastOp::ZExt | CastOp::SExt => {
+            from_ty.is_integer()
+                && to_ty.is_integer()
+                && from_bits.zip(to_bits).is_some_and(|(a, b)| a < b)
+        }
+        CastOp::FPTrunc => {
+            matches!(from_ty, Type::Float(_))
+                && matches!(to_ty, Type::Float(_))
+                && from_bits.zip(to_bits).is_some_and(|(a, b)| a > b)
+        }
+        CastOp::FPExt => {
+            matches!(from_ty, Type::Float(_))
+                && matches!(to_ty, Type::Float(_))
+                && from_bits.zip(to_bits).is_some_and(|(a, b)| a < b)
+        }
+        CastOp::FPToUI | CastOp::FPToSI => matches!(from_ty, Type::Float(_)) && to_ty.is_integer(),
+        CastOp::UIToFP | CastOp::SIToFP => from_ty.is_integer() && matches!(to_ty, Type::Float(_)),
+        CastOp::PtrToInt | CastOp::PtrToAddr => {
+            matches!(from_ty, Type::Pointer(_)) && to_ty.is_integer()
+        }
+        CastOp::IntToPtr => from_ty.is_integer() && matches!(to_ty, Type::Pointer(_)),
+        CastOp::BitCast => {
+            let first_class = |ty: &Type| {
+                matches!(
+                    ty,
+                    Type::Int(_)
+                        | Type::Byte(_)
+                        | Type::Float(_)
+                        | Type::Pointer(_)
+                        | Type::Vector { .. }
+                        | Type::X86Mmx
+                )
+            };
+            first_class(from_ty)
+                && first_class(to_ty)
+                && module
+                    .type_bit_width(from)
+                    .zip(module.type_bit_width(to))
+                    .is_some_and(|(a, b)| a == b)
+        }
+        CastOp::AddrSpaceCast => {
+            matches!(
+                (&from_ty, &to_ty),
+                (Type::Pointer(a), Type::Pointer(b)) if a != b
+            )
+        }
+    };
+    if !valid {
+        errors.push(Error::verify(format!(
+            "invalid cast opcode for cast from '{}' to '{}'",
+            module.types.display(from),
+            module.types.display(to)
+        )));
+    }
+}
+
+fn gep_struct_index(module: &Module, operand: &Operand, vector: bool) -> Option<u128> {
+    let OperandKind::Const(id) = operand.kind() else {
+        return None;
+    };
+    match &module.constant(id).kind {
+        ConstKind::Int(value) if !vector => Some(*value),
+        ConstKind::ZeroInitializer if vector => Some(0),
+        ConstKind::Aggregate(values) if vector => {
+            let mut result = None;
+            for value in values {
+                let ConstKind::Int(value) = module.constant(*value).kind else {
+                    return None;
+                };
+                if result.is_some_and(|result| result != value) {
+                    return None;
+                }
+                result = Some(value);
+            }
+            result
+        }
+        _ => None,
+    }
+}
+
+fn verify_gep(
+    module: &Module,
+    result_ty: Option<TypeId>,
+    source_ty: TypeId,
+    ptr_ty: TypeId,
+    indices: &[GepIndex],
+    errors: &mut Vec<VerifyError>,
+) {
+    if !module.types.is_valid(source_ty) {
+        errors.push(Error::verify("getelementptr source type is invalid"));
+        return;
+    }
+    if !module.types.is_valid(ptr_ty) {
+        errors.push(Error::verify("getelementptr pointer type is invalid"));
+        return;
+    }
+    let base_len = match module.types.get(ptr_ty) {
+        Type::Pointer(_) => None,
+        Type::Vector { elem, len, .. } if matches!(module.types.get(*elem), Type::Pointer(_)) => {
+            Some(*len)
+        }
+        _ => {
+            errors.push(Error::verify("getelementptr base is not a pointer"));
+            return;
+        }
+    };
+    let mut vector_len = base_len;
+    let mut current = source_ty;
+    for (position, index) in indices.iter().enumerate() {
+        if !module.types.is_valid(index.ty) {
+            errors.push(Error::verify("getelementptr index type is invalid"));
+            return;
+        }
+        let (index_scalar, index_len) = match module.types.get(index.ty) {
+            Type::Vector { elem, len, .. } => (*elem, Some(*len)),
+            _ => (index.ty, None),
+        };
+        if !module.types.get(index_scalar).is_integer() {
+            errors.push(Error::verify("getelementptr index is not an integer"));
+            return;
+        }
+        if let Some(len) = index_len {
+            if vector_len.is_some_and(|expected| expected != len) {
+                errors.push(Error::verify(
+                    "getelementptr vector index has a wrong number of elements",
+                ));
+                return;
+            }
+            vector_len = Some(len);
+        }
+        if position == 0 {
+            continue;
+        }
+        match module.types.get(current) {
+            Type::Array { elem, .. } => current = *elem,
+            Type::Vector { elem, .. } => current = *elem,
+            Type::Struct { fields, .. } => {
+                if module.types.get(index_scalar).int_bits() != Some(32)
+                    || matches!(
+                        module.types.get(index.ty),
+                        Type::Vector { scalable: true, .. }
+                    )
+                {
+                    errors.push(Error::verify("invalid getelementptr indices"));
+                    return;
+                }
+                let Some(value) = gep_struct_index(module, &index.value, index_len.is_some())
+                else {
+                    errors.push(Error::verify(
+                        "getelementptr struct index is not a constant integer",
+                    ));
+                    return;
+                };
+                let Some(field) = usize::try_from(value)
+                    .ok()
+                    .and_then(|value| fields.get(value))
+                else {
+                    errors.push(Error::verify("invalid getelementptr indices"));
+                    return;
+                };
+                current = *field;
+            }
+            _ => {
+                errors.push(Error::verify("invalid getelementptr indices"));
+                return;
+            }
+        }
+    }
+    if let Some(result_ty) = result_ty {
+        let valid = match module.types.get(result_ty) {
+            Type::Pointer(_) => vector_len.is_none(),
+            Type::Vector { elem, len, .. } => {
+                matches!(module.types.get(*elem), Type::Pointer(_)) && vector_len == Some(*len)
+            }
+            _ => false,
+        };
+        if !valid {
+            errors.push(Error::verify(
+                "getelementptr result is not a pointer of the right shape",
+            ));
+        }
     }
 }
 
@@ -386,6 +1127,7 @@ fn verify_attachments(
 #[derive(Clone, Copy)]
 enum AttrSlot {
     Function,
+    Call,
     Return,
     Param,
 }
@@ -434,20 +1176,117 @@ fn verify_function_attributes(
     }
 }
 
+fn verify_call_argument_count(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return;
+    };
+    let Some(function) = module.functions.try_get(id) else {
+        return;
+    };
+    if !module.types.is_valid(function.ty) {
+        return;
+    }
+    let name = module.name(function.name);
+    if !name.starts_with("llvm.") {
+        return;
+    }
+    let Some((_, params, varargs)) = module.function_type(id) else {
+        return;
+    };
+    if !varargs && params.len() != data.args.len() {
+        let auto_upgrades_missing_flag = ["llvm.ctlz", "llvm.cttz"]
+            .iter()
+            .any(|base| intrinsic_base_is(name, base))
+            && params.len() == data.args.len() + 1;
+        if !auto_upgrades_missing_flag {
+            errors.push(Error::verify(format!(
+                "call to @{} has the wrong number of arguments",
+                name
+            )));
+        }
+    }
+}
+
+fn verify_register_intrinsic_signature(
+    module: &Module,
+    data: &CallData,
+    errors: &mut Vec<VerifyError>,
+) {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return;
+    };
+    let Some(function) = module.functions.try_get(id) else {
+        return;
+    };
+    let name = module.name(function.name);
+    if ![
+        "llvm.read_register",
+        "llvm.write_register",
+        "llvm.read_volatile_register",
+        "llvm.write_volatile_register",
+    ]
+    .iter()
+    .any(|base| intrinsic_base_is(name, base))
+    {
+        return;
+    }
+    let Some((ret, params, _)) = module.function_type(id) else {
+        return;
+    };
+    if data.ret_ty != ret || data.args.len() != params.len() {
+        errors.push(Error::verify(
+            "Intrinsic called with incompatible signature",
+        ));
+        return;
+    }
+    if data
+        .args
+        .iter()
+        .zip(params)
+        .any(|(arg, param)| arg.ty != param)
+    {
+        errors.push(Error::verify(
+            "Intrinsic called with incompatible signature",
+        ));
+    }
+}
+
+fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return;
+    };
+    let Some(function) = module.functions.try_get(id) else {
+        return;
+    };
+    let name = module.name(function.name);
+    let alignment_index =
+        if name.starts_with("llvm.masked.store") || name.starts_with("llvm.masked.scatter") {
+            2
+        } else if name.starts_with("llvm.masked.load") || name.starts_with("llvm.masked.gather") {
+            1
+        } else {
+            return;
+        };
+    let Some(arg) = data.args.get(alignment_index) else {
+        return;
+    };
+    let Some(value) = signed_constant_value(module, *arg) else {
+        return;
+    };
+    if value <= 0 || !(value as u128).is_power_of_two() {
+        errors.push(Error::verify(
+            "invalid alignment argument for masked memory intrinsic",
+        ));
+    }
+}
+
 fn verify_call_attributes(
     module: &Module,
     data: &CallData,
     context: &str,
     errors: &mut Vec<VerifyError>,
 ) {
-    verify_attribute_slot(
-        module,
-        &data.attrs,
-        AttrSlot::Function,
-        None,
-        context,
-        errors,
-    );
+    verify_attribute_slot(module, &data.attrs, AttrSlot::Call, None, context, errors);
     verify_attribute_slot(
         module,
         &data.ret_attrs,
@@ -469,6 +1308,71 @@ fn verify_call_attributes(
             errors,
         );
     }
+    verify_immarg_ranges(module, data, context, errors);
+}
+
+fn verify_immarg_ranges(
+    module: &Module,
+    data: &CallData,
+    context: &str,
+    errors: &mut Vec<VerifyError>,
+) {
+    let OperandKind::Function(callee) = data.callee.kind() else {
+        return;
+    };
+    let function = &module.functions[callee];
+    for (index, arg) in data.args.iter().enumerate() {
+        let mut texts = Vec::new();
+        collect_effective_attribute_texts(module, function.param_attrs(index), 0, &mut texts);
+        if !texts.iter().any(|text| text == "immarg") {
+            continue;
+        }
+        let Some((_, lower, upper)) = texts.iter().find_map(|text| range_attribute_bounds(text))
+        else {
+            continue;
+        };
+        let Some(value) = signed_constant_value(module, *arg) else {
+            continue;
+        };
+        if value < lower || value >= upper {
+            errors.push(Error::verify(format!(
+                "immarg value {value} for arg {index} out of range [{lower},{upper}) in {context}"
+            )));
+        }
+    }
+}
+
+fn signed_constant_value(module: &Module, operand: Operand) -> Option<i128> {
+    let OperandKind::Const(id) = operand.kind() else {
+        return None;
+    };
+    let ConstKind::Int(value) = module.constant(id).kind else {
+        return None;
+    };
+    let bits = module.types.get(operand.ty).int_bits()?;
+    if bits == 0 || bits > 128 {
+        return None;
+    }
+    if bits == 128 {
+        return Some(value as i128);
+    }
+    let sign = 1u128 << (bits - 1);
+    if value & sign == 0 {
+        Some(value as i128)
+    } else {
+        Some((value | !((1u128 << bits) - 1)) as i128)
+    }
+}
+
+fn range_attribute_bounds(text: &str) -> Option<(u32, i128, i128)> {
+    let inner = text.trim().strip_prefix("range(i")?.strip_suffix(')')?;
+    let (bitwidth, bounds) = inner.split_once(' ')?;
+    let (lower, upper) = bounds.split_once(',')?;
+    Some((
+        bitwidth.parse().ok()?,
+        lower.trim().parse().ok()?,
+        upper.trim().parse().ok()?,
+    ))
 }
 
 fn verify_attribute_slot(
@@ -481,10 +1385,49 @@ fn verify_attribute_slot(
 ) {
     let mut texts = Vec::new();
     collect_effective_attribute_texts(module, attrs, 0, &mut texts);
+    let immarg_incompatible = texts.iter().any(|text| text == "immarg")
+        && texts.iter().any(|text| {
+            let name = text.split(['(', ' ', '=']).next().unwrap_or("");
+            name != "immarg" && name != "range"
+        });
     for text in texts {
         let name = text.split(['(', ' ', '=']).next().unwrap_or("");
         let parameter = matches!(slot, AttrSlot::Param);
+        let function_slot = matches!(slot, AttrSlot::Function | AttrSlot::Call);
         match name {
+            "builtin" => {
+                if matches!(slot, AttrSlot::Function) {
+                    errors.push(Error::verify(format!(
+                        "Attribute 'builtin' can only be applied to a callsite in {context}"
+                    )));
+                } else if !function_slot {
+                    errors.push(Error::verify(format!(
+                        "'builtin' does not apply to this attribute position in {context}"
+                    )));
+                }
+            }
+            "safestack" | "mustprogress" if !matches!(slot, AttrSlot::Function) => {
+                errors.push(Error::verify(format!(
+                    "'{name}' is only valid on functions in {context}"
+                )));
+            }
+            "align" if matches!(slot, AttrSlot::Call) => {
+                errors.push(Error::verify(format!(
+                    "'align' does not apply to calls in {context}"
+                )));
+            }
+            "immarg" => {
+                if !parameter {
+                    errors.push(Error::verify(format!(
+                        "'immarg' is only valid on parameters in {context}"
+                    )));
+                }
+                if immarg_incompatible {
+                    errors.push(Error::verify(format!(
+                        "'immarg' is incompatible with other attributes except 'range' in {context}"
+                    )));
+                }
+            }
             "writable" if !parameter => errors.push(Error::verify(format!(
                 "'writable' is only valid on parameters in {context}"
             ))),
@@ -522,7 +1465,7 @@ fn verify_attribute_slot(
                 }
             }
             "range" => {
-                if matches!(slot, AttrSlot::Function) {
+                if function_slot {
                     errors.push(Error::verify(format!(
                         "'range' is only valid on parameters and returns in {context}"
                     )));
@@ -995,7 +1938,7 @@ fn verify_instruction(
                 Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
                 _ => false,
             };
-            if op.is_float() != value_is_float {
+            if *op != AtomicRmwOp::Xchg && op.is_float() != value_is_float {
                 errors.push(Error::verify(
                     "atomicrmw operation does not match the value type",
                 ));
@@ -1070,13 +2013,11 @@ fn verify_instruction(
             indices,
             ..
         } => {
-            if *source_ty as usize >= module.types.len() {
-                errors.push(Error::verify("getelementptr source type is out of range"));
-            }
             check_operand(module, function, *ptr, errors, "getelementptr pointer");
             for index in indices {
                 check_operand(module, function, index.value, errors, "getelementptr index");
             }
+            verify_gep(module, result_ty, *source_ty, ptr.ty, indices, errors);
         }
         InstKind::Call { data, .. } => {
             let CallData {
@@ -1110,18 +2051,9 @@ fn verify_instruction(
                     );
                 }
             }
-            if let OperandKind::Function(id) = callee.kind()
-                && let Some(function_ref) = module.functions.try_get(id)
-                && module.types.is_valid(function_ref.ty)
-                && let Some((_, params, varargs)) = module.function_type(id)
-                && !varargs
-                && params.len() != args.len()
-            {
-                errors.push(Error::verify(format!(
-                    "call to @{} has the wrong number of arguments",
-                    module.name(function_ref.name)
-                )));
-            }
+            verify_call_argument_count(module, data, errors);
+            verify_register_intrinsic_signature(module, data, errors);
+            verify_masked_memory_alignment(module, data, errors);
         }
         InstKind::CallBr {
             data,
@@ -1183,11 +2115,19 @@ fn verify_instruction(
                     errors.push(Error::verify("callbr has a duplicate indirect destination"));
                 }
             }
+            let supported_intrinsic = match callee.kind() {
+                OperandKind::Function(id) => module
+                    .functions
+                    .try_get(id)
+                    .is_some_and(|function| module.name(function.name) == "llvm.amdgcn.kill"),
+                _ => false,
+            };
             match callee.kind() {
                 OperandKind::Const(id)
                     if module.constants.try_get(id).is_some_and(|constant| {
                         matches!(constant.kind, ConstKind::InlineAsm { .. })
                     }) => {}
+                _ if supported_intrinsic => {}
                 _ => errors.push(Error::verify("callbr callee is not inline asm")),
             }
             for arg in args {
@@ -1213,11 +2153,10 @@ fn verify_instruction(
                     ));
                     continue;
                 }
-                match function.blocks.try_get(*block) {
-                    Some(_) if indirect_dests.contains(block) => {}
-                    _ => errors.push(Error::verify(
-                        "callbr label argument does not match an indirect destination",
-                    )),
+                if function.blocks.try_get(*block).is_none() {
+                    errors.push(Error::verify(
+                        "callbr label argument targets an unknown block",
+                    ));
                 }
             }
         }
@@ -1253,6 +2192,7 @@ fn verify_instruction(
             check_block(function, *unwind_dest, errors, "invoke unwind destination");
             if let OperandKind::Function(id) = callee.kind()
                 && let Some(function_ref) = module.functions.try_get(id)
+                && module.name(function_ref.name).starts_with("llvm.")
                 && module.types.is_valid(function_ref.ty)
                 && let Some((_, params, varargs)) = module.function_type(id)
                 && !varargs
@@ -1357,7 +2297,12 @@ fn verify_instruction(
                 );
             }
         }
-        InstKind::Phi { incoming } => {
+        InstKind::Phi { incoming, .. } => {
+            if let Some(ty) = result_ty
+                && !is_first_class_type(module, ty)
+            {
+                errors.push(Error::verify("phi node must have first class type"));
+            }
             let expected = result.map(|local| function.local_type(local));
             for (value, block) in incoming {
                 check_operand(module, function, *value, errors, "phi value");
@@ -1375,7 +2320,7 @@ fn verify_instruction(
             cond,
             on_true,
             on_false,
-            ..
+            fastmath,
         } => {
             check_operand(module, function, *cond, errors, "select condition");
             check_operand(module, function, *on_true, errors, "select value");
@@ -1385,11 +2330,21 @@ fn verify_instruction(
                     "select condition is not i1 or a vector of i1",
                 ));
             }
+            if !fastmath.is_empty() && !result_ty.is_some_and(|ty| is_fp_select_type(module, ty)) {
+                errors.push(Error::verify(
+                    "fast-math-flags specified for select without floating-point scalar or vector return type",
+                ));
+            }
         }
-        InstKind::Cast { value, to, .. } => {
+        InstKind::Cast { op, value, to, .. } => {
             check_operand(module, function, *value, errors, "cast value");
             if *to as usize >= module.types.len() {
                 errors.push(Error::verify("cast target type is out of range"));
+            } else {
+                if result_ty != Some(*to) {
+                    errors.push(Error::verify("cast result type does not match its target"));
+                }
+                verify_cast(module, value.ty, *to, *op, errors);
             }
         }
         InstKind::Ret { value } => match value {
@@ -1707,41 +2662,19 @@ fn verify_const_expr(
                     "getelementptr constant expression does not produce a pointer",
                 ));
             }
-            if !module.types.is_valid(source_ty) {
-                errors.push(Error::verify(
-                    "getelementptr constant expression has an invalid source type",
-                ));
-            }
-            if !module.types.is_valid(ptr.ty) {
-                errors.push(Error::verify(
-                    "getelementptr constant expression base has an invalid type",
-                ));
-            } else if !matches!(module.types.get(ptr.ty), Type::Pointer(_))
-                && !matches!(
-                    module.types.get(ptr.ty),
-                    Type::Vector { elem, .. }
-                        if matches!(module.types.get(*elem), Type::Pointer(_))
-                )
-            {
-                errors.push(Error::verify(
-                    "getelementptr constant expression base is not a pointer",
-                ));
-            }
             check_const_operand(module, ptr, errors, "getelementptr constant base");
             for index in indices {
-                if !module.types.is_valid(index.ty) {
-                    errors.push(Error::verify(
-                        "getelementptr constant expression has an invalid index type",
-                    ));
-                }
                 check_const_operand(module, index.value, errors, "getelementptr constant index");
             }
+            verify_gep(module, Some(result_ty), source_ty, ptr.ty, indices, errors);
         }
-        ConstExpr::Cast { value, .. } => {
+        ConstExpr::Cast { op, value } => {
             if !module.types.is_valid(result_ty) {
                 errors.push(Error::verify(
                     "cast constant expression has an invalid result type",
                 ));
+            } else if module.types.is_valid(value.ty) {
+                verify_cast(module, value.ty, result_ty, *op, errors);
             }
             check_const_operand(module, *value, errors, "cast constant operand");
         }
@@ -1761,6 +2694,27 @@ fn verify_const_expr(
             if !is_global_value {
                 errors.push(Error::verify("no_cfi operand is not a global value"));
             }
+        }
+        ConstExpr::Unary { value, .. } => {
+            check_const_operand(module, *value, errors, "unary constant operand");
+        }
+        ConstExpr::Select {
+            cond,
+            true_value,
+            false_value,
+        } => {
+            check_const_operand(module, *cond, errors, "select condition");
+            check_const_operand(module, *true_value, errors, "select true value");
+            check_const_operand(module, *false_value, errors, "select false value");
+        }
+        ConstExpr::Cmp { lhs, rhs, .. } => {
+            if !module.types.is_valid(result_ty) {
+                errors.push(Error::verify(
+                    "cmp constant expression has an invalid result type",
+                ));
+            }
+            check_const_operand(module, *lhs, errors, "cmp constant operand");
+            check_const_operand(module, *rhs, errors, "cmp constant operand");
         }
         ConstExpr::Binary { lhs, rhs, .. } => {
             if !module.types.is_valid(result_ty) {
@@ -1983,6 +2937,10 @@ fn aliasee_is_definition(module: &Module, id: crate::constant::ConstId, depth: u
             _ => false,
         },
         ConstKind::Expr(ConstExpr::Gep(gep)) => match gep.ptr.kind() {
+            OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
+            _ => false,
+        },
+        ConstKind::Expr(ConstExpr::Binary { lhs, .. }) => match lhs.kind() {
             OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
             _ => false,
         },

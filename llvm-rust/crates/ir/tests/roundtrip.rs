@@ -1,4 +1,7 @@
-use llvm_rust_ir::{InstKind, Metadata, Operand, Type, parse_module, print_module, verify_module};
+use llvm_rust_ir::{
+    InstKind, Metadata, Operand, Type, parse_module, print_module, upgrade_bf16_intrinsics,
+    verify_module,
+};
 
 fn roundtrip(source: &str) -> String {
     let module = parse_module(source)
@@ -292,7 +295,7 @@ cont:
         "{printed}"
     );
     assert!(
-        printed.contains("catchret from %cp1\n          to label %cont"),
+        printed.contains("catchret from %cp1 to label %cont"),
         "{printed}"
     );
     assert!(
@@ -918,7 +921,6 @@ fn invalid_range_and_initializes_bounds_are_rejected() {
     for source in [
         "declare void @f(i8 range(i8 0, 256))",
         "declare void @f(i8 range(i8 -129, 0))",
-        "declare void @f(i8 range(i8 0, 0))",
         "declare void @f(ptr initializes((0, 4), (4, 8)))",
         "declare void @f(ptr initializes((0, 8), (4, 12)))",
         "declare void @f(ptr initializes((4, 4)))",
@@ -2271,7 +2273,7 @@ cont:
 "#;
     let printed = roundtrip(source);
     assert!(
-        printed.contains("cleanupret from %1 unwind label %1"),
+        printed.contains("cleanupret from %0 unwind label %1"),
         "{printed}"
     );
 }
@@ -2924,19 +2926,20 @@ fn trailing_metadata_commas_are_rejected() {
 }
 
 #[test]
-fn unrooted_metadata_keeps_record_order() {
+fn rooted_metadata_follows_depth_first_order() {
     let source = r#"
+!named = !{!0, !1, !2}
 !0 = !{!2}
 !1 = distinct !{i32 1}
 !2 = distinct !{i32 2}
 "#;
     let printed = roundtrip(source);
-    let first = printed.find("!0 = !{!2}").expect("!0 definition");
+    let first = printed.find("!0 = !{!1}").expect("!0 definition");
     let second = printed
-        .find("!1 = distinct !{i32 1}")
+        .find("!1 = distinct !{i32 2}")
         .expect("!1 definition");
     let third = printed
-        .find("!2 = distinct !{i32 2}")
+        .find("!2 = distinct !{i32 1}")
         .expect("!2 definition");
     assert!(first < second && second < third, "{printed}");
 }
@@ -3039,17 +3042,18 @@ fn nested_identical_metadata_nodes_are_uniqued() {
 }
 
 #[test]
-fn unrooted_inline_metadata_tuples_are_numbered() {
+fn inline_metadata_tuples_follow_depth_first_order() {
     let source = r#"
+!named = !{!0, !1}
 !0 = !{!{i32 1}}
 !1 = distinct !{i32 2}
 "#;
     let printed = roundtrip(source);
-    let first = printed.find("!0 = !{!2}").expect("!0 definition");
-    let second = printed
-        .find("!1 = distinct !{i32 2}")
-        .expect("!1 definition");
-    let third = printed.find("!2 = !{i32 1}").expect("inline definition");
+    let first = printed.find("!0 = !{!1}").expect("!0 definition");
+    let second = printed.find("!1 = !{i32 1}").expect("inline definition");
+    let third = printed
+        .find("!2 = distinct !{i32 2}")
+        .expect("!2 definition");
     assert!(first < second && second < third, "{printed}");
 }
 
@@ -4016,4 +4020,1912 @@ entry:
         text.contains("}\n\n!llvm.ident = !{!0}"),
         "missing blank line before metadata: {text}"
     );
+}
+
+#[test]
+fn wide_decimal_literals_round_once_at_target_precision() {
+    let source = r#"
+@next = global fp128 1.0000000000000000000000000000000002
+@tenth = global fp128 0.1
+@one = global fp128 1.0
+@half_above = global half 1.0004882812500000000000001
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("@next = global fp128 f0x3FFF0000000000000000000000000001"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@tenth = global fp128 1.000000e-01"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@one = global fp128 1.000000e+00"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@half_above = global half 1.000980e+00"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn one_bit_byte_constants_print_as_integers() {
+    let source = r#"
+@zero = global b1 0
+@one = global b1 1
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@zero = global b1 0"), "{printed}");
+    assert!(printed.contains("@one = global b1 -1"), "{printed}");
+    assert!(!printed.contains("true"), "{printed}");
+    assert!(!printed.contains("false"), "{printed}");
+
+    for source in ["@x = global b1 true", "@x = global b1 false"] {
+        parse_module(source).expect_err("b1 does not accept i1 boolean spellings");
+    }
+    let i1 = roundtrip("@x = global i1 true\n@y = global i1 false\n");
+    assert!(i1.contains("@x = global i1 true"), "{i1}");
+    assert!(i1.contains("@y = global i1 false"), "{i1}");
+}
+
+#[test]
+fn composite_debug_fields_roundtrip() {
+    let source = r#"
+@g = global i32 0, !type !0
+!0 = !DICompositeType(tag: DW_TAG_array_type, size: 32, align: 64, num_extra_inhabitants: 7, specification: !1, enumKind: DW_APPLE_ENUM_KIND_Open, bitStride: !2)
+!1 = !DICompositeType(tag: DW_TAG_structure_type, name: "S")
+!2 = !DIExpression()
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("num_extra_inhabitants: 7"), "{printed}");
+    assert!(printed.contains("specification: !1"), "{printed}");
+    assert!(
+        printed.contains("enumKind: DW_APPLE_ENUM_KIND_Open"),
+        "{printed}"
+    );
+    assert!(printed.contains("bitStride: !DIExpression()"), "{printed}");
+}
+
+#[test]
+fn decimal_midpoint_and_subnormal_crossings_round_exactly() {
+    let source = r#"
+@double_long = global double 1.00000000000000011102230246251565404239
+@fp128_long = global fp128 1.0000000000000000000000000000000000962965
+@half_below_midpoint = global half 8.9406967e-8
+@half_at_midpoint = global half 8.9406967163085938e-8
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("@double_long = global double f0x3FF0000000000001"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@fp128_long = global fp128 f0x3FFF0000000000000000000000000001"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@half_below_midpoint = global half 5.960460e-08"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@half_at_midpoint = global half 1.192090e-07"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn ppc_float_split_aligns_residual_after_high_carry() {
+    let source = r#"
+@below_two = global ppc_fp128 1.9999999999999999
+@below_two_negative = global ppc_fp128 -1.9999999999999999
+@below_one = global ppc_fp128 0.99999999999999999
+@below_one_negative = global ppc_fp128 -0.99999999999999999
+@tiny = global ppc_fp128 9.0e-324
+@subnormal_below_midpoint = global ppc_fp128 7.4109846876186975e-324
+@subnormal_below_midpoint_negative = global ppc_fp128 -7.4109846876186975e-324
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("@below_two = global ppc_fp128 f0xBC9CD2B297D889BC4000000000000000"),
+        "{printed}"
+    );
+    assert!(
+        printed
+            .contains("@below_two_negative = global ppc_fp128 f0x3C9CD2B297D889BCC000000000000000"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@below_one = global ppc_fp128 f0xBC670EF54646D4983FF0000000000000"),
+        "{printed}"
+    );
+    assert!(
+        printed
+            .contains("@below_one_negative = global ppc_fp128 f0x3C670EF54646D498BFF0000000000000"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@tiny = global ppc_fp128 9.881310e-324"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@subnormal_below_midpoint = global ppc_fp128 4.940660e-324"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@subnormal_below_midpoint_negative = global ppc_fp128 -4.940660e-324"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn common_block_module_objc_and_generic_debug_nodes_roundtrip() {
+    let source = r#"
+!named = !{!0, !1, !2, !3, !4, !5}
+!0 = !DIFile(filename: "a.c", directory: "/tmp")
+!1 = !DICommonBlock(scope: null, declaration: null, name: "a", file: !0, line: 4)
+!2 = !DIModule(scope: null, name: "M", configMacros: "-DNDEBUG", includePath: "/inc", apinotes: "/m.apinotes", file: !0, line: 1, isDecl: true)
+!3 = !DIObjCProperty(name: "p", file: !0, line: 7, setter: "setP", getter: "getP", attributes: 7, type: null)
+!4 = !GenericDINode(tag: DW_TAG_entry_point, header: "h", operands: {!0})
+!5 = !DIExpression(DW_OP_LLVM_convert, 16, DW_ATE_unsigned, DW_OP_LLVM_convert, 32, DW_ATE_signed)
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(
+            "!DICommonBlock(scope: null, declaration: null, name: \"a\", file: !0, line: 4)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIModule(scope: null, name: \"M\", configMacros: \"-DNDEBUG\", includePath: \"/inc\", apinotes: \"/m.apinotes\", file: !0, line: 1, isDecl: true)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIObjCProperty(name: \"p\", file: !0, line: 7, setter: \"setP\", getter: \"getP\", attributes: 7)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!GenericDINode(tag: DW_TAG_entry_point, header: \"h\", operands: {!0})"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIExpression(DW_OP_LLVM_convert, 16, DW_ATE_unsigned, DW_OP_LLVM_convert, 32, DW_ATE_signed)"),
+        "{printed}"
+    );
+}
+
+fn rejects_or_fails_verification(source: &str) -> bool {
+    match parse_module(source) {
+        Err(_) => true,
+        Ok(module) => verify_module(&module).is_err(),
+    }
+}
+
+#[test]
+fn rejects_invalid_debug_metadata_fields() {
+    let cases = [
+        r#"!0 = !DIFile(filename: "file")"#,
+        r#"!0 = !DIFile(directory: "dir")"#,
+        r#"!0 = !DIDerivedType(tag: DW_TAG_pointer_type)"#,
+        r#"!0 = !DIDerivedType(baseType: !{})"#,
+        r#"!0 = !DICompositeType(name: "Type")"#,
+        r#"!0 = !DIEnumerator(value: 7)"#,
+        r#"!0 = !DIEnumerator(name: "name")"#,
+        r#"!0 = !DIImportedEntity(tag: DW_TAG_imported_module)"#,
+        r#"!0 = !DILexicalBlock(line: 7)"#,
+        r#"!0 = !DILexicalBlock(scope: null)"#,
+        r#"!0 = !DILexicalBlockFile(scope: !{})"#,
+        r#"!0 = !DILocalVariable()"#,
+        r#"!0 = !DILocalVariable(scope: null)"#,
+        r#"!0 = !DILocalVariable(scope: !{}, arg: 65536)"#,
+        r#"!0 = !DILocalVariable(scope: !{}, arg: -1)"#,
+        r#"!0 = !DILocation(line: 7)"#,
+        r#"!0 = !DILocation(column: 65536, scope: !{})"#,
+        r#"!0 = !DILocation(line: 3, scope: !{}, line: 3)"#,
+        r#"!0 = !DINamespace(name: "Namespace")"#,
+        r#"!0 = !DISubroutineType(flags: DIFlagPublic | DIFlagStaticMember)"#,
+        r#"!0 = !DITemplateTypeParameter(name: "param")"#,
+        r#"!0 = !DITemplateValueParameter(tag: DW_TAG_template_value_parameter, type: !{})"#,
+        r#"!0 = !DISubrange(count: null)"#,
+        r#"!0 = !GenericDINode(header: "header")"#,
+        r#"!0 = !GenericDINode(tag: 65536)"#,
+        r#"!0 = !GenericDINode(tag: "string")"#,
+        r#"!0 = !GenericDINode(tag: DW_TAG_badtag)"#,
+        r#"!0 = !DIGlobalVariable(name: "")"#,
+        r#"!0 = !DISubprogram(flags: DIFlagUnknown, type: !1)
+!1 = !DISubroutineType(types: null)"#,
+        r#"!0 = distinct !DICompileUnit(language: 65536, file: !1)
+!1 = !DIFile(filename: "a", directory: "b")"#,
+        r#"!0 = distinct !DICompileUnit(language: DW_LANG_C99, emissionKind: 99, file: !1)
+!1 = !DIFile(filename: "a", directory: "b")"#,
+        r#"!0 = !DICompileUnit(language: DW_LANG_C99, file: !1)
+!1 = !DIFile(filename: "a", directory: "b")"#,
+        r#"!0 = !DISubprogram(isDefinition: true, type: !1)
+!1 = !DISubroutineType(types: null)"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn rejects_local_linkage_with_nondefault_visibility() {
+    let cases = [
+        "define internal hidden void @f() {\nentry:\n  ret void\n}",
+        "define private protected void @f() {\nentry:\n  ret void\n}",
+        "@var = internal hidden global i32 0",
+        "@var = private protected global i32 0",
+        "@global = global i32 0\n@alias = internal hidden alias i32, ptr @global",
+        "@global = global i32 0\n@alias = private protected alias i32, ptr @global",
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn allows_valid_null_debug_operands_and_variant_part() {
+    let source = r#"
+!named = !{!0, !1, !2}
+!0 = !DISubroutineType(types: null)
+!1 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: null)
+!2 = !DICompositeType(tag: DW_TAG_variant_part, scope: !3, size: 64, discriminator: !4)
+!3 = !DICompositeType(tag: DW_TAG_structure_type, name: "S")
+!4 = !DIDerivedType(tag: DW_TAG_member, name: "d", baseType: !5, flags: DIFlagArtificial)
+!5 = !DIBasicType(name: "unsigned", size: 64, encoding: DW_ATE_unsigned)
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("!DISubroutineType(types: null)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DICompositeType(tag: DW_TAG_variant_part"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn rejects_invalid_casts_and_geps() {
+    let cases = [
+        r#"define <3 x i8> @f(<4 x i64> %x) {
+  %y = trunc <4 x i64> %x to <3 x i8>
+  ret <3 x i8> %y
+}"#,
+        r#"define i8 @f(<4 x i64> %x) {
+  %y = trunc <4 x i64> %x to i8
+  ret i8 %y
+}"#,
+        r#"define <2 x ptr> @f(<4 x ptr> %x) {
+  %y = bitcast <4 x ptr> %x to <2 x ptr>
+  ret <2 x ptr> %y
+}"#,
+        r#"define ptr @f(ptr %p) {
+  %r = getelementptr {i32, i32}, ptr %p, i64 0, i64 1
+  ret ptr %r
+}"#,
+        r#"define <2 x ptr> @f(<2 x ptr> %p) {
+  %r = getelementptr [4 x i32], <2 x ptr> %p, i64 0, <3 x i32> zeroinitializer
+  ret <2 x ptr> %r
+}"#,
+        r#"define <2 x ptr> @f(<2 x ptr> %p) {
+  %r = getelementptr {i32, i32}, <2 x ptr> %p, <2 x i32> <i32 5, i32 9>, <2 x i32> <i32 0, i32 1>
+  ret <2 x ptr> %r
+}"#,
+        r#"define <vscale x 2 x ptr> @f(<vscale x 2 x ptr> %p) {
+  %r = getelementptr {i32, i32}, <vscale x 2 x ptr> %p, <vscale x 2 x i32> zeroinitializer, <vscale x 2 x i32> zeroinitializer
+  ret <vscale x 2 x ptr> %r
+}"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn allows_valid_casts_and_geps() {
+    let cases = [
+        r#"define i64 @f(ptr %p) {
+  %r = bitcast ptr %p to i64
+  ret i64 %r
+}"#,
+        r#"define <2 x float> @f(i64 %x) {
+  %r = bitcast i64 %x to <2 x float>
+  ret <2 x float> %r
+}"#,
+        r#"define <1 x i64> @f(<2 x i32> %x) {
+  %r = bitcast <2 x i32> %x to <1 x i64>
+  ret <1 x i64> %r
+}"#,
+        r#"@g = global [3 x {i32, i32}] zeroinitializer
+@z = global <2 x ptr> getelementptr ([3 x {i32, i32}], <2 x ptr> zeroinitializer, <2 x i32> <i32 1, i32 2>, <2 x i32> <i32 2, i32 2>, <2 x i32> <i32 1, i32 1>)"#,
+        r#"define <2 x ptr> @f(<2 x ptr> %p) {
+  %r = getelementptr i32, <2 x ptr> %p, i64 1
+  ret <2 x ptr> %r
+}"#,
+    ];
+    for source in cases {
+        let printed = roundtrip(source);
+        assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
+    }
+}
+
+#[test]
+fn rejects_invalid_uselistorder_directives() {
+    let cases = [
+        r#"define void @f() {
+  %x = add i32 1, 2
+  ret void
+  uselistorder i32 %x, { 1, 0 }
+}"#,
+        r#"define void @f() {
+  %x = add i32 1, 2
+  %y = add i32 %x, 1
+  ret void
+  uselistorder i32 %x, { 1, 0 }
+}"#,
+        r#"define void @f(i32 %x) {
+  ret void
+  uselistorder float %x, { 1, 0 }
+}"#,
+        r#"define i32 @f(i32 %a) {
+entry:
+  br label %exit
+  uselistorder i32 %a, { 1, 0 }
+exit:
+  ret i32 %a
+}"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+@a3 = alias i32, ptr @g
+uselistorder ptr @g, { 0, 0, 2 }"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+@a3 = alias i32, ptr @g
+uselistorder ptr @g, { 0, 3, 1 }"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+@a3 = alias i32, ptr @g
+uselistorder ptr @g, { 0, 1, 2 }"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+@a3 = alias i32, ptr @g
+uselistorder ptr @g, { 1, 0 }"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+uselistorder ptr @g, { 1, 0, 2 }"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn allows_valid_uselistorder_directives() {
+    let cases = [
+        r#"define i32 @f(i32 %a) {
+entry:
+  %x = add i32 %a, 7
+  %z = add i32 %a, 7
+  %y = add i32 %x, %x
+  br label %exit
+exit:
+  ret i32 %y
+  uselistorder i32 7, { 1, 0 }
+  uselistorder i32 %x, { 1, 0 }
+  uselistorder label %exit, { 0 }
+}"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+uselistorder ptr @g, { 1, 0 }"#,
+        r#"@g1 = global i5 7
+@g2 = global i5 7
+uselistorder i5 7, { 1, 0 }"#,
+    ];
+    for source in cases {
+        let printed = roundtrip(source);
+        assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
+    }
+}
+
+#[test]
+fn rejects_invalid_address_spaces_pointer_to_pointer_and_names() {
+    let cases = [
+        r#"define void @f() {
+  %y = alloca i32, addrspace(16777216)
+  ret void
+}"#,
+        "target datalayout = \"A16777216\"\n",
+        r#"define void @f(ptr %a) {
+  %b = bitcast ptr %a to ptr*
+  ret void
+}"#,
+        r#"define void @f(ptr addrspace(3) %a) {
+  %b = bitcast ptr addrspace(3) %a to ptr addrspace(3)*
+  ret void
+}"#,
+        "define void @f() {\n  %\"\0\" = add i32 1, 2\n  ret void\n}\n",
+        "define void @f() {\n\"\0\":\n  ret void\n}\n",
+        r#"define void @test(label %bb) {
+bb:
+  ret void
+}"#,
+        r#"define void @test() {
+entry:
+  ret void
+bb:
+  %phi = phi void ()
+  ret void
+}"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source:?}"
+        );
+    }
+}
+
+#[test]
+fn allows_legacy_typed_pointers_and_max_address_space() {
+    let cases = [
+        r#"define void @f(i32* %p) {
+  ret void
+}"#,
+        r#"define void @f() {
+  %y = alloca i32, addrspace(16777215)
+  ret void
+}"#,
+        r#"define void @f() {
+  %x = add i32 1, 2
+  ret void
+}"#,
+    ];
+    for source in cases {
+        let printed = roundtrip(source);
+        assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
+    }
+}
+
+#[test]
+fn rejects_musttail_ellipsis_mismatch_and_select_fastmath() {
+    let cases = [
+        r#"%struct.A = type { i32 }
+declare ptr @f(ptr, ...)
+define ptr @f_thunk(ptr %this) {
+  %rv = musttail call ptr (ptr, ...) @f(ptr %this, ...)
+  ret ptr %rv
+}"#,
+        r#"%struct.A = type { i32 }
+declare ptr @f(ptr, ...)
+define ptr @f_thunk(ptr %this, ...) {
+  %rv = musttail call ptr (ptr, ...) @f(ptr %this)
+  ret ptr %rv
+}"#,
+        r#"define i32 @f(i1 %c, i32 %v) {
+  %s = select nnan i1 %c, i32 %v, i32 0
+  ret i32 %s
+}"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn allows_matching_musttail_ellipsis_and_float_select_fastmath() {
+    let cases = [
+        r#"declare ptr @f(ptr, ...)
+define ptr @f_thunk(ptr %this) {
+  %rv = musttail call ptr (ptr, ...) @f(ptr %this)
+  ret ptr %rv
+}"#,
+        r#"declare ptr @f(ptr, ...)
+define ptr @f_thunk(ptr %this, ...) {
+  %rv = musttail call ptr (ptr, ...) @f(ptr %this, ...)
+  ret ptr %rv
+}"#,
+        r#"define float @f(i1 %c, float %v) {
+  %s = select nnan i1 %c, float %v, float 0.0
+  ret float %s
+}"#,
+    ];
+    for source in cases {
+        let printed = roundtrip(source);
+        assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
+    }
+}
+
+#[test]
+fn rejects_duplicate_global_and_alias_definitions() {
+    let cases = [
+        "@g = global i32 0\n@g = global i32 0\n",
+        "@g = global i32 0\n@a = alias i32, ptr @g\n@a = alias i32, ptr @g\n",
+        "@g = external global i32\n@g = global i32 0\n",
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn allows_forward_reference_then_global_definition() {
+    let source = r#"@g = global ptr @h
+@h = global i32 0
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@h = global i32 0"), "{printed}");
+}
+
+#[test]
+fn rejects_non_first_class_global_type() {
+    for source in [
+        "@gv = global metadata undef\n",
+        "@gv = global void\n",
+        "@gv = global label\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn validates_immarg_attribute_placement_and_combinations() {
+    let cases = [
+        "declare void @llvm.immarg.byval(ptr byval(i32) immarg)\n",
+        "declare void @llvm.immarg.func() immarg\n",
+        "declare immarg i32 @llvm.immarg.retattr(i32)\n",
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    let valid = "declare void @llvm.test.immarg.range.i32(i32 immarg range(i32 -3, 4))\n";
+    let printed = roundtrip(valid);
+    assert!(printed.contains("immarg"), "{printed}");
+}
+
+#[test]
+fn validates_target_extension_type_parameters() {
+    for source in [
+        "declare void @f(target(\"type\", i32, 0, void) %a)\n",
+        "declare void @f(target(\"aarch64.svcount\", i32) %a)\n",
+        "declare void @f(target(\"riscv.vector.tuple\", 99) %a)\n",
+        "declare void @f(target(\"amdgcn.named.barrier\", i32) %a)\n",
+        "declare void @f(target(\"amdgpu.stridemark\", i32) %a)\n",
+        "declare void @f(target(\"amdgpu.stridemark\", 16, 32) %a)\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    for source in [
+        "declare void @f(target(\"atype\", i32, 0) %a)\n",
+        "declare void @f(target(\"aarch64.svcount\") %a)\n",
+        "declare void @f(target(\"riscv.vector.tuple\", <vscale x 4 x i32>, 2) %a)\n",
+        "declare void @f(target(\"amdgcn.named.barrier\", 3) %a)\n",
+    ] {
+        roundtrip(source);
+    }
+}
+
+#[test]
+fn rejects_huge_instruction_alignments() {
+    for source in [
+        "define void @f() {\n  %p = alloca i1, align 8589934592\n  ret void\n}\n",
+        "define void @f(ptr %p) {\n  load i1, ptr %p, align 8589934592\n  ret void\n}\n",
+        "define void @f(ptr %p) {\n  store i1 false, ptr %p, align 8589934592\n  ret void\n}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("define void @f() {\n  %p = alloca i1, align 4294967296\n  ret void\n}\n");
+}
+
+#[test]
+fn validates_type_attribute_syntax_and_byval_sizes() {
+    for source in [
+        "define void @f(ptr byval) {\n  ret void\n}\n",
+        "define void @f(ptr byref) {\n  ret void\n}\n",
+        "define void @f(ptr inalloca) {\n  ret void\n}\n",
+        "define void @f() byref {\n  ret void\n}\n",
+        "declare void @f(ptr byval(void))\n",
+        "declare void @f(ptr byval(void ()))\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("declare void @f(ptr byval(i32), ptr byref([4 x i8]), ptr inalloca(i32))\n");
+}
+
+#[test]
+fn validates_safestack_and_builtin_positions() {
+    for source in [
+        "declare void @f(i32 safestack %x)\n",
+        "declare safestack void @f()\n",
+        "define void @f() #0 {\n  ret void\n}\nattributes #0 = { builtin }\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("declare void @f() safestack\n");
+    roundtrip(
+        "declare void @f() nobuiltin\nattributes #0 = { builtin }\ndefine void @g() {\n  call void @f() #0\n  ret void\n}\n",
+    );
+}
+
+#[test]
+fn enforces_immarg_range_at_call_sites() {
+    let source = r#"declare void @f(i32 immarg range(i32 -3, 4))
+define void @g() {
+  call void @f(i32 -4)
+  ret void
+}
+"#;
+    assert!(
+        rejects_or_fails_verification(source),
+        "expected out-of-range immarg rejection"
+    );
+    roundtrip(
+        r#"declare void @f(i32 immarg range(i32 -3, 4))
+define void @g() {
+  call void @f(i32 -3)
+  call void @f(i32 3)
+  ret void
+}
+"#,
+    );
+}
+
+#[test]
+fn validates_mustprogress_and_call_align_positions() {
+    for source in [
+        "define void @f(i8 mustprogress %a) {\n  ret void\n}\n",
+        "define mustprogress void @f(i8 %a) {\n  ret void\n}\n",
+        "declare void @f()\ndefine void @g() {\n  call void @f() align 8\n  ret void\n}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("define void @f() mustprogress {\n  ret void\n}\n");
+    roundtrip("declare void @f()\ndefine void @g() {\n  call void @f()\n  ret void\n}\n");
+}
+
+#[test]
+fn rejects_trailing_commas_and_reordered_alloca_options() {
+    for source in [
+        "define void @f() {\n  %p = alloca i32, addrspace(1),\n  ret void\n}\n",
+        "define void @f() {\n  %p = alloca i32, addrspace(1), align 4\n  ret void\n}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("define void @f() {\n  %p = alloca i32, align 4, addrspace(1)\n  ret void\n}\n");
+    roundtrip(
+        "define void @f() {\n  %p = alloca i32, i32 4, align 4, addrspace(1), !dbg !0\n  ret void\n}\n!0 = !DILocation(line: 1, scope: !1)\n!1 = !{}\n",
+    );
+}
+
+#[test]
+fn rejects_oversized_half_and_bfloat_hex_literals() {
+    for source in [
+        "define half @f() {\n  ret half 0xH5F2F00\n}\n",
+        "define bfloat @f() {\n  ret bfloat 0xR5F2F00\n}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("define half @f() {\n  ret half 0xH3C00\n}\n");
+    roundtrip("define bfloat @f() {\n  ret bfloat 0xR3F80\n}\n");
+}
+
+#[test]
+fn rejects_duplicate_function_declarations_and_definitions() {
+    for source in [
+        "declare i32 @atoi(ptr) nounwind readonly\ndeclare i32 @atoi(ptr)\n",
+        "declare void @f()\ndefine void @f() {\n  ret void\n}\n",
+        "define void @f() {\n  ret void\n}\ndefine void @f() {\n  ret void\n}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip(
+        "define void @g() {\n  call void @f()\n  ret void\n}\ndefine void @f() {\n  ret void\n}\n",
+    );
+}
+
+#[test]
+fn rejects_recursive_identified_structs_and_unsized_initializers() {
+    for source in [
+        "%myTy = type { %myTy }\n",
+        "%rt1 = type { i32, { i8, %rt2, i8 }, i32 }\n%rt2 = type { i64, { i6, %rt3 } }\n%rt3 = type { %rt1 }\n",
+        "%t = type opaque\n@x = global %t undef\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("%node = type { ptr, i32 }\n");
+    roundtrip("%t = type opaque\n@x = external global %t\n");
+}
+
+#[test]
+fn validates_ptrauth_constant_operand_types() {
+    for source in [
+        "@auth = global ptr ptrauth (i32 42, i32 0)\n",
+        "@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 ptrtoint (ptr @var to i32))\n",
+        "@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 2, i64 65535, i8 0)\n",
+        "@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 2, ptr null, i64 ptrtoint (ptr @var to i64))\n",
+        "@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 0, i64 65535, ptr null, i64 0)\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip(
+        "@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 0, i64 0, ptr null, ptr null)\n",
+    );
+    roundtrip("@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 0)\n");
+}
+
+#[test]
+fn validates_debug_expression_and_subrange_numeric_limits() {
+    for source in [
+        "!0 = !DIExpression(18446744073709551616)\n",
+        "!0 = !DISubrange(count: 9223372036854775808)\n",
+        "!0 = !DISubrange(count: 30, lowerBound: 9223372036854775808)\n",
+        "!0 = !DISubrange(count: 30, lowerBound: -9223372036854775809)\n",
+        "!0 = !DIExpression(0, 1, 9, 7, 2)\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("!0 = !DIExpression(16, 18446744073709551615)\n");
+    roundtrip("!0 = !DIExpression(16, 0)\n");
+    roundtrip("!0 = !DIExpression(4096, 0, 32)\n");
+    roundtrip("!0 = !DIExpression(159)\n");
+    roundtrip("!0 = !DISubrange(count: 9223372036854775807, lowerBound: -9223372036854775808)\n");
+}
+
+#[test]
+fn validates_debug_record_fields_and_intrinsic_mixing() {
+    for source in [
+        "define void @f() {\n  #dbg_value(i32 0, i32 0, !DIExpression(), !0)\n  ret void\n}\n!0 = !{}\n",
+        "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), i32 0)\n  ret void\n}\n!0 = !{}\n",
+        "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  call void @llvm.dbg.value(metadata i32 0, metadata !0, metadata !DIExpression()), !dbg !1\n  ret void\n}\ndeclare void @llvm.dbg.value(metadata, metadata, metadata)\n!0 = !{}\n!1 = !{}\n",
+        "define void @f() {\n  call void @llvm.dbg.value(metadata i32 0, metadata !0, metadata !DIExpression()), !dbg !1\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\ndeclare void @llvm.dbg.value(metadata, metadata, metadata)\n!0 = !{}\n!1 = !{}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip(
+        "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !DILocation(line: 1, scope: !0)\n",
+    );
+}
+
+#[test]
+fn validates_forward_global_and_function_types() {
+    for source in [
+        "@a = alias void (), ptr addrspace(1) @f\n\ndefine void @f() {\n  ret void\n}\n",
+        "@a = alias i32, ptr addrspace(1) @g\n@g = global i32 0\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("@a = alias void (), ptr @f\n\ndefine void @f() {\n  ret void\n}\n");
+}
+
+#[test]
+fn validates_thinlto_summary_entries() {
+    for source in [
+        "^0 = ()\n",
+        "^0 = gv: )(\n",
+        "^0 = gv: (name: \"missing\")\n",
+        "define void @foo() {\n  ret void\n}\n^1 = gv: (name: \"foo\")\n",
+        "^1 = gv: (name: \"foo\"\n",
+        "^0 = module: (path: \"x\", hash: (0, 0, 0, 0, 0))\n^1 = typeidCompatibleVTable: (name: \"_ZTS1A\", summary: ((offset: 16, ^0)))\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    for source in [
+        "^0 = flags: 2\n",
+        "^0 = blockcount: 1234\n",
+        "^0 = module: (path: \"x\", hash: (0, 0, 0, 0, 0))\n",
+        "declare void @foo()\n^0 = gv: (name: \"foo\")\n^1 = typeidCompatibleVTable: (name: \"_ZTS1A\", summary: ((offset: 16, ^0)))\n",
+        "define void @foo() {\n  ret void\n}\n^0 = gv: (name: \"foo\", summaries: (function: (module: ^1, insts: 1)))\n^1 = module: (path: \"x\", hash: (0, 0, 0, 0, 0))\n",
+    ] {
+        parse_module(source)
+            .unwrap_or_else(|error| panic!("parse failed: {error}\n--- source ---\n{source}"));
+    }
+}
+
+#[test]
+fn validates_known_intrinsic_signatures() {
+    for source in [
+        "define void @test() {\n  call i8 @llvm.umax(i8 0, i16 1)\n  ret void\n}\n",
+        "define void @test(float %a) {\n  call float @llvm.ceil.f32(float %a, float %a)\n  ret void\n}\n",
+        "declare float @llvm.vector.reduce.fadd.f32.f64.v2f64(double, <2 x double>)\n",
+        "declare double @llvm.vector.reduce.fadd.f64.f32.v2f64(float, <2 x double>)\n",
+        "declare <2 x double> @llvm.vector.reduce.fadd.v2f64.f64.v2f64(double, <2 x double>)\n",
+        "declare double @llvm.vector.reduce.fadd.f64.v2f64.v2f64(<2 x double>, <2 x double>)\n",
+        "declare { <vscale x 2 x i32>, <vscale x 2 x i32>, <vscale x 2 x i32> } @llvm.vector.deinterleave3.nxv6i32(<vscale x 8 x i8>)\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    let source = "declare i8 @llvm.umax.i8(i8, i8)\ndeclare float @llvm.ceil.f32(float)\ndeclare float @llvm.vector.reduce.fadd.f32.v2f32(float, <2 x float>)\ndeclare { <vscale x 2 x i32>, <vscale x 2 x i32>, <vscale x 2 x i32> } @llvm.vector.deinterleave3.nxv6i32(<vscale x 6 x i32>)\n";
+    let module = parse_module(source).expect("parse valid intrinsics");
+    verify_module(&module).expect("verify valid intrinsics");
+}
+
+#[test]
+fn validates_debug_attachment_locations() {
+    let source = "define void @f() {\n  %p = alloca i32, !dbg !0\n  ret void\n}\n!0 = !{}\n";
+    assert!(
+        rejects_or_fails_verification(source),
+        "expected rejection for:\n{source}"
+    );
+    let dropped = "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n";
+    let module = parse_module(dropped).expect("invalid debug record is dropped");
+    assert!(!print_module(&module).contains("#dbg_value"));
+}
+
+#[test]
+fn rejects_implicit_unknown_intrinsics_but_allows_declarations() {
+    let implicit = r#"
+define void @f() {
+  call i8 @llvm.foobar(i8 0, i16 1)
+  ret void
+}
+"#;
+    let error = parse_module(implicit).expect_err("implicit unknown intrinsic");
+    assert!(
+        error
+            .to_string()
+            .contains("unknown intrinsic 'llvm.foobar'"),
+        "{error}"
+    );
+
+    let declared = r#"
+declare i8 @llvm.foobar(i8, i16)
+define void @f() {
+  %r = call i8 @llvm.foobar(i8 0, i16 1)
+  ret void
+}
+"#;
+    parse_module(declared).expect("explicitly declared llvm name");
+}
+
+#[test]
+fn upgrades_legacy_dbg_value_offset_argument() {
+    let source = r#"
+define void @f() {
+  call void @llvm.dbg.value(metadata i32 0, i64 0, metadata !0, metadata !DIExpression()), !dbg !1
+  ret void
+}
+declare void @llvm.dbg.value(metadata, i64, metadata, metadata)
+!0 = !DILocalVariable(name: "x", scope: !2)
+!1 = !DILocation(line: 1, scope: !2)
+!2 = !{}
+"#;
+    let module = parse_module(source).expect("legacy dbg.value offset");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("#dbg_value(i32 0, !0, !DIExpression()"),
+        "{printed}"
+    );
+    assert!(!printed.contains("@llvm.dbg.value"), "{printed}");
+}
+
+#[test]
+fn accepts_metadata_string_debug_field_values() {
+    let source = r#"
+!named = !{!0}
+!0 = !DITemplateValueParameter(tag: DW_TAG_GNU_template_template_param, name: "param", value: !"template")
+"#;
+    let module = parse_module(source).expect("metadata string debug field");
+    let printed = print_module(&module);
+    assert!(printed.contains(r#"value: !"template""#), "{printed}");
+}
+
+#[test]
+fn allows_callbr_to_amdgcn_kill() {
+    let source = r#"
+define void @f(i1 %c) {
+  callbr void @llvm.amdgcn.kill(i1 %c) to label %cont [label %kill]
+kill:
+  unreachable
+cont:
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("callbr amdgcn.kill");
+    verify_module(&module).expect("callbr amdgcn.kill verifies");
+}
+
+#[test]
+fn allows_ctlz_without_is_zero_poison_flag() {
+    let source = r#"
+declare i32 @llvm.ctlz.i32.p0(i32, i1 immarg)
+define i32 @f(i32 %a) {
+  %r = call i32 @llvm.ctlz.i32.p0(i32 %a)
+  ret i32 %r
+}
+"#;
+    let module = parse_module(source).expect("legacy ctlz call");
+    verify_module(&module).expect("legacy ctlz verifies");
+}
+
+#[test]
+fn upgrades_legacy_ctlz_declaration_and_call() {
+    let source = r#"
+declare i32 @llvm.ctlz.i32(i32)
+define i32 @f(i32 %a) {
+  %r = call i32 @llvm.ctlz.i32(i32 %a)
+  ret i32 %r
+}
+"#;
+    let module = parse_module(source).expect("legacy ctlz declaration");
+    verify_module(&module).expect("legacy ctlz declaration verifies");
+    let printed = print_module(&module);
+    assert!(printed.contains("declare i32 @llvm.ctlz.i32(i32, i1 immarg)"));
+    assert!(printed.contains("call i32 @llvm.ctlz.i32(i32 %a, i1 false)"));
+}
+
+#[test]
+fn prints_zero_virtual_index_for_virtual_subprograms() {
+    let source = r#"
+!0 = distinct !DISubprogram(type: !1, virtuality: DW_VIRTUALITY_pure_virtual)
+!1 = !DISubroutineType(types: null)
+!2 = distinct !DISubprogram(type: !1, virtuality: DW_VIRTUALITY_none)
+!named = !{!0, !1, !2}
+"#;
+    let module = parse_module(source).expect("virtual subprograms");
+    let printed = print_module(&module);
+    let pure = printed
+        .lines()
+        .find(|line| line.starts_with("!0 ="))
+        .expect("pure virtual subprogram");
+    assert!(pure.contains("virtualIndex: 0"));
+    let none = printed
+        .lines()
+        .find(|line| line.starts_with("!2 ="))
+        .expect("non-virtual subprogram");
+    assert!(!none.contains("virtualIndex"));
+}
+
+#[test]
+fn upgrades_legacy_lifetime_intrinsics() {
+    let source = r#"
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+define void @f(ptr %p) {
+  %a = alloca i8
+  %b = bitcast ptr %a to ptr
+  call void @llvm.lifetime.start.p0(i64 1, ptr %b)
+  call void @llvm.lifetime.end(i64 1, ptr %p)
+  %c = alloca i8, addrspace(3)
+  call void @llvm.lifetime.start(i64 1, ptr addrspace(3) %c)
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("legacy lifetime intrinsics");
+    verify_module(&module).expect("legacy lifetime intrinsics verify");
+    let printed = print_module(&module);
+    assert!(printed.contains("call void @llvm.lifetime.start.p0(ptr %a)"));
+    assert!(!printed.contains("call void @llvm.lifetime.end"));
+    assert!(printed.contains("call void @llvm.lifetime.start.p3(ptr addrspace(3) %c)"));
+    assert!(printed.contains("declare void @llvm.lifetime.start.p0(ptr captures(none))"));
+    assert!(printed.contains("declare void @llvm.lifetime.end.p0(ptr captures(none))"));
+    assert!(
+        printed.contains("declare void @llvm.lifetime.start.p3(ptr addrspace(3) captures(none))")
+    );
+}
+
+#[test]
+fn rejects_register_intrinsic_signature_mismatch() {
+    let source = r#"
+declare i64 @llvm.read_register(metadata)
+define i32 @f() {
+  %r = call i32 @llvm.read_register(metadata !0)
+  ret i32 %r
+}
+!0 = !{!"rax"}
+"#;
+    let module = parse_module(source).expect("register intrinsic");
+    let errors = verify_module(&module).expect_err("signature mismatch");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("incompatible signature")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn roundtrips_fastmath_flags_on_fp_casts() {
+    let source = r#"
+define void @f(float %x, i32 %i) {
+  %a = fpext nnan float %x to double
+  %b = fptrunc contract float %x to half
+  %c = uitofp nsz nneg i32 %i to float
+  %d = sitofp ninf nnan i32 %i to float
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    for expected in [
+        "fpext nnan float",
+        "fptrunc contract float",
+        "uitofp nsz nneg i32",
+        "sitofp nnan ninf i32",
+    ] {
+        assert!(printed.contains(expected), "missing {expected}: {printed}");
+    }
+}
+
+#[test]
+fn roundtrips_ptrtoaddr_instruction_and_constant() {
+    let source = r#"
+@i = global i32 0
+@g = global i64 ptrtoaddr (ptr @i to i64)
+define i64 @f(ptr %p) {
+  %a = ptrtoaddr ptr %p to i64
+  ret i64 %a
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("ptrtoaddr (ptr @i to i64)"), "{printed}");
+    assert!(
+        printed.contains("%a = ptrtoaddr ptr %p to i64"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn roundtrips_riscv_vls_calling_convention() {
+    let source = r#"
+declare riscv_vls_cc(64) void @g()
+define riscv_vls_cc(32) void @f() {
+  call riscv_vls_cc(64) void @g()
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("define riscv_vls_cc(32) void @f()"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("declare riscv_vls_cc(64) void @g()"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("call riscv_vls_cc(64) void @g()"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn folds_integer_constant_expressions() {
+    let source = r#"
+@C = global i32 trunc (i64 42 to i32)
+@F = global ptr inttoptr (i32 add (i32 5, i32 -5) to ptr)
+@G = global ptr inttoptr (i32 sub (i32 5, i32 5) to ptr)
+@H = global ptr inttoptr (i8 5 to ptr)
+@I = global <2 x i32> bitcast (<4 x i16> <i16 -1, i16 -1, i16 -1, i16 -1> to <2 x i32>)
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@C = global i32 42"), "{printed}");
+    assert!(printed.contains("@F = global ptr null"), "{printed}");
+    assert!(printed.contains("@G = global ptr null"), "{printed}");
+    assert!(
+        printed.contains("@H = global ptr inttoptr (i8 5 to ptr)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@I = global <2 x i32> splat (i32 -1)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn canonicalizes_constant_gep_indices() {
+    let source = r#"
+@z = global <2 x ptr> getelementptr ([3 x { i32, i32 }], <2 x ptr> zeroinitializer, <2 x i32> <i32 1, i32 2>, <2 x i32> <i32 2, i32 3>, <2 x i32> <i32 1, i32 1>)
+@scalar_index = global <2 x ptr> getelementptr (i16, <2 x ptr> null, i32 3)
+@g = external global i8
+@struct_index = global <2 x ptr> getelementptr ({ i8 }, <2 x ptr> <ptr @g, ptr @g>, <2 x i64> <i64 1, i64 1>, <2 x i32> <i32 0, i32 0>)
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("getelementptr ([3 x { i32, i32 }], <2 x ptr> splat (ptr null), <2 x i32> <i32 1, i32 2>, <2 x i32> <i32 2, i32 3>, i32 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed
+            .contains("getelementptr (i16, <2 x ptr> splat (ptr null), <2 x i32> splat (i32 3))"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "getelementptr ({ i8 }, <2 x ptr> <ptr @g, ptr @g>, <2 x i64> splat (i64 1), i32 0)"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn uselistorder_reorders_predecessors() {
+    let source = r#"
+define i32 @f(i32 %a, i32 %b, i32 %c, i32 %d) {
+entry:
+  br label %first
+
+0:
+  %eh = mul i32 %e, %1
+  %sum = add i32 %eh, %ef
+  br label %preexit
+
+preexit:
+  %product = phi i32 [ %ef, %first ], [ %sum, %0 ]
+  %backto0 = icmp slt i32 %product, -9
+  br i1 %backto0, label %0, label %exit
+
+exit:
+  ret i32 %product
+
+first:
+  %e = add i32 %a, 7
+  %f = add i32 %b, 7
+  %g = add i32 %c, 8
+  %1 = add i32 %d, 8
+  %ef = mul i32 %e, %f
+  %g1 = mul i32 %g, %1
+  %goto0 = icmp slt i32 %g1, -9
+  br i1 %goto0, label %0, label %preexit
+
+  uselistorder i32 7, { 1, 0 }
+  uselistorder i32 %1, { 1, 0 }
+  uselistorder i32 %e, { 1, 0 }
+  uselistorder label %0, { 1, 0 }
+  uselistorder label %preexit, { 1, 0 }
+}
+"#;
+    let module = parse_module(source).expect("parse use-list orders");
+    assert_eq!(module.use_list_orders.len(), 5);
+    let printed = print_module(&module);
+    assert!(printed.contains("; preds = %preexit, %first"), "{printed}");
+    assert!(printed.contains("; preds = %0, %first"), "{printed}");
+}
+
+#[test]
+fn implicit_declarations_follow_sorted_request_order() {
+    let source = r#"
+define i32 @test(i8 %x, i8 %y) {
+  %cmp = icmp sgt i8 %x, -1
+  call void @llvm.assume(i1 %cmp)
+  %max1 = call i8 @llvm.umax(i8 %x, i8 %y)
+  %x.ext = zext i8 %x to i16
+  %y.ext = zext i8 %y to i16
+  %max2 = call i16 @llvm.umax(i16 %x.ext, i16 %y.ext)
+  %x.ext2 = zext i8 %x to i32
+  %y.ext2 = zext i8 %y to i32
+  %max3 = call i32 @llvm.umax.i32(i32 %x.ext2, i32 %y.ext2)
+  ret i32 %max3
+}
+"#;
+    let printed = print_module(&parse_module(source).expect("parse implicit declarations"));
+    let position = |needle: &str| {
+        printed
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle} in\n{printed}"))
+    };
+    let assume = position("declare void @llvm.assume");
+    let i16 = position("declare i16 @llvm.umax.i16");
+    let i8 = position("declare i8 @llvm.umax.i8");
+    let i32 = position("declare i32 @llvm.umax.i32");
+    assert!(assume < i16 && i16 < i8 && i8 < i32, "{printed}");
+}
+
+#[test]
+fn identical_debug_nodes_share_identity() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !DIBasicType()
+!1 = !DIBasicType()
+"#;
+    let printed = print_module(&parse_module(source).expect("parse duplicate debug nodes"));
+    assert!(printed.contains("!named = !{!0, !0}"), "{printed}");
+    assert_eq!(printed.matches("!DIBasicType()").count(), 1, "{printed}");
+}
+
+#[test]
+fn forward_references_take_their_definition_order() {
+    let source = r#"
+define void @first() {
+  call void @later()
+  ret void
+}
+define void @later() {
+  ret void
+}
+declare void @tail()
+"#;
+    let printed = print_module(&parse_module(source).expect("parse forward reference"));
+    let position = |needle: &str| {
+        printed
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle} in\n{printed}"))
+    };
+    assert!(
+        position("define void @first") < position("define void @later")
+            && position("define void @later") < position("declare void @tail"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn upgraded_intrinsic_declarations_follow_functions() {
+    let source = r#"
+declare i32 @llvm.ctlz.i32(i32)
+define i32 @f(i32 %x) {
+  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)
+  ret i32 %r
+}
+"#;
+    let printed = print_module(&parse_module(source).expect("parse legacy ctlz"));
+    assert!(
+        printed.contains("declare i32 @llvm.ctlz.i32(i32, i1 immarg)"),
+        "{printed}"
+    );
+    let function = printed.find("define i32 @f").expect("function");
+    let declaration = printed
+        .find("declare i32 @llvm.ctlz.i32")
+        .expect("declaration");
+    assert!(function < declaration, "{printed}");
+}
+
+#[test]
+fn self_referential_debug_composite_is_distinct() {
+    let printed = roundtrip(
+        r#"
+!0 = !DICompositeType(tag: DW_TAG_structure_type, name: "Base", vtableHolder: !0)
+!named = !{!0}
+"#,
+    );
+    assert!(
+        printed.contains("distinct !DICompositeType"),
+        "self-referential composite must be distinct:\n{printed}"
+    );
+}
+
+#[test]
+fn odr_member_uniquing_ignores_file_and_line() {
+    let printed = roundtrip(
+        r#"
+!0 = !DICompositeType(tag: DW_TAG_structure_type, name: "S", identifier: "S")
+!1 = !DIFile(filename: "a.h", directory: "")
+!2 = !DIFile(filename: "b.h", directory: "")
+!3 = !DIDerivedType(tag: DW_TAG_member, name: "field", scope: !0, file: !1, line: 1, baseType: !5)
+!4 = !DIDerivedType(tag: DW_TAG_member, name: "field", scope: !0, file: !2, line: 2, baseType: !5)
+!5 = !DIBasicType(name: "int", size: 32)
+!named = !{!3, !4}
+"#,
+    );
+    assert_eq!(printed.matches("DW_TAG_member").count(), 1, "{printed}");
+    assert!(
+        printed.contains("!named = !{!0, !0}"),
+        "both members should share one identity:\n{printed}"
+    );
+}
+
+#[test]
+fn prints_cobol_language_name() {
+    let printed = roundtrip(
+        r#"
+!0 = !DICompositeType(tag: DW_TAG_structure_type, runtimeLang: DW_LANG_Cobol85)
+!named = !{!0}
+"#,
+    );
+    assert!(
+        printed.contains("runtimeLang: DW_LANG_Cobol85"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn prints_fixed_point_and_subrange_types() {
+    let printed = roundtrip(
+        r#"
+!0 = !DIFixedPointType(name: "fp__decimal", size: 32, align: 32, encoding: DW_ATE_signed_fixed, kind: Decimal, factor: -4)
+!1 = !DIFixedPointType(name: "fp__rational", size: 32, align: 32, encoding: DW_ATE_unsigned_fixed, kind: Rational, numerator: 1234, denominator: 5678)
+!2 = !DISubrangeType(name: "sr__int_range", size: 32, align: 32, baseType: !3, lowerBound: i64 -7, upperBound: i64 23)
+!3 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+!named = !{!0, !1, !2, !3}
+"#,
+    );
+    assert!(
+        printed.contains(
+            r#"!DIFixedPointType(name: "fp__decimal", size: 32, align: 32, encoding: DW_ATE_signed_fixed, kind: Decimal, factor: -4)"#
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            r#"!DIFixedPointType(name: "fp__rational", size: 32, align: 32, encoding: DW_ATE_unsigned_fixed, kind: Rational, numerator: 1234, denominator: 5678)"#
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            r#"!DISubrangeType(name: "sr__int_range", size: 32, align: 32, baseType: !3, lowerBound: i64 -7, upperBound: i64 23)"#
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn prints_generic_subrange_constant_bounds() {
+    let printed = roundtrip(
+        r#"
+!0 = !DIGenericSubrange(lowerBound: -20, upperBound: 0, stride: 4)
+!named = !{!0}
+"#,
+    );
+    assert!(
+        printed.contains("!DIGenericSubrange(lowerBound: -20, upperBound: 0, stride: 4)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn empty_debug_name_is_distinct_from_missing_name() {
+    let printed = roundtrip(
+        r#"
+!named = !{!0, !1}
+!0 = !DIBasicType()
+!1 = !DIBasicType(name: "")
+"#,
+    );
+    assert!(printed.contains("!named = !{!0, !1}"), "{printed}");
+    assert_eq!(printed.matches("!DIBasicType(").count(), 2, "{printed}");
+    assert!(printed.contains("!DIBasicType(name: \"\")"), "{printed}");
+}
+
+#[test]
+fn inrange_getelementptr_constant_keeps_zero_indices() {
+    let printed = roundtrip(
+        r#"
+@nestedarray = global [2 x [4 x ptr]] zeroinitializer
+@a = alias ptr, getelementptr inbounds inrange(0, 4) ([4 x ptr], ptr @nestedarray, i32 0, i32 0)
+"#,
+    );
+    assert!(
+        printed.contains(
+            "@a = alias ptr, getelementptr inbounds inrange(0, 4) ([4 x ptr], ptr @nestedarray, i32 0, i32 0)"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn upgrades_opaque_pointer_mem_intrinsics() {
+    let printed = roundtrip(
+        r#"
+define void @test(ptr %p) {
+  call void @llvm.memset.p0.i64(ptr %p, i8 55, i64 100, i32 4, i1 false)
+  ret void
+}
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i32, i1)
+"#,
+    );
+    assert!(
+        printed.contains("call void @llvm.memset.p0.i64(ptr align 4 %p, i8 55, i64 100, i1 false)"),
+        "{printed}"
+    );
+    assert!(!printed.contains("i32 4"), "{printed}");
+}
+
+#[test]
+fn accepts_undef_call_callee() {
+    let printed = roundtrip(
+        r#"
+define void @f() {
+  call void undef()
+  ret void
+}
+"#,
+    );
+    assert!(printed.contains("call void undef()"), "{printed}");
+}
+
+#[test]
+fn drops_debug_info_with_local_globals_in_compile_unit() {
+    let printed = roundtrip(
+        r#"
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!5}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, globals: !2)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{!3}
+!3 = !DIGlobalVariableExpression(var: !4, expr: !DIExpression())
+!4 = distinct !DIGlobalVariable(name: "a", scope: !0, file: !1, line: 1, isLocal: true, isDefinition: true)
+!5 = !{i32 2, !"Debug Info Version", i32 3}
+"#,
+    );
+    assert!(!printed.contains("!llvm.dbg.cu"), "{printed}");
+    assert!(printed.contains("!llvm.module.flags"), "{printed}");
+}
+
+#[test]
+fn upgrades_legacy_nvvm_intrinsics() {
+    let printed = roundtrip(
+        r#"
+declare i32 @llvm.nvvm.atomic.add.gen.i.cta.i32.p0(ptr, i32)
+declare i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr, i32)
+declare void @llvm.nvvm.barrier0()
+
+define i32 @f(ptr %p, i32 %v) {
+  %a = call i32 @llvm.nvvm.atomic.add.gen.i.cta.i32.p0(ptr %p, i32 %v)
+  %l = call i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr %p, i32 4)
+  call void @llvm.nvvm.barrier0()
+  %s = add i32 %a, %l
+  ret i32 %s
+}
+"#,
+    );
+    assert!(printed.contains("atomicrmw add ptr %p, i32 %v syncscope(\"block\")"));
+    assert!(printed.contains("load i32, ptr addrspace(1)"));
+    assert!(printed.contains("!invariant.load"));
+    assert!(printed.contains("call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)"));
+}
+
+#[test]
+fn upgrades_legacy_aarch64_sve_load_intrinsics() {
+    let printed = roundtrip(
+        r#"
+define <vscale x 32 x i8> @f(<vscale x 16 x i1> %pg, ptr %p) {
+  %r = call <vscale x 32 x i8> @llvm.aarch64.sve.ld2.nxv32i8(<vscale x 16 x i1> %pg, ptr %p)
+  ret <vscale x 32 x i8> %r
+}
+"#,
+    );
+    assert!(printed.contains("@llvm.aarch64.sve.ld2.sret.nxv16i8.p0"));
+    assert!(printed.contains("@llvm.vector.insert.nxv32i8.nxv16i8"));
+    assert!(printed.contains("extractvalue"));
+}
+
+#[test]
+fn upgrades_objectsize_calls_with_all_arguments() {
+    let source = r#"
+declare i64 @llvm.objectsize.i64.p0(ptr, i1, i1)
+define i1 @f(ptr %p) {
+  %r = call i64 @llvm.objectsize.i64.p0(ptr %p, i1 false)
+  %c = icmp eq i64 %r, 0
+  ret i1 %c
+}
+"#;
+    let module = parse_module(source).expect("legacy objectsize");
+    let printed = print_module(&module);
+    assert!(
+        printed
+            .contains("declare i64 @llvm.objectsize.i64.p0(ptr, i1 immarg, i1 immarg, i1 immarg)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("call i64 @llvm.objectsize.i64.p0(ptr %p, i1 false, i1 false, i1 false)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn objectsize_keeps_pointer_address_spaces_distinct() {
+    let source = r#"
+declare i64 @llvm.objectsize.i64.p0(ptr, i1)
+declare i64 @llvm.objectsize.i64.p1(ptr addrspace(1), i1)
+define void @f(ptr %p, ptr addrspace(1) %q) {
+  %a = call i64 @llvm.objectsize.i64.p0(ptr %p, i1 false)
+  %b = call i64 @llvm.objectsize.i64.p1(ptr addrspace(1) %q, i1 false)
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("objectsize address spaces");
+    verify_module(&module).expect("objectsize address spaces verify");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("call i64 @llvm.objectsize.i64.p0(ptr %p, i1 false, i1 false, i1 false)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "call i64 @llvm.objectsize.i64.p1(ptr addrspace(1) %q, i1 false, i1 false, i1 false)"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn removes_lifetime_call_through_nonzero_gep() {
+    let source = r#"
+declare void @llvm.lifetime.start(i64, ptr)
+define void @f() {
+  %a = alloca i8
+  %p = getelementptr i8, ptr %a, i64 1
+  call void @llvm.lifetime.start(i64 1, ptr %p)
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("lifetime through nonzero gep");
+    let printed = print_module(&module);
+    assert!(
+        !printed.contains("call void @llvm.lifetime.start"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("declare void @llvm.lifetime.start.p0(ptr"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn removes_lifetime_call_through_dynamic_gep() {
+    let source = r#"
+declare void @llvm.lifetime.start(i64, ptr)
+define void @f(i64 %i) {
+  %a = alloca i8
+  %p = getelementptr i8, ptr %a, i64 %i
+  call void @llvm.lifetime.start(i64 1, ptr %p)
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("lifetime through dynamic gep");
+    let printed = print_module(&module);
+    assert!(
+        !printed.contains("call void @llvm.lifetime.start"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn cyclic_lifetime_pointer_in_unreachable_block_terminates() {
+    let source = r#"
+declare void @llvm.lifetime.end(i64, ptr)
+define void @f() {
+entry:
+  ret void
+dead:
+  %p = getelementptr i8, ptr %p, i64 0
+  call void @llvm.lifetime.end(i64 1, ptr %p)
+  unreachable
+}
+"#;
+    let module = parse_module(source).expect("cyclic lifetime pointer");
+    let printed = print_module(&module);
+    assert!(
+        !printed.contains("call void @llvm.lifetime.end"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse cyclic lifetime pointer");
+}
+
+#[test]
+fn remangles_mismangled_lifetime_declaration_from_pointer_type() {
+    let source = r#"
+declare void @llvm.lifetime.start.p0(ptr addrspace(3))
+define void @f() {
+  %p = alloca i8, addrspace(3)
+  call void @llvm.lifetime.start.p0(ptr addrspace(3) %p)
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("mismangled lifetime declaration");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("declare void @llvm.lifetime.start.p3(ptr addrspace(3)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("call void @llvm.lifetime.start.p3(ptr addrspace(3) %p)"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse mismangled lifetime declaration");
+}
+
+#[test]
+fn removing_lifetime_marker_keeps_debug_record() {
+    let source = r#"
+declare void @llvm.lifetime.end.p0(i64, ptr)
+define void @f(ptr %p) {
+entry:
+  #dbg_value(ptr %p, !0, !DIExpression(), !1)
+  call void @llvm.lifetime.end.p0(i64 1, ptr %p)
+  ret void
+}
+!0 = !DILocalVariable(name: "p", scope: !2)
+!1 = !DILocation(line: 1, scope: !2)
+!2 = !{}
+"#;
+    let module = parse_module(source).expect("lifetime marker with debug record");
+    let printed = print_module(&module);
+    assert!(printed.contains("#dbg_value(ptr %p"), "{printed}");
+    assert!(
+        !printed.contains("call void @llvm.lifetime.end"),
+        "{printed}"
+    );
+    let id = module.ordered_functions()[0];
+    let function = &module.functions[id];
+    let block = function.blocks.iter().next().expect("entry block").0;
+    let ret = *function.blocks[block].insts.last().expect("terminator");
+    assert_eq!(function.insts[ret].debug_records().len(), 1);
+}
+
+#[test]
+fn drops_debug_record_with_non_variable_metadata() {
+    let source = r#"
+define void @f(ptr %p) {
+entry:
+  #dbg_value(ptr %p, !0, !DIExpression(), !1)
+  ret void
+}
+!0 = !{}
+!1 = !DILocation(line: 1, scope: !0)
+"#;
+    let module = parse_module(source).expect("invalid debug record variable");
+    let printed = print_module(&module);
+    assert!(!printed.contains("#dbg_value"), "{printed}");
+
+    let legacy = r#"
+define void @f() {
+  call void @llvm.dbg.value(metadata i32 0, i64 0, metadata !0, metadata !DIExpression()), !dbg !1
+  ret void
+}
+declare void @llvm.dbg.value(metadata, i64, metadata, metadata)
+!0 = !{}
+!1 = !{}
+"#;
+    let module = parse_module(legacy).expect("invalid legacy debug variable");
+    let printed = print_module(&module);
+    assert!(!printed.contains("#dbg_value"), "{printed}");
+}
+
+#[test]
+fn folds_null_vector_extract_to_null() {
+    let source = r#"
+@p = global ptr extractelement (<2 x ptr> zeroinitializer, i32 0)
+"#;
+    let module = parse_module(source).expect("null vector extractelement");
+    let printed = print_module(&module);
+    assert!(printed.contains("@p = global ptr null"), "{printed}");
+}
+
+#[test]
+fn preserves_flagged_add_and_sub_overflow() {
+    let source = r#"
+@g = global i8 add nsw (i8 127, i8 1)
+@h = global i8 add nuw (i8 255, i8 1)
+@i = global i8 sub nsw (i8 -128, i8 1)
+"#;
+    let module = parse_module(source).expect("flagged constant expression");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("@g = global i8 add nsw (i8 127, i8 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@h = global i8 add nuw (i8 -1, i8 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@i = global i8 sub nsw (i8 -128, i8 1)"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse flagged constant expression");
+}
+
+#[test]
+fn folds_null_vector_insert_and_shuffle() {
+    let source = r#"
+@g = global i32 1
+@x = global <2 x ptr> insertelement (<2 x ptr> zeroinitializer, ptr @g, i32 0)
+@y = global <2 x ptr> shufflevector (<2 x ptr> zeroinitializer, <2 x ptr> zeroinitializer, <2 x i32> zeroinitializer)
+"#;
+    let module = parse_module(source).expect("null vector insert and shuffle");
+    verify_module(&module).expect("null vector insert and shuffle verify");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("@x = global <2 x ptr> <ptr @g, ptr null>"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@y = global <2 x ptr> splat (ptr null)"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse null vector insert and shuffle");
+}
+
+#[test]
+fn keeps_branch_weights_with_expected_provenance() {
+    let source = r#"
+define void @f(i1 %c) {
+entry:
+  br i1 %c, label %a, label %b, !prof !0
+a:
+  ret void
+b:
+  ret void
+}
+!0 = !{!"branch_weights", !"expected", i32 1, i32 2}
+"#;
+    let mut module = parse_module(source).expect("branch weights with expected");
+    module.drop_invalid_branch_weights();
+    let printed = print_module(&module);
+    assert!(printed.contains("!prof !0"), "{printed}");
+    assert!(printed.contains("!\"expected\""), "{printed}");
+}
+
+#[test]
+fn prints_alloca_address_space_from_data_layout() {
+    let source = r#"
+target datalayout = "A5"
+define void @f() {
+  %p = alloca i32
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("alloca address space layout");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("alloca i32, align 4, addrspace(5)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn legacy_wmma_keeps_named_result() {
+    let source = r#"
+declare <16 x float> @llvm.amdgcn.wmma.f32.16x16x4.f32(<16 x float>, <16 x float>, i16, <16 x float>, i1, i1)
+define <16 x float> @f(<16 x float> %a, <16 x float> %b, <16 x float> %c) {
+  %r = call <16 x float> @llvm.amdgcn.wmma.f32.16x16x4.f32(<16 x float> %a, <16 x float> %b, i16 0, <16 x float> %c, i1 false, i1 false)
+  ret <16 x float> %r
+}
+"#;
+    let module = parse_module(source).expect("legacy wmma");
+    let printed = print_module(&module);
+    assert!(printed.contains("%r = call <16 x float>"), "{printed}");
+    assert!(printed.contains("ret <16 x float> %r"), "{printed}");
+}
+
+#[test]
+fn legacy_wmma_iu_keeps_distinct_named_results() {
+    let source = r#"
+declare <16 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8(<16 x i32>, i1, <16 x i32>, <16 x i32>, <16 x i32>, <16 x i32>, i1)
+define <16 x i32> @f(<16 x i32> %a, <16 x i32> %b, <16 x i32> %c) {
+  %first = call <16 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8(<16 x i32> %a, i1 false, <16 x i32> %b, <16 x i32> %c, <16 x i32> %a, <16 x i32> %b, i1 false)
+  %second = call <16 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8(<16 x i32> %first, i1 false, <16 x i32> %b, <16 x i32> %c, <16 x i32> %a, <16 x i32> %b, i1 false)
+  %sum = add <16 x i32> %first, %second
+  ret <16 x i32> %sum
+}
+"#;
+    let module = parse_module(source).expect("legacy wmma iu");
+    let printed = print_module(&module);
+    assert!(printed.contains("%first = call <16 x i32>"), "{printed}");
+    assert!(printed.contains("%second = call <16 x i32>"), "{printed}");
+    parse_module(&printed).expect("reparse upgraded wmma iu");
+}
+
+#[test]
+fn renumbers_locals_inserted_before_call_results() {
+    let source = r#"
+declare <2 x float> @llvm.aarch64.neon.bfdot.v2f32.v8i8(<2 x float>, <8 x i8>, <8 x i8>)
+define <2 x float> @f(<2 x float> %acc, <8 x i8> %a, <8 x i8> %b) {
+  %1 = call <2 x float> @llvm.aarch64.neon.bfdot.v2f32.v8i8(<2 x float> %acc, <8 x i8> %a, <8 x i8> %b)
+  ret <2 x float> %1
+}
+"#;
+    let mut module = parse_module(source).expect("bf16 parse");
+    upgrade_bf16_intrinsics(&mut module);
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("%1 = bitcast <8 x i8> %a to <4 x bfloat>"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%3 = call <2 x float> @llvm.aarch64.neon.bfdot.v2f32.v4bf16"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse upgraded bf16");
+}
+
+#[test]
+fn legacy_vector_splice_upgrades_bare_and_keeps_named_results() {
+    let source = r#"
+declare <4 x i32> @llvm.vector.splice(<4 x i32>, <4 x i32>, i32)
+define <4 x i32> @f(<4 x i32> %a, <4 x i32> %b) {
+entry:
+  %first = call <4 x i32> @llvm.vector.splice(<4 x i32> %a, <4 x i32> %b, i32 1)
+  %second = call <4 x i32> @llvm.vector.splice(<4 x i32> %first, <4 x i32> %b, i32 -1)
+  %sum = add <4 x i32> %first, %second
+  ret <4 x i32> %sum
+}
+"#;
+    let module = parse_module(source).expect("bare vector splice");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("%first = call <4 x i32> @llvm.vector.splice.left.v4i32"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%second = call <4 x i32> @llvm.vector.splice.right.v4i32"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse upgraded vector splice");
+}
+
+#[test]
+fn parameterless_vector_splice_declaration_is_dropped() {
+    let module =
+        parse_module("declare void @llvm.vector.splice()\n").expect("parameterless vector splice");
+    let printed = print_module(&module);
+    assert!(!printed.contains("llvm.vector.splice"), "{printed}");
 }

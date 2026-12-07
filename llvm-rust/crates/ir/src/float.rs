@@ -86,12 +86,19 @@ pub(crate) fn parse_special(text: &str, kind: FloatKind) -> Option<u128> {
         (SpecialClass::SignalingNan, parse_payload(payload)?)
     };
     if kind == FloatKind::PpcFp128 {
-        // LLVM's ppc_fp128 text parser drops NaN payloads and quiets signaling forms.
-        let class = match class {
-            SpecialClass::SignalingNan => SpecialClass::QuietNan,
-            class => class,
+        // LLVM's PPCDoubleDouble APFloat canonicalizes every NaN to quiet with
+        // an empty payload.
+        let class = if matches!(class, SpecialClass::Inf) {
+            class
+        } else {
+            SpecialClass::QuietNan
         };
-        let high = special_bits(&layout(FloatKind::Double)?, negative, class, 0);
+        let payload = if matches!(class, SpecialClass::QuietNan) {
+            0
+        } else {
+            payload
+        };
+        let high = special_bits(&layout(FloatKind::Double)?, negative, class, payload);
         return Some(high << 64);
     }
     let layout = layout(kind)?;
@@ -129,6 +136,18 @@ fn format_layout(bits: u128, layout: &Layout) -> Option<String> {
 
 /// Formats a special float bit pattern in LLVM's canonical text form.
 pub(crate) fn format_special(bits: u128, kind: FloatKind) -> Option<String> {
+    let value = match kind {
+        FloatKind::Half => Some(half_to_f64((bits & 0xffff) as u16)),
+        FloatKind::BFloat => Some(bfloat_to_f64((bits & 0xffff) as u16)),
+        FloatKind::Float => Some(f64::from(f32::from_bits((bits & 0xffff_ffff) as u32))),
+        FloatKind::Double => Some(f64::from_bits((bits & 0xffff_ffff_ffff_ffff) as u64)),
+        FloatKind::X86Fp80 => x86_to_f64_exact(bits),
+        FloatKind::Fp128 => fp128_to_f64_exact(bits),
+        FloatKind::PpcFp128 => ppc_to_f64_exact(bits),
+    };
+    if value == Some(0.0) {
+        return None;
+    }
     if kind == FloatKind::PpcFp128 {
         if bits as u64 != 0 {
             return None;
@@ -166,6 +185,46 @@ pub(crate) fn half_to_f64(bits: u16) -> f64 {
 /// Converts bfloat16 bits to a double.
 pub(crate) fn bfloat_to_f64(bits: u16) -> f64 {
     f64::from(f32::from_bits(u32::from(bits) << 16))
+}
+
+/// Formats a finite fp128 value in LLVM's decimal form, using the exponent
+/// range of the full 128-bit type rather than narrowing to `f64`.
+pub(crate) fn fp128_decimal_text(bits: u128) -> Option<String> {
+    let exp = ((bits >> 112) & 0x7fff) as i32;
+    if exp == 0x7fff {
+        return None;
+    }
+    let fraction = bits & ((1u128 << 112) - 1);
+    let sign = if bits >> 127 != 0 { "-" } else { "" };
+    if exp == 0 && fraction == 0 {
+        return Some(format!("{sign}0.000000e+00"));
+    }
+    let mantissa = if exp == 0 {
+        fraction
+    } else {
+        fraction | (1u128 << 112)
+    };
+    let exponent = if exp == 0 { -16382 } else { exp - 16383 };
+    let shift = 60;
+    let top = (mantissa >> shift) as f64;
+    let rest = (mantissa & ((1u128 << shift) - 1)) as f64 / (1u128 << shift) as f64;
+    let value = (top + rest) / (1u128 << 52) as f64;
+    let log10 = f64::from(exponent) * std::f64::consts::LOG10_2 + value.log10();
+    let mut decimal_exponent = log10.floor() as i32;
+    let mut digits = 10f64
+        .powf(log10 - f64::from(decimal_exponent) + 5.0)
+        .round();
+    if digits >= 1_000_000.0 {
+        digits /= 10.0;
+        decimal_exponent += 1;
+    }
+    let digits = digits as u64;
+    let text = format!("{digits:06}");
+    Some(format!(
+        "{sign}{}.{}0e{decimal_exponent:+03}",
+        &text[..1],
+        &text[1..]
+    ))
 }
 
 /// Returns the exact double value of an fp128 constant, when it is representable.

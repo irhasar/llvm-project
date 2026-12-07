@@ -7,6 +7,7 @@ use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
+use crate::module::DllStorageClass;
 use crate::ty::{INVALID_TYPE, TypeId};
 use crate::value::Operand;
 
@@ -219,7 +220,10 @@ struct FunctionExtras {
     block_order: Vec<BlockId>,
     align: Option<u64>,
     comdat: Option<Symbol>,
+    dll_storage: Option<DllStorageClass>,
     section: Option<Rc<str>>,
+    partition: Option<Rc<str>>,
+    preferred_align: Option<u64>,
     gc: Option<String>,
     attr_group: Option<u32>,
     personality: Option<Operand>,
@@ -237,7 +241,10 @@ impl FunctionExtras {
             && self.block_order.is_empty()
             && self.align.is_none()
             && self.comdat.is_none()
+            && self.dll_storage.is_none()
             && self.section.is_none()
+            && self.partition.is_none()
+            && self.preferred_align.is_none()
             && self.gc.is_none()
             && self.attr_group.is_none()
             && self.personality.is_none()
@@ -376,6 +383,48 @@ impl Function {
     #[inline]
     pub fn set_section(&mut self, section: Option<Rc<str>>) {
         self.set_extra(section, |extras| &mut extras.section);
+    }
+
+    /// Returns the partition name.
+    #[inline]
+    pub fn partition(&self) -> Option<&Rc<str>> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.partition.as_ref())
+    }
+
+    /// Sets the partition name.
+    #[inline]
+    pub fn set_partition(&mut self, partition: Option<Rc<str>>) {
+        self.set_extra(partition, |extras| &mut extras.partition);
+    }
+
+    /// Returns the preferred alignment.
+    #[inline]
+    pub fn preferred_align(&self) -> Option<u64> {
+        self.extra(|extras| extras.preferred_align)
+    }
+
+    /// Sets the preferred alignment.
+    #[inline]
+    pub fn set_preferred_align(&mut self, align: Option<u64>) {
+        self.set_extra(align, |extras| &mut extras.preferred_align);
+    }
+
+    /// Returns the DLL storage class.
+    #[inline]
+    pub fn dll_storage(&self) -> DllStorageClass {
+        self.extra(|extras| extras.dll_storage)
+            .unwrap_or(DllStorageClass::None)
+    }
+
+    /// Sets the DLL storage class.
+    #[inline]
+    pub fn set_dll_storage(&mut self, storage: DllStorageClass) {
+        self.set_extra(
+            (storage != DllStorageClass::None).then_some(storage),
+            |extras| &mut extras.dll_storage,
+        );
     }
 
     /// Returns the GC name.
@@ -576,6 +625,32 @@ impl Function {
     #[inline]
     pub fn param_count(&self) -> usize {
         self.param_count as usize
+    }
+
+    /// Replaces this function's signature with a more complete declaration's.
+    pub fn copy_signature_from(&mut self, other: &Function) {
+        self.ty = other.ty;
+        self.param_count = other.param_count;
+        self.locals = other.locals.clone();
+        self.calling_conv = other.calling_conv;
+        self.ret_attrs = Arc::clone(&other.ret_attrs);
+        self.attrs = Arc::clone(&other.attrs);
+        if let Some(other_extras) = &other.extras {
+            self.extras_mut().param_attrs = other_extras.param_attrs.clone();
+        }
+    }
+
+    /// Replaces this function's signature and parameter locals.
+    pub fn replace_signature(&mut self, ty: TypeId, params: &[(Option<Symbol>, TypeId)]) {
+        self.ty = ty;
+        self.param_count = 0;
+        self.locals.clear();
+        if let Some(extras) = &mut self.extras {
+            extras.param_attrs.clear();
+        }
+        for (name, ty) in params {
+            self.add_param(*name, *ty, empty_attributes());
+        }
     }
 
     /// Returns the attributes of parameter `index`.
@@ -911,6 +986,19 @@ impl Function {
         self.blocks[id].set_name(Some(name));
     }
 
+    /// Moves a block immediately before `before` in definition order.
+    pub fn move_block_before(&mut self, block: BlockId, before: BlockId) {
+        let mut order: Vec<BlockId> = self.blocks_in_order().map(|(id, _)| id).collect();
+        order.retain(|id| *id != block);
+        let position = order
+            .iter()
+            .position(|id| *id == before)
+            .unwrap_or(order.len());
+        order.insert(position, block);
+        self.extras_mut().block_order = order;
+        self.blocks_reordered = true;
+    }
+
     /// Adds an instruction to a block and returns its handle.
     #[inline]
     pub fn add_inst(&mut self, block: BlockId, instruction: Instruction) -> InstId {
@@ -918,6 +1006,14 @@ impl Function {
         self.inst_results.push(NO_RESULT);
         self.blocks[block].insts.push(id);
         id
+    }
+
+    /// Removes an instruction from its block. The arena slot is retained.
+    pub fn remove_inst(&mut self, block: BlockId, inst: InstId) {
+        self.blocks[block].insts.retain(|&id| id != inst);
+        self.set_inst_result(inst, None);
+        self.insts[inst].set_metadata(Vec::new());
+        self.insts[inst].set_debug_records(Vec::new());
     }
 
     /// Reserves room for instruction bodies and their result slots.
@@ -1277,6 +1373,45 @@ macro_rules! calling_convs {
     };
 }
 
+/// Maps a RISC-V vector-length-specific calling convention VLEN to its LLVM
+/// calling-convention number.
+pub fn riscv_vls_cc_from_vlen(vlen: u32) -> Option<u32> {
+    Some(match vlen {
+        32 => 112,
+        64 => 113,
+        128 => 114,
+        256 => 115,
+        512 => 116,
+        1024 => 117,
+        2048 => 118,
+        4096 => 119,
+        8192 => 120,
+        16384 => 121,
+        32768 => 122,
+        65536 => 123,
+        _ => return None,
+    })
+}
+
+/// Returns the VLEN encoded in a RISC-V VLS calling convention number.
+pub fn riscv_vls_cc_vlen(id: u32) -> Option<u32> {
+    Some(match id {
+        112 => 32,
+        113 => 64,
+        114 => 128,
+        115 => 256,
+        116 => 512,
+        117 => 1024,
+        118 => 2048,
+        119 => 4096,
+        120 => 8192,
+        121 => 16384,
+        122 => 32768,
+        123 => 65536,
+        _ => return None,
+    })
+}
+
 calling_convs! {
     (8, "fastcc"),
     (9, "coldcc"),
@@ -1331,4 +1466,5 @@ calling_convs! {
     (106, "m68k_rtdcc"),
     (107, "graalcc"),
     (110, "riscv_vector_cc"),
+    (124, "amdgpu_gfx_whole_wave"),
 }

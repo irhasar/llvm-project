@@ -7,9 +7,14 @@ use std::rc::Rc;
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
-use crate::function::{FuncId, Function, LocalId};
-use crate::inst::{InstKind, Instruction, MetadataAttachment};
+use crate::debug::{DebugKind, DebugNode};
+use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
+use crate::inst::{
+    BinOp, CastOp, FastMath, FcmpPred, GepIndex, IcmpPred, InstId, InstKind, Instruction, IntFlags,
+    MetadataAttachment,
+};
 use crate::linkage::{Linkage, Visibility};
+use crate::summary::ModuleSummary;
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
 
@@ -31,6 +36,61 @@ impl GlobalKind {
     }
 }
 
+/// Windows DLL storage class for a global value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DllStorageClass {
+    #[default]
+    None,
+    Import,
+    Export,
+}
+
+/// Canonicalizes legacy Objective-C category list section names.
+///
+/// Older frontends emitted `__DATA,__objc_catlist,...` without spaces. LLVM
+/// trims each comma-separated component so that equivalent sections compare
+/// equal.
+pub fn canonicalize_section_name(section: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !section.starts_with("__DATA, __objc_catlist") {
+        return Cow::Borrowed(section);
+    }
+    let mut canonical = String::with_capacity(section.len());
+    for (index, component) in section.split(',').enumerate() {
+        if index > 0 {
+            canonical.push(',');
+        }
+        canonical.push_str(component.trim());
+    }
+    Cow::Owned(canonical)
+}
+
+impl DllStorageClass {
+    pub const fn as_str(self) -> Option<&'static str> {
+        Some(match self {
+            Self::None => return None,
+            Self::Import => "dllimport",
+            Self::Export => "dllexport",
+        })
+    }
+
+    pub const fn bitcode_code(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Import => 1,
+            Self::Export => 2,
+        }
+    }
+
+    pub const fn from_bitcode(code: u64) -> Self {
+        match code {
+            1 => Self::Import,
+            2 => Self::Export,
+            _ => Self::None,
+        }
+    }
+}
+
 /// A global variable, alias, or ifunc definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Global {
@@ -43,6 +103,7 @@ pub struct Global {
     pub init: Option<ConstId>,
     pub linkage: Linkage,
     pub visibility: Visibility,
+    pub dll_storage: DllStorageClass,
     pub is_const: bool,
     pub tls_model: ThreadLocal,
     pub unnamed_addr: bool,
@@ -59,6 +120,7 @@ pub struct Global {
     pub sanitize_memtag: bool,
     pub sanitize_address_dyninit: bool,
     pub comdat: Option<Symbol>,
+    pub attr_group: Option<u32>,
     pub metadata: Option<Box<Vec<MetadataAttachment>>>,
 }
 
@@ -455,13 +517,40 @@ impl ThreadLocal {
     }
 }
 
+/// A value whose use-list order is preserved in bitcode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UseListTarget {
+    Local(LocalId),
+    Const(ConstId),
+    Global(GlobalId),
+    Function(FuncId),
+    Block(BlockId),
+}
+
+/// One `uselistorder` directive.
+#[derive(Clone, Debug)]
+pub struct UseListOrder {
+    pub function: Option<FuncId>,
+    pub target: UseListTarget,
+    pub indices: Vec<u32>,
+}
+
+/// One `module asm` fragment together with its target properties.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleAsm {
+    pub text: Vec<u8>,
+    pub target_features: Option<String>,
+    pub target_cpu: Option<String>,
+}
+
 /// One LLVM module.
 #[derive(Debug, Default)]
 pub struct Module {
     pub source_filename: Option<String>,
+    pub summary: Option<ModuleSummary>,
     pub target_triple: Option<String>,
     pub data_layout: Option<String>,
-    pub module_asm: Vec<String>,
+    pub module_asm: Vec<ModuleAsm>,
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
     pub named_metadata: Vec<(Symbol, Vec<MetadataId>)>,
@@ -496,6 +585,7 @@ pub struct Module {
     unnamed_global_slots: FastHashMap<GlobalId, u32>,
     unnamed_function_slots: FastHashMap<FuncId, u32>,
     sync_scopes: Vec<Symbol>,
+    pub use_list_orders: Vec<UseListOrder>,
 }
 
 fn ids_in_order<K: Copy>(ids: &[K], order: &[u32], index: impl Fn(K) -> usize) -> bool {
@@ -513,6 +603,18 @@ fn ids_in_order<K: Copy>(ids: &[K], order: &[u32], index: impl Fn(K) -> usize) -
 }
 
 impl Module {
+    /// Returns true when the module has anything to print after its header.
+    pub fn has_body(&self) -> bool {
+        !self.module_asm.is_empty()
+            || self.named_types.iter().any(|&id| self.types.is_defined(id))
+            || !self.globals.is_empty()
+            || !self.functions.is_empty()
+            || !self.comdats.is_empty()
+            || !self.attr_groups().is_empty()
+            || !self.metadata_nodes.is_empty()
+            || !self.named_metadata.is_empty()
+            || self.summary.is_some()
+    }
     /// Creates an empty module.
     pub fn new() -> Self {
         Self::default()
@@ -783,6 +885,8 @@ impl Module {
         self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values, &order);
         self.mark_self_referential_metadata_distinct(&canonical);
         self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
+        self.uniquify_debug_metadata(&ids, &mut canonical);
+        self.uniquify_generic_debug_metadata(&ids, &mut canonical);
         if canonical.iter().all(|(id, target)| id == target) {
             return;
         }
@@ -799,15 +903,21 @@ impl Module {
 
         let node_ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
         for id in node_ids {
-            if let Metadata::Node { operands, .. } = self.metadata.get_mut(id) {
-                for operand in operands {
-                    match operand {
-                        MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
-                            *child = resolved_metadata_id(&canonical, *child);
+            match self.metadata.get_mut(id) {
+                Metadata::Node { operands, .. } => {
+                    for operand in operands {
+                        match operand {
+                            MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                                *child = resolved_metadata_id(&canonical, *child);
+                            }
+                            MetadataOperand::Null => {}
                         }
-                        MetadataOperand::Null => {}
                     }
                 }
+                Metadata::Debug(node) => {
+                    node.remap_metadata_refs(|child| resolved_metadata_id(&canonical, child));
+                }
+                _ => {}
             }
         }
         for (_, roots) in &mut self.named_metadata {
@@ -851,6 +961,172 @@ impl Module {
             if !attachments.is_empty() {
                 remap_attachment_list(&mut attachments, |id| resolved_metadata_id(&canonical, id));
                 self.globals[global_id].set_metadata(attachments);
+            }
+        }
+    }
+
+    /// Merges duplicate non-distinct `GenericDINode`s.
+    ///
+    /// Specialized debug nodes are canonicalized one at a time above, so their
+    /// children need a second pass before equal generic nodes can share an
+    /// identity. Empty tuple operands are normalized because LLVM writes `!{}`
+    /// and an equivalent numbered node with the same identity.
+    fn uniquify_generic_debug_metadata(
+        &mut self,
+        ids: &[MetadataId],
+        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+    ) {
+        let empty = ids.iter().copied().find(|&id| {
+            matches!(
+                self.metadata(resolved_metadata_id(canonical, id)),
+                Metadata::Node {
+                    distinct: false,
+                    operands,
+                } if operands.is_empty()
+            )
+        });
+        loop {
+            let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<MetadataId>), MetadataId> =
+                FastHashMap::default();
+            let mut changed = false;
+            for &id in ids {
+                if resolved_metadata_id(canonical, id) != id {
+                    continue;
+                }
+                let Metadata::Debug(node) = self.metadata(id) else {
+                    continue;
+                };
+                if node.distinct {
+                    continue;
+                }
+                let DebugKind::Generic {
+                    tag,
+                    header,
+                    operands,
+                } = &node.kind
+                else {
+                    continue;
+                };
+                let normalize = |child: MetadataId| {
+                    let child = resolved_metadata_id(canonical, child);
+                    match self.metadata(child) {
+                        Metadata::Node {
+                            distinct: false,
+                            operands,
+                        } if operands.is_empty() => empty.unwrap_or(child),
+                        _ => child,
+                    }
+                };
+                let header = header.map(normalize);
+                let operands: Vec<MetadataId> = operands.iter().copied().map(normalize).collect();
+                if header == Some(id) || operands.contains(&id) {
+                    continue;
+                }
+                let key = (*tag, header, operands);
+                if let Some(&existing) = seen.get(&key) {
+                    canonical.insert(id, existing);
+                    changed = true;
+                } else {
+                    seen.insert(key, id);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn is_identified_composite(&self, id: MetadataId) -> bool {
+        let Metadata::Debug(node) = self.metadata(id) else {
+            return false;
+        };
+        let DebugKind::CompositeType {
+            identifier: Some(identifier),
+            ..
+        } = &node.kind
+        else {
+            return false;
+        };
+        matches!(self.metadata(*identifier), Metadata::String(text) if !text.is_empty())
+    }
+
+    /// Members of an ODR-identified composite type are uniqued without their
+    /// file and line, so the same field from another translation unit keeps
+    /// one identity.
+    fn odr_member_key(
+        &self,
+        node: &DebugNode,
+        canonical: &FastHashMap<MetadataId, MetadataId>,
+    ) -> Option<DebugKind> {
+        let (scope, mut key) = match &node.kind {
+            kind @ DebugKind::DerivedType { scope, .. } => (scope, kind.clone()),
+            kind @ DebugKind::Subprogram { scope, .. } => (scope, kind.clone()),
+            _ => return None,
+        };
+        if !self.is_identified_composite(resolved_metadata_id(canonical, (*scope)?)) {
+            return None;
+        }
+        match &mut key {
+            DebugKind::DerivedType { file, line, .. }
+            | DebugKind::Subprogram { file, line, .. } => {
+                *file = None;
+                *line = 0;
+            }
+            _ => unreachable!("member key kind changed"),
+        }
+        Some(key)
+    }
+
+    /// Merges duplicate non-distinct specialized debug nodes.
+    ///
+    /// LLVM uniquifies every non-distinct `MDNode`, including the specialized
+    /// subclasses. Children are resolved before comparing, and the loop runs to
+    /// a fixed point so a merge can expose two newly equal parents.
+    fn uniquify_debug_metadata(
+        &mut self,
+        ids: &[MetadataId],
+        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+    ) {
+        loop {
+            let mut seen: FastHashMap<crate::debug::DebugKind, MetadataId> = FastHashMap::default();
+            let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> =
+                FastHashMap::default();
+            let mut changed = false;
+            for &id in ids {
+                if resolved_metadata_id(canonical, id) != id {
+                    continue;
+                }
+                let Metadata::Debug(node) = self.metadata(id) else {
+                    continue;
+                };
+                if node.distinct {
+                    continue;
+                }
+                let mut node = node.clone();
+                node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                let mut refs = Vec::new();
+                node.push_metadata_refs(&mut refs);
+                if refs.contains(&id) {
+                    continue;
+                }
+                if let Some(&existing) = seen.get(&node.kind) {
+                    canonical.insert(id, existing);
+                    changed = true;
+                    continue;
+                }
+                seen.insert(node.kind.clone(), id);
+                let Some(key) = self.odr_member_key(&node, canonical) else {
+                    continue;
+                };
+                if let Some(&existing) = odr_seen.get(&key) {
+                    canonical.insert(id, existing);
+                    changed = true;
+                } else {
+                    odr_seen.insert(key, id);
+                }
+            }
+            if !changed {
+                break;
             }
         }
     }
@@ -1013,10 +1289,20 @@ impl Module {
                             if resolved_metadata_id(canonical, *child) == id
                     )
                 }),
+                Metadata::Debug(node) => {
+                    let mut refs = Vec::new();
+                    node.push_metadata_refs(&mut refs);
+                    refs.into_iter()
+                        .any(|child| resolved_metadata_id(canonical, child) == id)
+                }
                 _ => false,
             };
-            if self_referential && let Metadata::Node { distinct, .. } = self.metadata.get_mut(id) {
-                *distinct = true;
+            if self_referential {
+                match self.metadata.get_mut(id) {
+                    Metadata::Node { distinct, .. } => *distinct = true,
+                    Metadata::Debug(node) => node.distinct = true,
+                    _ => {}
+                }
             }
         }
     }
@@ -1416,12 +1702,15 @@ impl Module {
     /// Returns the canonical order and the live set from a single traversal.
     pub fn live_metadata_in_order(&self) -> (Vec<MetadataId>, FastHashSet<MetadataId>) {
         let ordered = self.ordered_metadata();
-        let live = self.live_metadata_with_order(ordered.clone());
+        let live = self.live_metadata_with_order(Vec::new());
         (ordered, live)
     }
 
     fn live_metadata_with_order(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
         let mut live = FastHashSet::default();
+        for (_, roots) in &self.named_metadata {
+            stack.extend(roots.iter().copied());
+        }
         for (_, global) in self.globals.iter() {
             for attachment in global.metadata() {
                 stack.push(attachment.node);
@@ -1540,9 +1829,26 @@ impl Module {
     /// Metadata nodes in LLVM's printer order: depth-first from named roots,
     /// then remaining definitions in record order.
     pub fn ordered_metadata(&self) -> Vec<MetadataId> {
+        let live = self.live_metadata_with_order(Vec::new());
         let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
         let mut seen = FastHashSet::default();
         let mut stack = Vec::new();
+        let mut global_roots = Vec::new();
+        for (_, global) in self.globals.iter() {
+            for attachment in global.metadata() {
+                if self.is_printable_metadata(attachment.node) {
+                    global_roots.push(attachment.node);
+                }
+            }
+        }
+        stack.extend(global_roots.into_iter().rev());
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            ordered.push(id);
+            self.push_printable_metadata_children(id, &mut stack);
+        }
         for (_, roots) in &self.named_metadata {
             for root in roots.iter().rev() {
                 if self.is_printable_metadata(*root) {
@@ -1557,18 +1863,11 @@ impl Module {
                 self.push_printable_metadata_children(id, &mut stack);
             }
         }
-        let mut attachment_roots = Vec::new();
-        for (_, global) in self.globals.iter() {
-            for attachment in global.metadata() {
-                if self.is_printable_metadata(attachment.node) {
-                    attachment_roots.push(attachment.node);
-                }
-            }
-        }
+        let mut function_roots = Vec::new();
         for (_, function) in self.functions.iter() {
             for attachment in function.metadata() {
                 if self.is_printable_metadata(attachment.node) {
-                    attachment_roots.push(attachment.node);
+                    function_roots.push(attachment.node);
                 }
             }
             for (_, inst) in function.insts.iter() {
@@ -1577,18 +1876,40 @@ impl Module {
                     record.push_metadata_refs(&mut refs);
                     for id in refs {
                         if self.is_printable_metadata(id) {
-                            attachment_roots.push(id);
+                            function_roots.push(id);
                         }
                     }
                 }
                 for attachment in inst.metadata() {
                     if self.is_printable_metadata(attachment.node) {
-                        attachment_roots.push(attachment.node);
+                        function_roots.push(attachment.node);
+                    }
+                }
+                let data = match &inst.kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::Invoke { data, .. }
+                    | InstKind::CallBr { data, .. } => data,
+                    _ => continue,
+                };
+                for arg in &data.args {
+                    if let OperandKind::Metadata(id) = arg.kind()
+                        && matches!(self.metadata(id), Metadata::Node { .. })
+                    {
+                        function_roots.push(id);
+                    }
+                }
+                for bundle in &data.operand_bundles {
+                    for input in &bundle.inputs {
+                        if let OperandKind::Metadata(id) = input.kind()
+                            && matches!(self.metadata(id), Metadata::Node { .. })
+                        {
+                            function_roots.push(id);
+                        }
                     }
                 }
             }
         }
-        stack.extend(attachment_roots.into_iter().rev());
+        stack.extend(function_roots.into_iter().rev());
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
                 continue;
@@ -1597,7 +1918,8 @@ impl Module {
             self.push_printable_metadata_children(id, &mut stack);
         }
         for id in &self.metadata_nodes {
-            if seen.insert(*id)
+            if live.contains(id)
+                && seen.insert(*id)
                 && (self.is_printable_metadata(*id)
                     || matches!(
                         self.metadata(*id),
@@ -1616,6 +1938,7 @@ impl Module {
             };
             for operand in operands.iter().rev() {
                 if let MetadataOperand::Inline(child) = operand
+                    && live.contains(child)
                     && self.is_printable_metadata(*child)
                 {
                     inline.push(*child);
@@ -1643,6 +1966,1032 @@ impl Module {
         }
         self.named_metadata.push((name, nodes));
         true
+    }
+
+    /// Returns the `"Debug Info Version"` module flag, if present.
+    pub fn debug_info_version(&self) -> Option<u128> {
+        for (name, roots) in &self.named_metadata {
+            if self.name(*name) != "llvm.module.flags" {
+                continue;
+            }
+            for root in roots {
+                let Metadata::Node { operands, .. } = self.metadata(*root) else {
+                    continue;
+                };
+                if operands.len() < 3 {
+                    continue;
+                }
+                let key = match operands[1] {
+                    MetadataOperand::Inline(key) | MetadataOperand::Node(key) => key,
+                    MetadataOperand::Null => continue,
+                };
+                let Metadata::String(key) = self.metadata(key) else {
+                    continue;
+                };
+                if key.as_ref() != b"Debug Info Version" {
+                    continue;
+                }
+                let value = match operands[2] {
+                    MetadataOperand::Inline(value) | MetadataOperand::Node(value) => value,
+                    MetadataOperand::Null => continue,
+                };
+                if let Metadata::Value { value, .. } = self.metadata(value)
+                    && let ConstKind::Int(bits) = self.constant(*value).kind
+                {
+                    return Some(bits);
+                }
+            }
+        }
+        None
+    }
+
+    /// Inserts the external-linkage GUID that newer `cfi.functions` entries
+    /// carry between the linkage byte and the type-id node.
+    pub fn upgrade_cfi_functions_metadata(&mut self) {
+        let Some((_, roots)) = self
+            .named_metadata
+            .iter()
+            .find(|(name, _)| self.name(*name) == "cfi.functions")
+        else {
+            return;
+        };
+        let roots = roots.clone();
+        let has_guid = roots.first().is_some_and(|root| {
+            matches!(
+                self.metadata(*root),
+                Metadata::Node { operands, .. }
+                    if operands.len() >= 3
+                        && matches!(
+                            operands[2],
+                            MetadataOperand::Inline(id) | MetadataOperand::Node(id)
+                                if matches!(
+                                    self.metadata(id),
+                                    Metadata::Value { ty, .. }
+                                        if matches!(self.types.get(*ty), Type::Int(64))
+                                )
+                        )
+            )
+        });
+        if has_guid {
+            return;
+        }
+        let i64_ty = self.types.int(64);
+        for root in roots {
+            let (name, mut operands) = match self.metadata(root) {
+                Metadata::Node { operands, .. } if operands.len() >= 2 => {
+                    let name = match operands[0] {
+                        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
+                            match self.metadata(id) {
+                                Metadata::String(bytes) => Some(bytes.clone()),
+                                _ => None,
+                            }
+                        }
+                        MetadataOperand::Null => None,
+                    };
+                    let Some(name) = name else { continue };
+                    (name, operands.clone())
+                }
+                _ => continue,
+            };
+            let name = name.strip_prefix(&[1]).unwrap_or(&name);
+            let guid = crate::summary::guid(&String::from_utf8_lossy(name));
+            let constant = self.add_constant(Constant {
+                ty: i64_ty,
+                kind: ConstKind::Int(u128::from(guid)),
+            });
+            let value = self.add_metadata_value(i64_ty, constant);
+            operands.insert(2, MetadataOperand::Node(value));
+            if let Metadata::Node {
+                operands: node_operands,
+                ..
+            } = &mut self.metadata[root]
+            {
+                *node_operands = operands;
+            }
+        }
+    }
+
+    /// Drops debug info when the module does not declare a valid version.
+    ///
+    /// LLVM warns and discards all debug info in this case. Keeping it would
+    /// emit bitcode that the C++ reader rejects. Text input may omit the flag
+    /// while still carrying intentionally invalid attachments that the
+    /// verifier must reject, so only bitcode readers treat a missing flag as
+    /// invalid.
+    fn debug_info_has_issues(&self) -> bool {
+        let debug_cu_roots: FastHashSet<MetadataId> = self
+            .named_metadata
+            .iter()
+            .filter(|(name, _)| self.name(*name) == "llvm.dbg.cu")
+            .flat_map(|(_, roots)| roots.iter().copied())
+            .collect();
+        for (name, _) in &self.named_metadata {
+            let name = self.name(*name);
+            if name.starts_with("llvm.dbg.") && name != "llvm.dbg.cu" {
+                return true;
+            }
+        }
+        for (id, metadata) in self.metadata.iter() {
+            if let Metadata::Debug(node) = metadata {
+                if matches!(node.kind, crate::debug::DebugKind::CompileUnit { .. })
+                    && !debug_cu_roots.contains(&id)
+                {
+                    return true;
+                }
+                match &node.kind {
+                    crate::debug::DebugKind::Expression { elements }
+                        if !crate::verify::valid_di_expression(elements) =>
+                    {
+                        return true;
+                    }
+                    crate::debug::DebugKind::CompositeType { flags, .. }
+                        if flags & (1 << 4) != 0 =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let local_scope = |id: MetadataId| {
+            matches!(
+                self.metadata(id),
+                Metadata::Debug(node)
+                    if matches!(
+                        node.kind,
+                        crate::debug::DebugKind::Subprogram { .. }
+                            | crate::debug::DebugKind::LexicalBlock { .. }
+                            | crate::debug::DebugKind::LexicalBlockFile { .. }
+                            | crate::debug::DebugKind::Label { .. }
+                    )
+            )
+        };
+        let metadata_list = |id: MetadataId| {
+            let Metadata::Node { operands, .. } = self.metadata(id) else {
+                return Vec::new();
+            };
+            operands
+                .iter()
+                .filter_map(|operand| match operand {
+                    MetadataOperand::Inline(child) | MetadataOperand::Node(child) => Some(*child),
+                    MetadataOperand::Null => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let metadata_has_null = |id: MetadataId| {
+            let Metadata::Node { operands, .. } = self.metadata(id) else {
+                return false;
+            };
+            operands
+                .iter()
+                .any(|operand| matches!(operand, MetadataOperand::Null))
+        };
+        let is_type = |id: MetadataId| {
+            matches!(
+                self.metadata(id),
+                Metadata::Debug(node)
+                    if matches!(
+                        node.kind,
+                        crate::debug::DebugKind::BasicType { .. }
+                            | crate::debug::DebugKind::StringType { .. }
+                            | crate::debug::DebugKind::SubroutineType { .. }
+                            | crate::debug::DebugKind::DerivedType { .. }
+                            | crate::debug::DebugKind::CompositeType { .. }
+                            | crate::debug::DebugKind::FixedPointType { .. }
+                            | crate::debug::DebugKind::SubrangeType { .. }
+                    )
+            )
+        };
+        let is_subrange_bound = |id: MetadataId| {
+            matches!(
+                self.metadata(id),
+                Metadata::Debug(node)
+                    if matches!(
+                        node.kind,
+                        crate::debug::DebugKind::LocalVariable { .. }
+                            | crate::debug::DebugKind::Expression { .. }
+                    )
+            ) || matches!(
+                self.metadata(id),
+                Metadata::Value { ty, value }
+                    if matches!(self.types.get(*ty), Type::Int(_))
+                        && matches!(
+                            self.constant(*value).kind,
+                            crate::constant::ConstKind::Int(_)
+                        )
+            )
+        };
+        let file_of = |kind: &crate::debug::DebugKind| match kind {
+            crate::debug::DebugKind::BasicType { file, .. }
+            | crate::debug::DebugKind::Subprogram { file, .. }
+            | crate::debug::DebugKind::LocalVariable { file, .. }
+            | crate::debug::DebugKind::LexicalBlock { file, .. }
+            | crate::debug::DebugKind::LexicalBlockFile { file, .. }
+            | crate::debug::DebugKind::Label { file, .. }
+            | crate::debug::DebugKind::ImportedEntity { file, .. }
+            | crate::debug::DebugKind::GlobalVariable { file, .. }
+            | crate::debug::DebugKind::DerivedType { file, .. }
+            | crate::debug::DebugKind::CompositeType { file, .. }
+            | crate::debug::DebugKind::FixedPointType { file, .. }
+            | crate::debug::DebugKind::SubrangeType { file, .. }
+            | crate::debug::DebugKind::CommonBlock { file, .. }
+            | crate::debug::DebugKind::Module { file, .. }
+            | crate::debug::DebugKind::ObjCProperty { file, .. } => *file,
+            _ => None,
+        };
+        let line_of = |kind: &crate::debug::DebugKind| match kind {
+            crate::debug::DebugKind::BasicType { line, .. }
+            | crate::debug::DebugKind::Subprogram { line, .. }
+            | crate::debug::DebugKind::LocalVariable { line, .. }
+            | crate::debug::DebugKind::LexicalBlock { line, .. }
+            | crate::debug::DebugKind::Label { line, .. }
+            | crate::debug::DebugKind::ImportedEntity { line, .. }
+            | crate::debug::DebugKind::GlobalVariable { line, .. }
+            | crate::debug::DebugKind::DerivedType { line, .. }
+            | crate::debug::DebugKind::CompositeType { line, .. }
+            | crate::debug::DebugKind::FixedPointType { line, .. }
+            | crate::debug::DebugKind::SubrangeType { line, .. }
+            | crate::debug::DebugKind::CommonBlock { line, .. }
+            | crate::debug::DebugKind::Module { line, .. }
+            | crate::debug::DebugKind::ObjCProperty { line, .. } => *line,
+            _ => 0,
+        };
+        let scope_subprogram = |mut id: MetadataId| -> Option<MetadataId> {
+            loop {
+                match self.metadata(id) {
+                    Metadata::Debug(node) => match &node.kind {
+                        crate::debug::DebugKind::Subprogram { .. } => return Some(id),
+                        crate::debug::DebugKind::LexicalBlock { scope, .. }
+                        | crate::debug::DebugKind::LexicalBlockFile { scope, .. } => {
+                            id = (*scope)?;
+                        }
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+        };
+        for root in &debug_cu_roots {
+            if !matches!(
+                self.metadata(*root),
+                Metadata::Debug(node)
+                    if matches!(node.kind, crate::debug::DebugKind::CompileUnit { .. })
+            ) {
+                return true;
+            }
+        }
+        for (_, function) in self.functions.iter() {
+            let function_sp = function
+                .metadata()
+                .iter()
+                .find(|attachment| attachment.kind == "dbg")
+                .and_then(|attachment| match self.metadata(attachment.node) {
+                    Metadata::Debug(node)
+                        if matches!(node.kind, crate::debug::DebugKind::Subprogram { .. }) =>
+                    {
+                        Some(attachment.node)
+                    }
+                    _ => None,
+                });
+            let Some(function_sp) = function_sp else {
+                continue;
+            };
+            for (_, inst) in function.insts.iter() {
+                for record in inst.debug_records() {
+                    let Some(expression) = record.expression else {
+                        continue;
+                    };
+                    let has_entry_value = matches!(
+                        self.metadata(expression),
+                        Metadata::Debug(node)
+                            if matches!(
+                                &node.kind,
+                                crate::debug::DebugKind::Expression { elements }
+                                    if elements.first() == Some(&0x1003)
+                            )
+                    );
+                    if !has_entry_value {
+                        continue;
+                    }
+                    let valid = match record.location.map(|id| self.metadata(id)) {
+                        Some(Metadata::LocalValue { local, .. }) => {
+                            let index = *local as usize;
+                            index < function.param_count()
+                                && function.param_attrs_arc(index).is_some_and(|attrs| {
+                                    attrs.iter().any(|attr| attr.0.contains("swiftasync"))
+                                })
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        return true;
+                    }
+                }
+                if let crate::inst::InstKind::Call { data, .. } = &inst.kind
+                    && !inst
+                        .metadata()
+                        .iter()
+                        .any(|attachment| attachment.kind == "dbg")
+                    && let OperandKind::Function(callee) = data.callee.kind()
+                {
+                    let callee = &self.functions[callee];
+                    if !callee.is_declaration
+                        && !matches!(
+                            callee.linkage,
+                            crate::linkage::Linkage::Weak | crate::linkage::Linkage::WeakOdr
+                        )
+                        && callee.metadata().iter().any(|attachment| {
+                            attachment.kind == "dbg"
+                                && matches!(
+                                    self.metadata(attachment.node),
+                                    Metadata::Debug(node)
+                                        if matches!(
+                                            node.kind,
+                                            crate::debug::DebugKind::Subprogram { .. }
+                                        )
+                                )
+                        })
+                    {
+                        return true;
+                    }
+                }
+                for attachment in inst.metadata() {
+                    if attachment.kind == "DIAssignID"
+                        && !matches!(
+                            inst.kind,
+                            crate::inst::InstKind::Store { .. }
+                                | crate::inst::InstKind::Alloca { .. }
+                        )
+                        && !matches!(
+                            &inst.kind,
+                            crate::inst::InstKind::Call { data, .. }
+                                if matches!(
+                                    data.callee.kind(),
+                                    OperandKind::Function(callee)
+                                        if self.name(self.functions[callee].name)
+                                            .starts_with("llvm.")
+                                )
+                        )
+                    {
+                        return true;
+                    }
+                    let mut stack = vec![attachment.node];
+                    let mut visited = FastHashSet::default();
+                    while let Some(id) = stack.pop() {
+                        if !visited.insert(id) {
+                            continue;
+                        }
+                        match self.metadata(id) {
+                            Metadata::Debug(node) => {
+                                if let crate::debug::DebugKind::Location { scope, .. } = &node.kind
+                                    && attachment.kind == "dbg"
+                                    && scope.and_then(scope_subprogram) != Some(function_sp)
+                                {
+                                    return true;
+                                }
+                            }
+                            Metadata::Node { operands, .. } => {
+                                for operand in operands {
+                                    match operand {
+                                        MetadataOperand::Inline(child)
+                                        | MetadataOperand::Node(child) => stack.push(*child),
+                                        MetadataOperand::Null => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        for (_, metadata) in self.metadata.iter() {
+            let Metadata::Debug(node) = metadata else {
+                continue;
+            };
+            if let Some(file) = file_of(&node.kind)
+                && !matches!(
+                    self.metadata(file),
+                    Metadata::Debug(node) if matches!(node.kind, crate::debug::DebugKind::File { .. })
+                )
+            {
+                return true;
+            }
+            if line_of(&node.kind) != 0
+                && file_of(&node.kind).is_none()
+                && !matches!(node.kind, crate::debug::DebugKind::ImportedEntity { .. })
+            {
+                return true;
+            }
+            match &node.kind {
+                crate::debug::DebugKind::DerivedType {
+                    base_type: Some(base_type),
+                    ..
+                }
+                | crate::debug::DebugKind::CompositeType {
+                    base_type: Some(base_type),
+                    ..
+                } => {
+                    if !is_type(*base_type) {
+                        return true;
+                    }
+                }
+                crate::debug::DebugKind::Subrange {
+                    count,
+                    lower_bound,
+                    upper_bound,
+                    stride,
+                }
+                | crate::debug::DebugKind::GenericSubrange {
+                    count,
+                    lower_bound,
+                    upper_bound,
+                    stride,
+                } => {
+                    for value in [count, lower_bound, upper_bound, stride]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if !is_subrange_bound(*value) {
+                            return true;
+                        }
+                    }
+                }
+                crate::debug::DebugKind::LocalVariable { scope, arg, .. } if *arg > 0 => {
+                    let Some(sp) = scope.and_then(scope_subprogram) else {
+                        return true;
+                    };
+                    if let Some((_, function)) = self.functions.iter().find(|(_, function)| {
+                        function
+                            .metadata()
+                            .iter()
+                            .any(|attachment| attachment.kind == "dbg" && attachment.node == sp)
+                    }) && *arg as usize > function.param_count()
+                    {
+                        return true;
+                    }
+                }
+                crate::debug::DebugKind::GlobalVariable { scope, .. } => {
+                    if scope.is_none() {
+                        return true;
+                    }
+                }
+                crate::debug::DebugKind::GlobalVariableExpression {
+                    expression: Some(expression),
+                    ..
+                } => {
+                    if matches!(
+                        self.metadata(*expression),
+                        Metadata::Debug(node)
+                            if matches!(
+                                &node.kind,
+                                crate::debug::DebugKind::Expression { elements }
+                                    if elements.contains(&0x1000)
+                            )
+                    ) {
+                        return true;
+                    }
+                }
+                crate::debug::DebugKind::File {
+                    checksum_kind,
+                    checksum,
+                    ..
+                } => {
+                    if *checksum_kind != 0 {
+                        let expected = match *checksum_kind {
+                            1 => 32,
+                            2 => 40,
+                            3 => 64,
+                            _ => return true,
+                        };
+                        let Some(checksum) = *checksum else {
+                            return true;
+                        };
+                        let Metadata::String(text) = self.metadata(checksum) else {
+                            return true;
+                        };
+                        if text.len() != expected || !text.iter().all(u8::is_ascii_hexdigit) {
+                            return true;
+                        }
+                    }
+                }
+                crate::debug::DebugKind::CompileUnit {
+                    globals,
+                    retained_types,
+                    enums,
+                    ..
+                } => {
+                    if let Some(globals) = *globals {
+                        if metadata_has_null(globals) {
+                            return true;
+                        }
+                        for id in metadata_list(globals) {
+                            if !matches!(
+                                self.metadata(id),
+                                Metadata::Debug(node)
+                                    if matches!(
+                                        node.kind,
+                                        crate::debug::DebugKind::GlobalVariableExpression { .. }
+                                    )
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                    if let Some(retained_types) = *retained_types {
+                        if metadata_has_null(retained_types) {
+                            return true;
+                        }
+                        for id in metadata_list(retained_types) {
+                            if !is_type(id) {
+                                return true;
+                            }
+                        }
+                    }
+                    if let Some(enums) = *enums {
+                        if metadata_has_null(enums) {
+                            return true;
+                        }
+                        for id in metadata_list(enums) {
+                            let Metadata::Debug(node) = self.metadata(id) else {
+                                return true;
+                            };
+                            let crate::debug::DebugKind::CompositeType { tag, scope, .. } =
+                                node.kind
+                            else {
+                                return true;
+                            };
+                            if tag != 0x04 || scope.is_some_and(local_scope) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                crate::debug::DebugKind::Subprogram {
+                    ty,
+                    unit,
+                    sp_flags,
+                    declaration,
+                    thrown_types,
+                    ..
+                } => {
+                    let definition = *sp_flags & (1 << 3) != 0;
+                    if definition && unit.is_none() {
+                        return true;
+                    }
+                    if !definition && unit.is_some() {
+                        return true;
+                    }
+                    if !definition && declaration.is_some() {
+                        return true;
+                    }
+                    let Some(ty) = *ty else {
+                        return true;
+                    };
+                    if !matches!(
+                        self.metadata(ty),
+                        Metadata::Debug(node)
+                            if matches!(node.kind, crate::debug::DebugKind::SubroutineType { .. })
+                    ) {
+                        return true;
+                    }
+                    if let Some(thrown_types) = *thrown_types {
+                        for id in metadata_list(thrown_types) {
+                            if !is_type(id) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                crate::debug::DebugKind::Location {
+                    scope, inlined_at, ..
+                } => {
+                    let Some(scope) = *scope else {
+                        return true;
+                    };
+                    if !local_scope(scope) {
+                        return true;
+                    }
+                    if let Some(inlined_at) = *inlined_at
+                        && !matches!(
+                            self.metadata(inlined_at),
+                            Metadata::Debug(node)
+                                if matches!(node.kind, crate::debug::DebugKind::Location { .. })
+                        )
+                    {
+                        return true;
+                    }
+                }
+                crate::debug::DebugKind::GlobalVariableExpression { variable, .. } => {
+                    let Some(variable) = *variable else {
+                        return true;
+                    };
+                    if !matches!(
+                        self.metadata(variable),
+                        Metadata::Debug(node)
+                            if matches!(
+                                node.kind,
+                                crate::debug::DebugKind::GlobalVariable { .. }
+                            )
+                    ) {
+                        return true;
+                    }
+                }
+                crate::debug::DebugKind::CompositeType {
+                    flags, elements, ..
+                } if *flags & (1 << 11) != 0 => {
+                    let Some(elements) = *elements else {
+                        return true;
+                    };
+                    let elements = metadata_list(elements);
+                    if elements.len() != 1
+                        || !matches!(
+                            self.metadata(elements[0]),
+                            Metadata::Debug(node)
+                                if matches!(
+                                    node.kind,
+                                    crate::debug::DebugKind::Subrange { .. }
+                                        | crate::debug::DebugKind::GenericSubrange { .. }
+                                )
+                        )
+                    {
+                        return true;
+                    }
+                }
+                crate::debug::DebugKind::DerivedType { tag, base_type, .. } if *tag == 0x20 => {
+                    let Some(base_type) = *base_type else {
+                        return true;
+                    };
+                    if !matches!(
+                        self.metadata(base_type),
+                        Metadata::Debug(node)
+                            if matches!(
+                                node.kind,
+                                crate::debug::DebugKind::DerivedType { tag: 0x0f, .. }
+                            )
+                    ) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (_, function) in self.functions.iter() {
+            for attachment in function.metadata() {
+                if attachment.kind == "dbg"
+                    && !matches!(
+                        self.metadata(attachment.node),
+                        Metadata::Debug(node)
+                            if node.distinct
+                                && matches!(
+                                    node.kind,
+                                    crate::debug::DebugKind::Subprogram { .. }
+                                )
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        for (_, global) in self.globals.iter() {
+            for attachment in global.metadata() {
+                if attachment.kind == "dbg"
+                    && !matches!(
+                        self.metadata(attachment.node),
+                        Metadata::Debug(node)
+                            if matches!(
+                                node.kind,
+                                crate::debug::DebugKind::GlobalVariableExpression { .. }
+                            )
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        for (_, metadata) in self.metadata.iter() {
+            let Metadata::Debug(node) = metadata else {
+                continue;
+            };
+            let crate::debug::DebugKind::CompileUnit {
+                globals, imports, ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            if let Some(globals) = *globals {
+                for id in metadata_list(globals) {
+                    let Metadata::Debug(node) = self.metadata(id) else {
+                        continue;
+                    };
+                    let crate::debug::DebugKind::GlobalVariableExpression {
+                        variable: Some(variable),
+                        ..
+                    } = node.kind
+                    else {
+                        continue;
+                    };
+                    if matches!(
+                        self.metadata(variable),
+                        Metadata::Debug(node)
+                            if matches!(
+                                node.kind,
+                                crate::debug::DebugKind::GlobalVariable { is_local: true, .. }
+                            )
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(imports) = *imports {
+                for id in metadata_list(imports) {
+                    let Metadata::Debug(node) = self.metadata(id) else {
+                        continue;
+                    };
+                    let crate::debug::DebugKind::ImportedEntity { scope, .. } = node.kind else {
+                        continue;
+                    };
+                    if scope.is_some_and(local_scope) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Drops `#dbg_*` variable records whose variable is not a
+    /// `DILocalVariable`. LLVM's parser discards these instead of keeping a
+    /// record with a null or unrelated metadata operand.
+    pub fn drop_invalid_debug_records(&mut self) {
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for fid in function_ids {
+            let inst_ids: Vec<InstId> = self.functions[fid]
+                .insts
+                .iter()
+                .filter(|(_, inst)| !inst.debug_records().is_empty())
+                .map(|(id, _)| id)
+                .collect();
+            for iid in inst_ids {
+                let keep: Vec<crate::debug::DebugRecord> = self.functions[fid].insts[iid]
+                    .debug_records()
+                    .iter()
+                    .filter(|record| {
+                        record.kind == crate::debug::DebugRecordKind::Label
+                            || record.variable.is_some_and(|variable| {
+                                matches!(
+                                    self.metadata(variable),
+                                    Metadata::Debug(node)
+                                        if matches!(
+                                            node.kind,
+                                            crate::debug::DebugKind::LocalVariable { .. }
+                                        )
+                                )
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                self.functions[fid].insts[iid].set_debug_records(keep);
+            }
+        }
+    }
+
+    pub fn drop_invalid_debug_info(&mut self, missing_version_is_invalid: bool) {
+        if self.debug_info_version() == Some(3)
+            && (missing_version_is_invalid || !self.debug_info_has_issues())
+        {
+            return;
+        }
+        let debug_cu = self
+            .named_metadata
+            .iter()
+            .find(|(name, _)| self.name(*name) == "llvm.dbg.cu")
+            .map(|(name, _)| *name);
+        if self.debug_info_version().is_none() && !missing_version_is_invalid && debug_cu.is_none()
+        {
+            return;
+        }
+        if let Some(debug_cu) = debug_cu {
+            self.named_metadata.retain(|(name, _)| *name != debug_cu);
+        }
+        let dbg_names: Vec<Symbol> = self
+            .named_metadata
+            .iter()
+            .filter(|(name, _)| self.name(*name).starts_with("llvm.dbg."))
+            .map(|(name, _)| *name)
+            .collect();
+        self.named_metadata
+            .retain(|(name, _)| !dbg_names.contains(name));
+        let keep = |attachment: &&MetadataAttachment| {
+            attachment.kind != "dbg" && attachment.kind != "DIAssignID"
+        };
+        for global in self.globals.values_mut() {
+            let attachments = global.metadata().iter().filter(keep).cloned().collect();
+            global.set_metadata(attachments);
+        }
+        for function in self.functions.values_mut() {
+            let attachments = function.metadata().iter().filter(keep).cloned().collect();
+            function.set_metadata(attachments);
+            for inst in function.insts.values_mut() {
+                let attachments = inst.metadata().iter().filter(keep).cloned().collect();
+                inst.set_metadata(attachments);
+                inst.set_debug_records(Vec::new());
+            }
+        }
+        let debug_ids: FastHashSet<MetadataId> = self
+            .metadata
+            .iter()
+            .filter(|(_, metadata)| {
+                matches!(metadata, Metadata::Debug(_) | Metadata::LocalValue { .. })
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let mut debug_owned = FastHashSet::default();
+        let mut stack: Vec<MetadataId> = debug_ids.iter().copied().collect();
+        while let Some(id) = stack.pop() {
+            if !debug_owned.insert(id) {
+                continue;
+            }
+            match self.metadata(id) {
+                Metadata::Node { operands, .. } => {
+                    for operand in operands {
+                        if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) =
+                            operand
+                        {
+                            stack.push(*child);
+                        }
+                    }
+                }
+                Metadata::Debug(node) => {
+                    let mut refs = Vec::new();
+                    node.push_metadata_refs(&mut refs);
+                    stack.extend(refs);
+                }
+                _ => {}
+            }
+        }
+        let mut protected = FastHashSet::default();
+        let mut protected_stack: Vec<MetadataId> = self
+            .named_metadata
+            .iter()
+            .filter(|(name, _)| !self.name(*name).starts_with("llvm.dbg."))
+            .flat_map(|(_, roots)| roots.iter().copied())
+            .collect();
+        for global in self.globals.values() {
+            protected_stack.extend(
+                global
+                    .metadata()
+                    .iter()
+                    .filter(|attachment| {
+                        attachment.kind != "dbg" && attachment.kind != "DIAssignID"
+                    })
+                    .map(|attachment| attachment.node),
+            );
+        }
+        for function in self.functions.values() {
+            protected_stack.extend(
+                function
+                    .metadata()
+                    .iter()
+                    .filter(|attachment| {
+                        attachment.kind != "dbg" && attachment.kind != "DIAssignID"
+                    })
+                    .map(|attachment| attachment.node),
+            );
+            for inst in function.insts.values() {
+                protected_stack.extend(
+                    inst.metadata()
+                        .iter()
+                        .filter(|attachment| {
+                            attachment.kind != "dbg" && attachment.kind != "DIAssignID"
+                        })
+                        .map(|attachment| attachment.node),
+                );
+            }
+        }
+        while let Some(id) = protected_stack.pop() {
+            if protected.contains(&id) {
+                continue;
+            }
+            match self.metadata(id) {
+                Metadata::Debug(_) => continue,
+                Metadata::Node { operands, .. } => {
+                    protected.insert(id);
+                    for operand in operands {
+                        if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) =
+                            operand
+                        {
+                            protected_stack.push(*child);
+                        }
+                    }
+                }
+                _ => {
+                    protected.insert(id);
+                }
+            }
+        }
+        debug_owned.retain(|id| !protected.contains(id));
+        for id in &debug_owned {
+            *self.metadata.get_mut(*id) = Metadata::Node {
+                distinct: false,
+                operands: Vec::new(),
+            };
+        }
+        let mut updates = Vec::new();
+        let mut dead = FastHashSet::default();
+        for (id, metadata) in self.metadata.iter() {
+            if debug_owned.contains(&id) {
+                continue;
+            }
+            let Metadata::Node { distinct, operands } = metadata else {
+                continue;
+            };
+            let mut kept = Vec::with_capacity(operands.len());
+            for operand in operands {
+                let keep = match operand {
+                    MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                        !debug_owned.contains(child)
+                    }
+                    MetadataOperand::Null => true,
+                };
+                if keep {
+                    kept.push(operand.clone());
+                }
+            }
+            if kept.len() != operands.len() {
+                if kept.is_empty()
+                    || kept.iter().all(|operand| {
+                        matches!(
+                            operand,
+                            MetadataOperand::Inline(child) | MetadataOperand::Node(child)
+                                if *child == id
+                        )
+                    })
+                {
+                    dead.insert(id);
+                }
+                updates.push((id, *distinct, kept));
+            }
+        }
+        for (id, distinct, operands) in updates {
+            *self.metadata.get_mut(id) = Metadata::Node { distinct, operands };
+        }
+        if !dead.is_empty() {
+            let keep = |attachment: &&MetadataAttachment| {
+                !dead.contains(&attachment.node)
+                    && attachment.kind != "dbg"
+                    && attachment.kind != "DIAssignID"
+            };
+            for global in self.globals.values_mut() {
+                let attachments = global.metadata().iter().filter(keep).cloned().collect();
+                global.set_metadata(attachments);
+            }
+            for function in self.functions.values_mut() {
+                let attachments = function.metadata().iter().filter(keep).cloned().collect();
+                function.set_metadata(attachments);
+                for inst in function.insts.values_mut() {
+                    let attachments = inst.metadata().iter().filter(keep).cloned().collect();
+                    inst.set_metadata(attachments);
+                }
+            }
+        }
+    }
+
+    /// Assigns numeric slots to identified structs that arrived unnamed.
+    ///
+    /// Bitcode omits the name record for numeric types. LLVM numbers those
+    /// types by first use while printing, so match that order instead of the
+    /// type-table order.
+    pub fn assign_numeric_type_names(&mut self) {
+        let mut ordered = crate::print::ordered_named_types(self);
+        let mut next = 0usize;
+        let mut seen = FastHashSet::default();
+        for id in ordered.drain(..) {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(name) = self.types.name(id) else {
+                continue;
+            };
+            if !name.starts_with("__unnamed_type_") {
+                continue;
+            }
+            self.types.rename_named(id, &next.to_string());
+            next += 1;
+        }
+        for id in self.named_types.clone() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(name) = self.types.name(id) else {
+                continue;
+            };
+            if !name.starts_with("__unnamed_type_") {
+                continue;
+            }
+            self.types.rename_named(id, &next.to_string());
+            next += 1;
+        }
     }
 
     /// Resolves a custom synchronization scope name.
@@ -1696,16 +3045,16 @@ impl Module {
     pub fn used_comdats(&self) -> Vec<u32> {
         let mut seen = FastHashSet::default();
         let mut used = Vec::new();
-        for id in self.ordered_globals() {
-            if let Some(name) = self.globals[id].comdat
+        for id in self.ordered_functions() {
+            if let Some(name) = self.functions[id].comdat()
                 && let Some(comdat_id) = self.comdat_id(name)
                 && seen.insert(comdat_id)
             {
                 used.push(comdat_id);
             }
         }
-        for id in self.ordered_functions() {
-            if let Some(name) = self.functions[id].comdat()
+        for id in self.ordered_globals() {
+            if let Some(name) = self.globals[id].comdat
                 && let Some(comdat_id) = self.comdat_id(name)
                 && seen.insert(comdat_id)
             {
@@ -1741,6 +3090,7 @@ impl Module {
             init: None,
             linkage: Linkage::External,
             visibility: Visibility::Default,
+            dll_storage: DllStorageClass::None,
             is_const: false,
             tls_model: ThreadLocal::None,
             unnamed_addr: false,
@@ -1757,6 +3107,7 @@ impl Module {
             sanitize_memtag: false,
             sanitize_address_dyninit: false,
             comdat: None,
+            attr_group: None,
             metadata: None,
         });
         self.global_names.insert(name, id);
@@ -1811,6 +3162,1363 @@ impl Module {
     /// Looks up a function by name.
     pub fn function_named(&self, name: Symbol) -> Option<FuncId> {
         self.function_names.get(&name).copied()
+    }
+
+    /// Renames a function, keeping its identity and operand references.
+    /// Renames a global, updating the global name map.
+    pub fn rename_global(&mut self, id: GlobalId, name: Symbol) {
+        let old = self.globals[id].name;
+        if old == name {
+            return;
+        }
+        if self.global_names.get(&old).copied() == Some(id) {
+            self.global_names.remove(&old);
+        }
+        self.globals[id].name = name;
+        self.unnamed_globals.remove(&id);
+        self.global_names.entry(name).or_insert(id);
+    }
+
+    pub fn rename_function(&mut self, id: FuncId, name: Symbol) {
+        let old = self.functions[id].name;
+        if old == name {
+            return;
+        }
+        if self.function_names.get(&old).copied() == Some(id) {
+            self.function_names.remove(&old);
+        }
+        self.functions[id].name = name;
+        self.unnamed_functions.remove(&id);
+        self.function_names.entry(name).or_insert(id);
+    }
+
+    /// Mach-O has no COMDAT sections; LLVM drops them while reading old bitcode.
+    pub fn drop_macho_comdats(&mut self) {
+        let Some(triple) = self.target_triple.as_deref() else {
+            return;
+        };
+        if !triple.contains("-apple-") && !triple.contains("-darwin") {
+            return;
+        }
+        let globals: Vec<GlobalId> = self.globals.iter().map(|(id, _)| id).collect();
+        for id in globals {
+            self.globals[id].comdat = None;
+        }
+        let functions: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for id in functions {
+            self.functions[id].set_comdat(None);
+        }
+    }
+
+    /// Clears explicit visibility on private and internal definitions, which
+    /// old bitcode writers emitted and modern LLVM canonicalizes away.
+    pub fn clear_local_linkage_visibility(&mut self) {
+        let local = |linkage| matches!(linkage, Linkage::Private | Linkage::Internal);
+        for global in self.globals.values_mut() {
+            if local(global.linkage) {
+                global.visibility = Visibility::Default;
+            }
+        }
+        for function in self.functions.values_mut() {
+            if local(function.linkage) {
+                function.visibility = Visibility::Default;
+            }
+        }
+    }
+
+    /// Rewrites the pre-LLVM-7 `llvm.vectorizer.*` loop metadata onto the
+    /// modern `llvm.loop.*` keys, wrapping the old loop node.
+    pub fn upgrade_legacy_loop_metadata(&mut self) {
+        let mut candidates = Vec::new();
+        for (function_id, function) in self.functions.iter() {
+            for (inst_id, inst) in function.insts.iter() {
+                for attachment in inst.metadata() {
+                    if attachment.kind == "llvm.loop" {
+                        candidates.push((function_id, inst_id, attachment.clone()));
+                    }
+                }
+            }
+        }
+        let mut updates = Vec::new();
+        for (function_id, inst_id, attachment) in candidates {
+            let Metadata::Node { operands, .. } = self.metadata(attachment.node) else {
+                continue;
+            };
+            let mut mapped = Vec::new();
+            for operand in operands {
+                let MetadataOperand::Node(child) = operand else {
+                    continue;
+                };
+                if *child == attachment.node {
+                    continue;
+                }
+                let Metadata::Node {
+                    operands: child_operands,
+                    ..
+                } = self.metadata(*child)
+                else {
+                    continue;
+                };
+                let [key_operand, value_operand] = child_operands.as_slice() else {
+                    continue;
+                };
+                let (MetadataOperand::Inline(key) | MetadataOperand::Node(key)) = key_operand
+                else {
+                    continue;
+                };
+                let (MetadataOperand::Inline(value) | MetadataOperand::Node(value)) = value_operand
+                else {
+                    continue;
+                };
+                let Metadata::String(key) = self.metadata(*key) else {
+                    continue;
+                };
+                let key = match key.as_ref() {
+                    b"llvm.vectorizer.unroll" => "llvm.loop.interleave.count",
+                    b"llvm.vectorizer.width" => "llvm.loop.vectorize.width",
+                    b"llvm.vectorizer.enable" => "llvm.loop.vectorize.enable",
+                    _ => continue,
+                };
+                if let Some(existing) = mapped.iter_mut().find(|(old, _)| *old == key) {
+                    existing.1 = *value;
+                } else {
+                    mapped.push((key, *value));
+                }
+            }
+            if mapped.is_empty() {
+                continue;
+            }
+            let enable_key = self.add_metadata_string(b"llvm.loop.vectorize.enable".to_vec());
+            let mut new_operands = vec![MetadataOperand::Node(attachment.node)];
+            let mut enable = None;
+            for (key, value) in mapped {
+                let key = self.add_metadata_string(key.as_bytes().to_vec());
+                let node = self.add_metadata(Metadata::Node {
+                    distinct: false,
+                    operands: vec![MetadataOperand::Inline(key), MetadataOperand::Inline(value)],
+                });
+                if key == enable_key {
+                    enable = Some(node);
+                }
+                new_operands.push(MetadataOperand::Node(node));
+            }
+            if let Some(enable) = enable {
+                new_operands.push(MetadataOperand::Node(enable));
+            }
+            let wrapper = self.add_metadata(Metadata::Node {
+                distinct: false,
+                operands: new_operands,
+            });
+            updates.push((function_id, inst_id, attachment, wrapper));
+        }
+        for (function_id, inst_id, attachment, wrapper) in updates {
+            let inst = &mut self.functions[function_id].insts[inst_id];
+            let mut metadata = inst.metadata().to_vec();
+            for existing in &mut metadata {
+                if existing.kind == attachment.kind && existing.node == attachment.node {
+                    existing.node = wrapper;
+                }
+            }
+            inst.set_metadata(metadata);
+        }
+    }
+
+    /// Returns true when the old named-metadata ObjC ARC marker is present.
+    pub fn has_named_objc_marker(&self) -> bool {
+        let name = "clang.arc.retainAutoreleasedReturnValueMarker";
+        self.named_metadata
+            .iter()
+            .any(|(symbol, _)| self.name(*symbol) == name)
+    }
+
+    /// Rewrites calls to the ObjC ARC runtime functions into their intrinsic
+    /// forms when old bitcode carries the ARC marker named metadata.
+    pub fn upgrade_arc_runtime_calls(&mut self) {
+        const MAP: &[(&str, &str)] = &[
+            ("objc_autorelease", "llvm.objc.autorelease"),
+            ("objc_autoreleasePoolPop", "llvm.objc.autoreleasePoolPop"),
+            ("objc_autoreleasePoolPush", "llvm.objc.autoreleasePoolPush"),
+            (
+                "objc_autoreleaseReturnValue",
+                "llvm.objc.autoreleaseReturnValue",
+            ),
+            ("objc_copyWeak", "llvm.objc.copyWeak"),
+            ("objc_destroyWeak", "llvm.objc.destroyWeak"),
+            ("objc_initWeak", "llvm.objc.initWeak"),
+            ("objc_loadWeak", "llvm.objc.loadWeak"),
+            ("objc_loadWeakRetained", "llvm.objc.loadWeakRetained"),
+            ("objc_moveWeak", "llvm.objc.moveWeak"),
+            ("objc_release", "llvm.objc.release"),
+            ("objc_retain", "llvm.objc.retain"),
+            ("objc_retainAutorelease", "llvm.objc.retainAutorelease"),
+            (
+                "objc_retainAutoreleaseReturnValue",
+                "llvm.objc.retainAutoreleaseReturnValue",
+            ),
+            (
+                "objc_retainAutoreleasedReturnValue",
+                "llvm.objc.retainAutoreleasedReturnValue",
+            ),
+            ("objc_retainBlock", "llvm.objc.retainBlock"),
+            ("objc_storeStrong", "llvm.objc.storeStrong"),
+            ("objc_storeWeak", "llvm.objc.storeWeak"),
+            (
+                "objc_unsafeClaimAutoreleasedReturnValue",
+                "llvm.objc.unsafeClaimAutoreleasedReturnValue",
+            ),
+            ("objc_retainedObject", "llvm.objc.retainedObject"),
+            ("objc_unretainedObject", "llvm.objc.unretainedObject"),
+            ("objc_unretainedPointer", "llvm.objc.unretainedPointer"),
+            (
+                "objc_arc_annotation_topdown_bbstart",
+                "llvm.objc.arc.annotation.topdown.bbstart",
+            ),
+            (
+                "objc_arc_annotation_topdown_bbend",
+                "llvm.objc.arc.annotation.topdown.bbend",
+            ),
+            (
+                "objc_arc_annotation_bottomup_bbstart",
+                "llvm.objc.arc.annotation.bottomup.bbstart",
+            ),
+            (
+                "objc_arc_annotation_bottomup_bbend",
+                "llvm.objc.arc.annotation.bottomup.bbend",
+            ),
+        ];
+        let mut targets: Vec<(FuncId, &'static str)> = Vec::new();
+        for (id, function) in self.functions.iter() {
+            if !function.is_declaration {
+                continue;
+            }
+            let name = self.name(function.name);
+            if let Some((_, canonical)) = MAP.iter().find(|(old, _)| *old == name) {
+                targets.push((id, canonical));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let mut calls = Vec::new();
+        let mut call_order = Vec::new();
+        for (function_id, function) in self.functions.iter() {
+            for (inst_id, inst) in function.insts.iter() {
+                if let InstKind::Call { data, .. } = &inst.kind
+                    && let OperandKind::Function(callee) = data.callee.kind()
+                    && targets.iter().any(|(id, _)| *id == callee)
+                {
+                    calls.push((function_id, inst_id, callee));
+                    if !call_order.contains(&callee) {
+                        call_order.push(callee);
+                    }
+                }
+            }
+        }
+        let mut remapped = Vec::new();
+        for (id, canonical) in targets {
+            let has_other_uses = self.functions.iter().any(|(_, function)| {
+                function.insts.iter().any(|(_, inst)| match &inst.kind {
+                    InstKind::Invoke { data, .. } | InstKind::CallBr { data, .. } => {
+                        matches!(data.callee.kind(), OperandKind::Function(callee) if callee == id)
+                    }
+                    _ => false,
+                })
+            });
+            let symbol = self.intern(canonical);
+            let replacement = if has_other_uses {
+                match self.function_named(symbol) {
+                    Some(existing) => existing,
+                    None => {
+                        let mut function = self.functions[id].clone();
+                        function.name = symbol;
+                        function.set_comdat(None);
+                        self.add_function(function)
+                    }
+                }
+            } else if let Some(existing) = self.function_named(symbol) {
+                self.merge_function(id, existing);
+                existing
+            } else {
+                self.rename_function(id, symbol);
+                id
+            };
+            remapped.push((id, replacement));
+        }
+        for (function_id, inst_id, old) in calls {
+            let new = remapped
+                .iter()
+                .find_map(|(from, to)| (*from == old).then_some(*to))
+                .unwrap_or(old);
+            let ty = self.functions[new].ty;
+            if let InstKind::Call { data, .. } =
+                &mut self.functions[function_id].insts[inst_id].kind
+            {
+                data.callee.ty = ty;
+                data.callee.set_kind(OperandKind::Function(new));
+                data.attr_group = None;
+                data.attrs = std::sync::Arc::new(Vec::new());
+            }
+        }
+        let mut order = Vec::new();
+        let clang_arc_use = self.intern("llvm.objc.clang.arc.use");
+        if let Some(id) = self.function_named(clang_arc_use) {
+            order.push(id);
+        }
+        for old in call_order {
+            if let Some((_, new)) = remapped.iter().find(|(from, _)| *from == old)
+                && !order.contains(new)
+            {
+                order.push(*new);
+            }
+        }
+        for id in order {
+            if !self.functions[id].is_placeholder {
+                self.move_function_to_end(id);
+            }
+        }
+    }
+
+    /// Converts the pre-module-flag ObjC ARC marker named metadata into the
+    /// `"clang.arc.retainAutoreleasedReturnValueMarker"` module flag.
+    pub fn upgrade_objc_marker(&mut self) {
+        let old_name = self.intern("clang.arc.retainAutoreleasedReturnValueMarker");
+        let Some(index) = self
+            .named_metadata
+            .iter()
+            .position(|(name, _)| *name == old_name)
+        else {
+            return;
+        };
+        let roots = self.named_metadata[index].1.clone();
+        let mut flags = Vec::new();
+        for root in roots {
+            let Metadata::Node { operands, .. } = self.metadata(root) else {
+                continue;
+            };
+            let mut value = match operands.as_slice() {
+                [MetadataOperand::Inline(value) | MetadataOperand::Node(value)] => *value,
+                _ => continue,
+            };
+            if let Metadata::String(text) = self.metadata(value)
+                && text.contains(&b'#')
+            {
+                let text = text
+                    .iter()
+                    .map(|byte| if *byte == b'#' { b';' } else { *byte })
+                    .collect();
+                value = self.add_metadata_string(text);
+            }
+            let ty = self.types.int(32);
+            let one = self.const_int(ty, 1);
+            let one = self.add_metadata_value(ty, one);
+            let key =
+                self.add_metadata_string(b"clang.arc.retainAutoreleasedReturnValueMarker".to_vec());
+            let node = self.add_metadata(Metadata::Node {
+                distinct: false,
+                operands: vec![
+                    MetadataOperand::Inline(one),
+                    MetadataOperand::Inline(key),
+                    MetadataOperand::Inline(value),
+                ],
+            });
+            flags.push(node);
+        }
+        self.named_metadata.remove(index);
+        if flags.is_empty() {
+            return;
+        }
+        let flags_name = self.intern("llvm.module.flags");
+        if let Some((_, existing)) = self
+            .named_metadata
+            .iter_mut()
+            .find(|(name, _)| *name == flags_name)
+        {
+            existing.extend(flags);
+        } else {
+            self.add_named_metadata(flags_name, flags);
+        }
+    }
+
+    /// Materializes `!llvm.linker.options` from the `"Linker Options"` module
+    /// flag, which is how old bitcode encodes it.
+    pub fn materialize_linker_options(&mut self) {
+        let linker_options = self.intern("llvm.linker.options");
+        if self
+            .named_metadata
+            .iter()
+            .any(|(name, _)| *name == linker_options)
+        {
+            return;
+        }
+        let Some((_, roots)) = self
+            .named_metadata
+            .iter()
+            .find(|(name, _)| self.name(*name) == "llvm.module.flags")
+            .cloned()
+        else {
+            return;
+        };
+        let mut options = Vec::new();
+        for root in roots {
+            let Metadata::Node { operands, .. } = self.metadata(root) else {
+                continue;
+            };
+            if operands.len() < 3 {
+                continue;
+            }
+            let key = match operands[1] {
+                MetadataOperand::Inline(key) | MetadataOperand::Node(key) => key,
+                MetadataOperand::Null => continue,
+            };
+            if !matches!(self.metadata(key), Metadata::String(text) if text.as_ref() == b"Linker Options")
+            {
+                continue;
+            }
+            let value = match operands[2] {
+                MetadataOperand::Inline(value) | MetadataOperand::Node(value) => value,
+                MetadataOperand::Null => continue,
+            };
+            let Metadata::Node { operands, .. } = self.metadata(value) else {
+                continue;
+            };
+            for operand in operands {
+                if let MetadataOperand::Inline(id) | MetadataOperand::Node(id) = operand {
+                    options.push(*id);
+                }
+            }
+        }
+        if !options.is_empty() {
+            self.add_named_metadata(linker_options, options);
+        }
+    }
+
+    /// Drops `!prof` branch-weight attachments whose count does not match the
+    /// terminator's successor count, matching LLVM's bitcode reader.
+    pub fn drop_invalid_branch_weights(&mut self) {
+        let mut updates = Vec::new();
+        for (fid, function) in self.functions.iter() {
+            if function.is_declaration {
+                continue;
+            }
+            for (inst_id, inst) in function.insts.iter() {
+                let expected = match &inst.kind {
+                    InstKind::Br { .. } => 1,
+                    InstKind::CondBr { .. } => 2,
+                    InstKind::Switch { cases, .. } => cases.len() + 1,
+                    InstKind::IndirectBr { destinations, .. } => destinations.len(),
+                    _ => continue,
+                };
+                let mut kept = Vec::with_capacity(inst.metadata().len());
+                let mut changed = false;
+                for attachment in inst.metadata() {
+                    if attachment.kind == "prof" {
+                        let Metadata::Node { operands, .. } = self.metadata(attachment.node) else {
+                            kept.push(attachment.clone());
+                            continue;
+                        };
+                        let Some(first) = operands.first() else {
+                            kept.push(attachment.clone());
+                            continue;
+                        };
+                        let metadata_id = |operand: &MetadataOperand| match operand {
+                            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
+                            MetadataOperand::Null => None,
+                        };
+                        let Some(first) = metadata_id(first) else {
+                            kept.push(attachment.clone());
+                            continue;
+                        };
+                        let is_branch_weights = matches!(self.metadata(first), Metadata::String(text) if text.as_ref() == b"branch_weights");
+                        let has_expected = operands
+                            .get(1)
+                            .and_then(metadata_id)
+                            .is_some_and(|id| {
+                                matches!(self.metadata(id), Metadata::String(text) if text.as_ref() == b"expected")
+                            });
+                        let weight_start = if has_expected { 2 } else { 1 };
+                        if is_branch_weights
+                            && operands.len().saturating_sub(weight_start) != expected
+                        {
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    kept.push(attachment.clone());
+                }
+                if changed {
+                    updates.push((fid, inst_id, kept));
+                }
+            }
+        }
+        for (fid, inst, metadata) in updates {
+            self.functions[fid].insts[inst].set_metadata(metadata);
+        }
+    }
+
+    /// Replaces identity constant expressions with their operand. Old bitcode
+    /// carries these after pointer types are canonicalized.
+    /// Rewrites every operand in `fid` that refers to local `old` so it refers
+    /// to `new` instead.
+    pub fn replace_local_uses(&mut self, fid: FuncId, old: LocalId, new: LocalId) {
+        let function = &mut self.functions[fid];
+        let insts: Vec<InstId> = function.insts.iter().map(|(id, _)| id).collect();
+        for inst in insts {
+            for_each_operand_mut(&mut function.insts[inst].kind, |operand| {
+                if matches!(operand.kind(), OperandKind::Local(local) if local == old) {
+                    *operand = Operand::local(operand.ty, new);
+                }
+            });
+        }
+    }
+
+    pub fn fold_trivial_constants(&mut self) {
+        loop {
+            let ids: Vec<ConstId> = self.constants.iter().map(|(id, _)| id).collect();
+            let mut changed = false;
+            for id in ids {
+                let source = match &self.constants[id].kind {
+                    ConstKind::Expr(ConstExpr::Cast {
+                        op: CastOp::BitCast,
+                        value,
+                    }) => match value.kind() {
+                        OperandKind::Const(source) => source,
+                        _ => continue,
+                    },
+                    ConstKind::Expr(ConstExpr::Gep(gep))
+                        if gep.inrange.is_none()
+                            && gep.indices.iter().all(|index| {
+                                operand_const_id(index.value).is_some_and(|index| {
+                                    matches!(self.constant(index).kind, ConstKind::Int(0))
+                                })
+                            }) =>
+                    {
+                        match gep.ptr.kind() {
+                            OperandKind::Const(source) => source,
+                            _ => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+                if source == id || self.constants[source].ty != self.constants[id].ty {
+                    continue;
+                }
+                self.constants[id].kind = self.constants[source].kind.clone();
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Materializes old constant expressions that modern IR only allows as
+    /// instructions (`icmp`, `fcmp`, `select`, `fneg`).
+    pub fn expand_removed_const_exprs(&mut self) {
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for fid in function_ids {
+            if self.functions[fid].is_declaration {
+                continue;
+            }
+            let blocks: Vec<BlockId> = self.functions[fid]
+                .blocks_in_order()
+                .map(|(block, _)| block)
+                .collect();
+            for block in blocks {
+                let original = self.functions[fid].blocks[block].insts.clone();
+                let mut reordered = Vec::with_capacity(original.len());
+                for inst in original {
+                    if matches!(self.functions[fid].insts[inst].kind, InstKind::Phi { .. }) {
+                        reordered.push(inst);
+                        continue;
+                    }
+                    let mut pending = Vec::new();
+                    let mut kind = std::mem::replace(
+                        &mut self.functions[fid].insts[inst].kind,
+                        InstKind::Ret { value: None },
+                    );
+                    for_each_operand_mut(&mut kind, |operand| {
+                        if let Some(expanded) =
+                            self.expand_removed_const_operand(fid, block, *operand, &mut pending)
+                        {
+                            *operand = expanded;
+                        }
+                    });
+                    self.functions[fid].insts[inst].kind = kind;
+                    reordered.extend(pending);
+                    reordered.push(inst);
+                }
+                self.functions[fid].blocks[block].insts = reordered;
+            }
+            self.expand_phi_const_exprs(fid);
+        }
+    }
+
+    fn expand_phi_const_exprs(&mut self, fid: FuncId) {
+        let blocks: Vec<BlockId> = self.functions[fid]
+            .blocks_in_order()
+            .map(|(block, _)| block)
+            .collect();
+        let mut edges: Vec<((BlockId, BlockId), BlockId)> = Vec::new();
+        for target in blocks {
+            let phis: Vec<InstId> = self.functions[fid].blocks[target]
+                .insts
+                .iter()
+                .copied()
+                .filter(|inst| {
+                    matches!(self.functions[fid].insts[*inst].kind, InstKind::Phi { .. })
+                })
+                .collect();
+            for phi in phis {
+                let (incoming, fastmath) = match &self.functions[fid].insts[phi].kind {
+                    InstKind::Phi {
+                        incoming, fastmath, ..
+                    } => (incoming.clone(), *fastmath),
+                    _ => continue,
+                };
+                let mut updated = Vec::with_capacity(incoming.len());
+                let mut expanded: Vec<(BlockId, Operand)> = Vec::new();
+                for (operand, pred) in incoming {
+                    if !self.operand_has_removed_const_expr(operand) {
+                        updated.push((operand, pred));
+                        continue;
+                    }
+                    if expanded.iter().any(|(seen, _)| *seen == pred) {
+                        continue;
+                    }
+                    let edge = if let Some((_, edge)) = edges
+                        .iter()
+                        .find(|((from, to), _)| *from == pred && *to == target)
+                    {
+                        *edge
+                    } else {
+                        let name = self.unique_block_symbol(fid, "phi.constexpr");
+                        let edge = self.functions[fid].add_block(Some(name));
+                        edges.push(((pred, target), edge));
+                        edge
+                    };
+                    let value = match operand.kind() {
+                        OperandKind::Const(cid) => match &self.constants[cid].kind {
+                            ConstKind::Expr(expr) => {
+                                let mut pending = Vec::new();
+                                self.expand_removed_const_expr(
+                                    fid,
+                                    edge,
+                                    operand.ty,
+                                    expr.clone(),
+                                    &mut pending,
+                                )
+                                .unwrap_or(operand)
+                            }
+                            _ => operand,
+                        },
+                        _ => operand,
+                    };
+                    expanded.push((pred, value));
+                    updated.push((value, edge));
+                }
+                self.functions[fid].insts[phi].kind = InstKind::Phi {
+                    incoming: updated,
+                    fastmath,
+                };
+            }
+        }
+        for ((from, to), edge) in edges {
+            self.functions[fid].add_inst(edge, Instruction::new(InstKind::Br { dest: to }));
+            self.replace_successor(fid, from, to, edge);
+            self.functions[fid].move_block_before(edge, to);
+        }
+    }
+
+    fn operand_has_removed_const_expr(&self, operand: Operand) -> bool {
+        let OperandKind::Const(cid) = operand.kind() else {
+            return false;
+        };
+        match &self.constants[cid].kind {
+            ConstKind::Expr(expr) => self.const_expr_has_removed(expr),
+            _ => false,
+        }
+    }
+
+    fn const_expr_has_removed(&self, expr: &ConstExpr) -> bool {
+        if is_removed_const_expr(expr) {
+            return true;
+        }
+        match expr {
+            ConstExpr::Gep(gep) => {
+                self.operand_has_removed_const_expr(gep.ptr)
+                    || gep
+                        .indices
+                        .iter()
+                        .any(|index| self.operand_has_removed_const_expr(index.value))
+            }
+            ConstExpr::Cast { value, .. }
+            | ConstExpr::DsoLocalEquivalent { value }
+            | ConstExpr::NoCfi { value }
+            | ConstExpr::Unary { value, .. } => self.operand_has_removed_const_expr(*value),
+            ConstExpr::Select {
+                cond,
+                true_value,
+                false_value,
+            } => {
+                self.operand_has_removed_const_expr(*cond)
+                    || self.operand_has_removed_const_expr(*true_value)
+                    || self.operand_has_removed_const_expr(*false_value)
+            }
+            ConstExpr::Cmp { lhs, rhs, .. } | ConstExpr::Binary { lhs, rhs, .. } => {
+                self.operand_has_removed_const_expr(*lhs)
+                    || self.operand_has_removed_const_expr(*rhs)
+            }
+            ConstExpr::InsertElement {
+                vector,
+                value,
+                index,
+            } => {
+                self.operand_has_removed_const_expr(*vector)
+                    || self.operand_has_removed_const_expr(*value)
+                    || self.operand_has_removed_const_expr(*index)
+            }
+            ConstExpr::ExtractElement { vector, index } => {
+                self.operand_has_removed_const_expr(*vector)
+                    || self.operand_has_removed_const_expr(*index)
+            }
+            ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+                self.operand_has_removed_const_expr(*lhs)
+                    || self.operand_has_removed_const_expr(*rhs)
+                    || self.operand_has_removed_const_expr(*mask)
+            }
+            ConstExpr::Ptrauth { operands } => operands
+                .iter()
+                .any(|operand| self.operand_has_removed_const_expr(*operand)),
+        }
+    }
+
+    fn unique_block_symbol(&mut self, fid: FuncId, base: &str) -> Symbol {
+        let mut index = 0;
+        loop {
+            let text = if index == 0 {
+                base.to_string()
+            } else {
+                format!("{base}{index}")
+            };
+            let symbol = self.interner.intern(&text);
+            let used = self.functions[fid]
+                .blocks_in_order()
+                .any(|(_, block)| block.name() == Some(symbol));
+            if !used {
+                return symbol;
+            }
+            index += 1;
+        }
+    }
+
+    fn replace_successor(&mut self, fid: FuncId, block: BlockId, old: BlockId, new: BlockId) {
+        let Some(inst) = self.functions[fid].blocks[block].insts.last().copied() else {
+            return;
+        };
+        let replace = |dest: &mut BlockId| {
+            if *dest == old {
+                *dest = new;
+            }
+        };
+        match &mut self.functions[fid].insts[inst].kind {
+            InstKind::Br { dest } => replace(dest),
+            InstKind::CondBr {
+                then_block,
+                else_block,
+                ..
+            } => {
+                replace(then_block);
+                replace(else_block);
+            }
+            InstKind::Switch { default, cases, .. } => {
+                replace(default);
+                for (_, dest) in cases.iter_mut() {
+                    replace(dest);
+                }
+            }
+            InstKind::Invoke {
+                normal_dest,
+                unwind_dest,
+                ..
+            } => {
+                replace(normal_dest);
+                replace(unwind_dest);
+            }
+            InstKind::CallBr {
+                default_dest,
+                indirect_dests,
+                ..
+            } => {
+                replace(default_dest);
+                for dest in indirect_dests.iter_mut() {
+                    replace(dest);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expand_removed_const_operand(
+        &mut self,
+        fid: FuncId,
+        block: BlockId,
+        operand: Operand,
+        pending: &mut Vec<InstId>,
+    ) -> Option<Operand> {
+        let OperandKind::Const(cid) = operand.kind() else {
+            return None;
+        };
+        let expr = match &self.constants[cid].kind {
+            ConstKind::Expr(expr) => expr.clone(),
+            _ => return None,
+        };
+        self.expand_removed_const_expr(fid, block, operand.ty, expr, pending)
+    }
+
+    fn type_has_scalable_vector(&self, ty: TypeId) -> bool {
+        match self.types.get(ty) {
+            Type::Vector { scalable, .. } => *scalable,
+            Type::Array { elem, .. } => self.type_has_scalable_vector(*elem),
+            Type::Struct { fields, .. } => fields
+                .iter()
+                .any(|field| self.type_has_scalable_vector(*field)),
+            _ => false,
+        }
+    }
+
+    fn expand_removed_const_expr(
+        &mut self,
+        fid: FuncId,
+        block: BlockId,
+        ty: TypeId,
+        expr: ConstExpr,
+        pending: &mut Vec<InstId>,
+    ) -> Option<Operand> {
+        if is_removed_const_expr(&expr) {
+            return match expr {
+                ConstExpr::Cmp {
+                    pred,
+                    is_float,
+                    lhs,
+                    rhs,
+                } => {
+                    let lhs = self
+                        .expand_removed_const_operand(fid, block, lhs, pending)
+                        .unwrap_or(lhs);
+                    let rhs = self
+                        .expand_removed_const_operand(fid, block, rhs, pending)
+                        .unwrap_or(rhs);
+                    let kind = if is_float {
+                        InstKind::FCmp {
+                            pred: FcmpPred::from_code(u64::from(pred))?,
+                            flags: FastMath::default(),
+                            lhs,
+                            rhs,
+                        }
+                    } else {
+                        InstKind::ICmp {
+                            pred: IcmpPred::from_code(u64::from(pred))?,
+                            samesign: false,
+                            lhs,
+                            rhs,
+                        }
+                    };
+                    Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+                }
+                ConstExpr::Select {
+                    cond,
+                    true_value,
+                    false_value,
+                } => {
+                    let cond = self
+                        .expand_removed_const_operand(fid, block, cond, pending)
+                        .unwrap_or(cond);
+                    let on_true = self
+                        .expand_removed_const_operand(fid, block, true_value, pending)
+                        .unwrap_or(true_value);
+                    let on_false = self
+                        .expand_removed_const_operand(fid, block, false_value, pending)
+                        .unwrap_or(false_value);
+                    let kind = InstKind::Select {
+                        cond,
+                        on_true,
+                        on_false,
+                        fastmath: FastMath::default(),
+                    };
+                    Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+                }
+                ConstExpr::Unary { op: 0, value } => {
+                    let value = self
+                        .expand_removed_const_operand(fid, block, value, pending)
+                        .unwrap_or(value);
+                    let kind = InstKind::FNeg {
+                        flags: FastMath::default(),
+                        value,
+                    };
+                    Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+                }
+                ConstExpr::Binary {
+                    op,
+                    lhs,
+                    rhs,
+                    flags,
+                } => {
+                    let lhs = self
+                        .expand_removed_const_operand(fid, block, lhs, pending)
+                        .unwrap_or(lhs);
+                    let rhs = self
+                        .expand_removed_const_operand(fid, block, rhs, pending)
+                        .unwrap_or(rhs);
+                    let (int_flags, fastmath) = if is_float_binop(op) {
+                        (IntFlags::default(), FastMath::from_bits(u64::from(flags)))
+                    } else {
+                        (int_flags_from_const(op, flags), FastMath::default())
+                    };
+                    let kind = InstKind::Binary {
+                        op,
+                        flags: int_flags,
+                        fastmath,
+                        lhs,
+                        rhs,
+                    };
+                    Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+                }
+                ConstExpr::Cast { op, value } => {
+                    let value = self
+                        .expand_removed_const_operand(fid, block, value, pending)
+                        .unwrap_or(value);
+                    let kind = InstKind::Cast {
+                        op,
+                        value,
+                        to: ty,
+                        flags: 0,
+                    };
+                    Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+                }
+                _ => None,
+            };
+        }
+        match expr {
+            ConstExpr::Gep(gep) if self.type_has_scalable_vector(gep.source_ty) => {
+                let ptr = self
+                    .expand_removed_const_operand(fid, block, gep.ptr, pending)
+                    .unwrap_or(gep.ptr);
+                let indices = gep
+                    .indices
+                    .into_iter()
+                    .map(|mut index| {
+                        index.value = self
+                            .expand_removed_const_operand(fid, block, index.value, pending)
+                            .unwrap_or(index.value);
+                        index
+                    })
+                    .collect();
+                let kind = InstKind::Gep {
+                    flags: gep.flags as u8,
+                    source_ty: gep.source_ty,
+                    ptr,
+                    indices,
+                };
+                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+            }
+            ConstExpr::Cast { op, value } => {
+                let (value, changed) =
+                    match self.expand_removed_const_operand(fid, block, value, pending) {
+                        Some(value) => (value, true),
+                        None => (value, false),
+                    };
+                if !changed {
+                    return None;
+                }
+                let kind = InstKind::Cast {
+                    op,
+                    value,
+                    to: ty,
+                    flags: 0,
+                };
+                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+            }
+            ConstExpr::Binary {
+                op,
+                lhs,
+                rhs,
+                flags,
+            } => {
+                let (lhs, lhs_changed) =
+                    match self.expand_removed_const_operand(fid, block, lhs, pending) {
+                        Some(lhs) => (lhs, true),
+                        None => (lhs, false),
+                    };
+                let (rhs, rhs_changed) =
+                    match self.expand_removed_const_operand(fid, block, rhs, pending) {
+                        Some(rhs) => (rhs, true),
+                        None => (rhs, false),
+                    };
+                if !lhs_changed && !rhs_changed {
+                    return None;
+                }
+                let (int_flags, fastmath) = if is_float_binop(op) {
+                    (IntFlags::default(), FastMath::from_bits(u64::from(flags)))
+                } else {
+                    (int_flags_from_const(op, flags), FastMath::default())
+                };
+                let kind = InstKind::Binary {
+                    op,
+                    flags: int_flags,
+                    fastmath,
+                    lhs,
+                    rhs,
+                };
+                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+            }
+            ConstExpr::ExtractElement { vector, index } => {
+                let (vector, vector_changed) =
+                    match self.expand_removed_const_operand(fid, block, vector, pending) {
+                        Some(vector) => (vector, true),
+                        None => (vector, false),
+                    };
+                let (index, index_changed) =
+                    match self.expand_removed_const_operand(fid, block, index, pending) {
+                        Some(index) => (index, true),
+                        None => (index, false),
+                    };
+                if !vector_changed && !index_changed {
+                    return None;
+                }
+                let kind = InstKind::ExtractElement { vector, index };
+                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+            }
+            ConstExpr::InsertElement {
+                vector,
+                value,
+                index,
+            } => {
+                let (vector, vector_changed) =
+                    match self.expand_removed_const_operand(fid, block, vector, pending) {
+                        Some(vector) => (vector, true),
+                        None => (vector, false),
+                    };
+                let (value, value_changed) =
+                    match self.expand_removed_const_operand(fid, block, value, pending) {
+                        Some(value) => (value, true),
+                        None => (value, false),
+                    };
+                let (index, index_changed) =
+                    match self.expand_removed_const_operand(fid, block, index, pending) {
+                        Some(index) => (index, true),
+                        None => (index, false),
+                    };
+                if !vector_changed && !value_changed && !index_changed {
+                    return None;
+                }
+                let kind = InstKind::InsertElement {
+                    vector,
+                    value,
+                    index,
+                };
+                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+            }
+            ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+                let (first, first_changed) =
+                    match self.expand_removed_const_operand(fid, block, lhs, pending) {
+                        Some(first) => (first, true),
+                        None => (lhs, false),
+                    };
+                let (second, second_changed) =
+                    match self.expand_removed_const_operand(fid, block, rhs, pending) {
+                        Some(second) => (second, true),
+                        None => (rhs, false),
+                    };
+                let (mask, mask_changed) =
+                    match self.expand_removed_const_operand(fid, block, mask, pending) {
+                        Some(mask) => (mask, true),
+                        None => (mask, false),
+                    };
+                if !first_changed && !second_changed && !mask_changed {
+                    return None;
+                }
+                let kind = InstKind::ShuffleVector {
+                    first,
+                    second,
+                    mask,
+                };
+                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_const_expr_inst(
+        &mut self,
+        fid: FuncId,
+        block: BlockId,
+        kind: InstKind,
+        ty: TypeId,
+        pending: &mut Vec<InstId>,
+    ) -> Operand {
+        let name = self.unique_local_symbol(fid, "constexpr");
+        let function = &mut self.functions[fid];
+        let inst = function.add_inst(block, Instruction::new(kind));
+        let local = function.add_local(Some(name), ty, inst);
+        function.set_inst_result(inst, Some(local));
+        pending.push(inst);
+        Operand::local(ty, local)
+    }
+
+    fn unique_local_symbol(&mut self, fid: FuncId, base: &str) -> Symbol {
+        let mut index = 0;
+        loop {
+            let text = if index == 0 {
+                base.to_string()
+            } else {
+                format!("{base}{index}")
+            };
+            let symbol = self.interner.intern(&text);
+            let function = &self.functions[fid];
+            let used = (0..function.locals.len())
+                .any(|local| function.local_name(local as u32) == Some(symbol));
+            if !used {
+                return symbol;
+            }
+            index += 1;
+        }
+    }
+
+    /// Upgrades the legacy `clang.arc.use` runtime function to its intrinsic
+    /// spelling, matching `UpgradeIntrinsicFunction`.
+    pub fn upgrade_pointer_vector_bitcasts(&mut self) {
+        struct Work {
+            function: FuncId,
+            block: BlockId,
+            inst: crate::inst::InstId,
+            value: Operand,
+            to: TypeId,
+            result: Option<LocalId>,
+        }
+
+        fn pointer_addrspace(module: &Module, ty: TypeId) -> Option<u32> {
+            match module.types.get(ty) {
+                Type::Pointer(addrspace) => Some(*addrspace),
+                Type::Vector { elem, .. } => match module.types.get(*elem) {
+                    Type::Pointer(addrspace) => Some(*addrspace),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+
+        let mut work = Vec::new();
+        for (function_id, function) in self.functions.iter() {
+            for (block_id, block) in function.blocks.iter() {
+                for &inst_id in &block.insts {
+                    let crate::inst::InstKind::Cast {
+                        op: crate::inst::CastOp::BitCast,
+                        value,
+                        to,
+                        ..
+                    } = function.insts[inst_id].kind
+                    else {
+                        continue;
+                    };
+                    let (Some(source), Some(destination)) = (
+                        pointer_addrspace(self, value.ty),
+                        pointer_addrspace(self, to),
+                    ) else {
+                        continue;
+                    };
+                    if source != destination {
+                        work.push(Work {
+                            function: function_id,
+                            block: block_id,
+                            inst: inst_id,
+                            value,
+                            to,
+                            result: function.inst_result(inst_id),
+                        });
+                    }
+                }
+            }
+        }
+
+        let i64_ty = self.types.int(64);
+        for item in work {
+            let Some(old_result) = item.result else {
+                continue;
+            };
+            let function = &mut self.functions[item.function];
+            let ptrtoint = function.add_inst(
+                item.block,
+                crate::inst::Instruction::new(crate::inst::InstKind::Cast {
+                    op: crate::inst::CastOp::PtrToInt,
+                    value: item.value,
+                    to: i64_ty,
+                    flags: 0,
+                }),
+            );
+            let temp = function.add_local(None, i64_ty, ptrtoint);
+            function.set_inst_result(ptrtoint, Some(temp));
+            let inttoptr = function.add_inst(
+                item.block,
+                crate::inst::Instruction::new(crate::inst::InstKind::Cast {
+                    op: crate::inst::CastOp::IntToPtr,
+                    value: Operand::local(i64_ty, temp),
+                    to: item.to,
+                    flags: 0,
+                }),
+            );
+            function.set_local_type(old_result, item.to);
+            function.set_inst_result(inttoptr, Some(old_result));
+            let ids = &mut function.blocks[item.block].insts;
+            ids.retain(|id| *id != ptrtoint && *id != inttoptr);
+            if let Some(position) = ids.iter().position(|id| *id == item.inst) {
+                ids[position] = ptrtoint;
+                ids.insert(position + 1, inttoptr);
+            }
+            function.set_inst_result(item.inst, None);
+        }
+    }
+
+    pub fn upgrade_clang_arc_use(&mut self) {
+        let legacy = self.intern("clang.arc.use");
+        let Some(id) = self.function_named(legacy) else {
+            return;
+        };
+        let intrinsic = self.intern("llvm.objc.clang.arc.use");
+        self.rename_function(id, intrinsic);
+        let function = &mut self.functions[id];
+        if function.attrs.iter().all(|attr| attr.0 != "nounwind") {
+            std::sync::Arc::make_mut(&mut function.attrs)
+                .push(crate::inst::Attribute("nounwind".into()));
+        }
+        let mut calls = Vec::new();
+        for (function_id, function) in self.functions.iter() {
+            for (inst_id, inst) in function.insts.iter() {
+                if let InstKind::Call { data, .. } = &inst.kind
+                    && matches!(data.callee.kind(), OperandKind::Function(callee) if callee == id)
+                {
+                    calls.push((function_id, inst_id));
+                }
+            }
+        }
+        for (function_id, inst_id) in calls {
+            if let InstKind::Call { data, .. } =
+                &mut self.functions[function_id].insts[inst_id].kind
+            {
+                data.attr_group = None;
+                data.attrs = std::sync::Arc::new(Vec::new());
+            }
+        }
+        self.move_function_to_end(id);
+    }
+
+    /// Returns the source-order rank assigned to a function.
+    pub fn function_order_of(&self, id: FuncId) -> u32 {
+        self.function_order
+            .get(id.index())
+            .copied()
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Moves a function to the end of the source order.
+    pub fn move_function_to_end(&mut self, id: FuncId) {
+        if self.function_order.len() <= id.index() {
+            self.function_order.resize(id.index() + 1, u32::MAX);
+        }
+        self.function_order[id.index()] = self.next_order;
+        self.next_order += 1;
+        self.invalidate_unnamed_slots();
+    }
+
+    /// Gives every function without an explicit slot one, in insertion order.
+    pub fn assign_missing_function_order(&mut self) {
+        let ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for id in ids {
+            if self
+                .function_order
+                .get(id.index())
+                .copied()
+                .unwrap_or(u32::MAX)
+                == u32::MAX
+            {
+                if self.function_order.len() <= id.index() {
+                    self.function_order.resize(id.index() + 1, u32::MAX);
+                }
+                self.function_order[id.index()] = self.next_order;
+                self.next_order += 1;
+            }
+        }
+        self.invalidate_unnamed_slots();
+    }
+
+    /// Exchanges the emission slots of two functions.
+    pub fn swap_function_order(&mut self, a: FuncId, b: FuncId) {
+        let len = a.index().max(b.index()) + 1;
+        if self.function_order.len() < len {
+            self.function_order.resize(len, u32::MAX);
+        }
+        self.function_order.swap(a.index(), b.index());
+        self.invalidate_unnamed_slots();
+    }
+
+    /// Retargets every reference to `from` onto `to` and hides `from`.
+    ///
+    /// Used when an auto-upgraded intrinsic declaration collapses onto an
+    /// existing canonical declaration.
+    pub fn merge_function(&mut self, from: FuncId, to: FuncId) {
+        if from == to {
+            return;
+        }
+        if self.functions[from].param_count() > self.functions[to].param_count() {
+            let source = self.functions[from].clone();
+            self.functions[to].copy_signature_from(&source);
+        }
+        let target_ty = self.functions[to].ty;
+        let rewrite = |operand: &mut Operand| {
+            if matches!(operand.kind(), OperandKind::Function(id) if id == from) {
+                operand.ty = target_ty;
+                operand.set_kind(OperandKind::Function(to));
+            }
+        };
+        for function in self.functions.values_mut() {
+            for inst in function.insts.values_mut() {
+                for_each_operand_mut(&mut inst.kind, rewrite);
+            }
+        }
+        for constant in self.constants.values_mut() {
+            match &mut constant.kind {
+                ConstKind::Function(id) => {
+                    if *id == from {
+                        *id = to;
+                    }
+                }
+                ConstKind::BlockAddress { function, .. } => {
+                    if *function == from {
+                        *function = to;
+                    }
+                }
+                ConstKind::Expr(expr) => {
+                    for_each_const_expr_operand_mut(expr, rewrite);
+                }
+                _ => {}
+            }
+        }
+        let old_name = self.functions[from].name;
+        if self.function_names.get(&old_name).copied() == Some(from) {
+            self.function_names.remove(&old_name);
+        }
+        self.functions[from].ty = INVALID_TYPE;
+        self.functions[from].is_placeholder = true;
+    }
+
+    /// Hides a function that an intrinsic upgrade replaced with other
+    /// declarations, without retargeting remaining uses.
+    pub fn retire_function(&mut self, id: FuncId) {
+        let name = self.functions[id].name;
+        if self.function_names.get(&name).copied() == Some(id) {
+            self.function_names.remove(&name);
+        }
+        self.functions[id].ty = INVALID_TYPE;
+        self.functions[id].is_placeholder = true;
     }
 
     /// Returns the function with `name`, creating a placeholder when needed.
@@ -1891,7 +4599,27 @@ impl Module {
                         ConstExpr::DsoLocalEquivalent { value } | ConstExpr::NoCfi { value } => {
                             rewrite_forward_operand(value, &function_to_global, &global_to_function)
                         }
-                        ConstExpr::Binary { lhs, rhs, .. } => {
+                        ConstExpr::Unary { value, .. } => {
+                            rewrite_forward_operand(value, &function_to_global, &global_to_function)
+                        }
+                        ConstExpr::Select {
+                            cond,
+                            true_value,
+                            false_value,
+                        } => {
+                            rewrite_forward_operand(cond, &function_to_global, &global_to_function)
+                                | rewrite_forward_operand(
+                                    true_value,
+                                    &function_to_global,
+                                    &global_to_function,
+                                )
+                                | rewrite_forward_operand(
+                                    false_value,
+                                    &function_to_global,
+                                    &global_to_function,
+                                )
+                        }
+                        ConstExpr::Cmp { lhs, rhs, .. } | ConstExpr::Binary { lhs, rhs, .. } => {
                             rewrite_forward_operand(lhs, &function_to_global, &global_to_function)
                                 | rewrite_forward_operand(
                                     rhs,
@@ -2098,7 +4826,14 @@ impl Module {
     /// Replaces a placeholder function with its definition.
     pub fn define_function(&mut self, id: FuncId, function: Function) {
         self.functions[id] = function;
-        self.record_function_order(id);
+        // A forward reference reserves a slot before the definition is parsed.
+        // LLVM places the function at its definition position, so refresh the
+        // order instead of keeping the call-site order.
+        if self.function_order.len() <= id.index() {
+            self.function_order.resize(id.index() + 1, u32::MAX);
+        }
+        self.function_order[id.index()] = self.next_order;
+        self.next_order += 1;
     }
 
     /// Marks a global that used an LLVM unnamed slot instead of a quoted name.
@@ -2225,6 +4960,56 @@ impl Module {
         }
     }
 
+    /// Renumbers unnamed local value slots in textual order. Upgrades that
+    /// insert instructions can otherwise leave a higher-numbered cast before
+    /// the original call result.
+    pub fn renumber_unnamed_locals(&mut self) {
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for fid in function_ids {
+            let mut next = 0u32;
+            let mut slots: Vec<(LocalId, u32)> = Vec::new();
+            {
+                let function = &self.functions[fid];
+                if function.is_declaration {
+                    continue;
+                }
+                let unnamed = |local: LocalId| {
+                    function.local_name(local).is_none() || function.local_name_is_slot(local)
+                };
+                for index in 0..function.param_count() {
+                    let local = index as LocalId;
+                    if unnamed(local) {
+                        slots.push((local, next));
+                        next += 1;
+                    }
+                }
+                let blocks: Vec<BlockId> =
+                    function.blocks_in_order().map(|(block, _)| block).collect();
+                for block in blocks {
+                    let data = &function.blocks[block];
+                    if data.name().is_none() || data.name_is_slot() {
+                        next += 1;
+                    }
+                    for inst in &data.insts {
+                        let Some(local) = function.inst_result(*inst) else {
+                            continue;
+                        };
+                        if unnamed(local) {
+                            slots.push((local, next));
+                            next += 1;
+                        }
+                    }
+                }
+            }
+            for (local, slot) in slots {
+                let symbol = self.intern(&format!("{LOCAL_SLOT_PREFIX}{slot}"));
+                let function = &mut self.functions[fid];
+                function.set_local_name(local, Some(symbol));
+                function.set_local_name_is_slot(local, true);
+            }
+        }
+    }
+
     fn record_global_order(&mut self, id: GlobalId) {
         if self.unnamed_globals.contains(&id) {
             self.invalidate_unnamed_slots();
@@ -2342,6 +5127,11 @@ impl Module {
     /// Adds a constant to the module pool, reusing an identical scalar.
     #[inline]
     pub fn add_constant(&mut self, constant: Constant) -> ConstId {
+        if let ConstKind::Expr(expr) = &constant.kind
+            && let Some(folded) = self.fold_const_expr(constant.ty, expr)
+        {
+            return folded;
+        }
         if let ConstKind::Aggregate(elements) = &constant.kind {
             let key = AggregateKey {
                 ty: constant.ty,
@@ -2370,6 +5160,302 @@ impl Module {
         self.constant_keys.insert(key, id);
         self.last_constant = Some((key, id));
         id
+    }
+
+    fn fold_const_expr(&mut self, ty: TypeId, expr: &ConstExpr) -> Option<ConstId> {
+        match expr {
+            ConstExpr::Binary {
+                op,
+                lhs,
+                rhs,
+                flags: 0,
+            } => {
+                let lhs = operand_const_id(*lhs)?;
+                let rhs = operand_const_id(*rhs)?;
+                let lhs_kind = self.constant(lhs).kind.clone();
+                let rhs_kind = self.constant(rhs).kind.clone();
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor)
+                    && matches!(rhs_kind, ConstKind::Int(0))
+                {
+                    return Some(lhs);
+                }
+                if *op == BinOp::Mul && matches!(rhs_kind, ConstKind::Int(1)) {
+                    return Some(lhs);
+                }
+                let bits = self.types.get(ty).int_bits()?;
+                if bits == 0 || bits > 128 {
+                    return None;
+                }
+                let mask = int_mask(bits);
+                let lv = match lhs_kind {
+                    ConstKind::Int(value) => value & mask,
+                    _ => return None,
+                };
+                let rv = match rhs_kind {
+                    ConstKind::Int(value) => value & mask,
+                    _ => return None,
+                };
+                if *op == BinOp::And && rv == mask {
+                    return Some(lhs);
+                }
+                let value = match op {
+                    BinOp::Add => lv.wrapping_add(rv),
+                    BinOp::Sub => lv.wrapping_sub(rv),
+                    BinOp::Mul => lv.wrapping_mul(rv),
+                    BinOp::And => lv & rv,
+                    BinOp::Or => lv | rv,
+                    BinOp::Xor => lv ^ rv,
+                    BinOp::Shl | BinOp::LShr | BinOp::AShr => {
+                        if rv >= u128::from(bits) {
+                            return None;
+                        }
+                        let shift = rv as u32;
+                        match op {
+                            BinOp::Shl => lv << shift,
+                            BinOp::LShr => lv >> shift,
+                            _ => (sign_extend(lv, bits) >> shift) as u128,
+                        }
+                    }
+                    BinOp::UDiv | BinOp::URem => {
+                        if rv == 0 {
+                            return None;
+                        }
+                        if *op == BinOp::UDiv { lv / rv } else { lv % rv }
+                    }
+                    BinOp::SDiv | BinOp::SRem => {
+                        if rv == 0 {
+                            return None;
+                        }
+                        let left = sign_extend(lv, bits);
+                        let right = sign_extend(rv, bits);
+                        if *op == BinOp::SDiv {
+                            left.checked_div(right)? as u128
+                        } else {
+                            left.checked_rem(right)? as u128
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(self.const_int(ty, value & mask))
+            }
+            ConstExpr::Cast { op, value } => {
+                let value = operand_const_id(*value)?;
+                if matches!(op, CastOp::BitCast) && self.constant(value).ty == ty {
+                    return Some(value);
+                }
+                let kind = self.constant(value).kind.clone();
+                match op {
+                    CastOp::Trunc | CastOp::ZExt => {
+                        let bits = self.types.get(ty).int_bits()?;
+                        if bits == 0 || bits > 128 {
+                            return None;
+                        }
+                        let ConstKind::Int(value) = kind else {
+                            return None;
+                        };
+                        Some(self.const_int(ty, value & int_mask(bits)))
+                    }
+                    CastOp::SExt => {
+                        let bits = self.types.get(ty).int_bits()?;
+                        let source_bits = self.types.get(self.constant(value).ty).int_bits()?;
+                        if bits == 0 || bits > 128 || source_bits == 0 || source_bits > 128 {
+                            return None;
+                        }
+                        let ConstKind::Int(value) = kind else {
+                            return None;
+                        };
+                        Some(self.const_int(
+                            ty,
+                            (sign_extend(value & int_mask(source_bits), source_bits) as u128)
+                                & int_mask(bits),
+                        ))
+                    }
+                    CastOp::IntToPtr if matches!(kind, ConstKind::Int(0)) => {
+                        Some(self.const_null(ty))
+                    }
+                    CastOp::PtrToInt if matches!(kind, ConstKind::Null) => {
+                        Some(self.const_int(ty, 0))
+                    }
+                    CastOp::BitCast => {
+                        if let ConstKind::Expr(ConstExpr::Cast {
+                            op: CastOp::BitCast,
+                            value: inner,
+                        }) = self.constant(value).kind.clone()
+                            && let Some(inner_id) = operand_const_id(inner)
+                            && self.type_store_size(self.constant(inner_id).ty)
+                                == self.type_store_size(ty)
+                        {
+                            return Some(self.add_constant(Constant::new(
+                                ty,
+                                ConstKind::Expr(ConstExpr::Cast {
+                                    op: CastOp::BitCast,
+                                    value: inner,
+                                }),
+                            )));
+                        }
+                        self.fold_vector_bitcast(ty, value)
+                    }
+                    _ => None,
+                }
+            }
+            ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+                let lhs_id = operand_const_id(*lhs)?;
+                let rhs_id = operand_const_id(*rhs)?;
+                let mask_id = operand_const_id(*mask)?;
+                let Type::Vector {
+                    len: dest_len,
+                    scalable,
+                    ..
+                } = *self.types.get(ty)
+                else {
+                    return None;
+                };
+                if scalable {
+                    return None;
+                }
+                let lhs_ty = self.constant(lhs_id).ty;
+                let rhs_ty = self.constant(rhs_id).ty;
+                let Type::Vector { len: lhs_len, .. } = *self.types.get(lhs_ty) else {
+                    return None;
+                };
+                let Type::Vector { len: rhs_len, .. } = *self.types.get(rhs_ty) else {
+                    return None;
+                };
+                let mask_kind = self.constant(mask_id).kind.clone();
+                let mask_indices: Vec<Option<u128>> = match mask_kind {
+                    ConstKind::Aggregate(elements) => {
+                        let mut indices = Vec::with_capacity(elements.len());
+                        for element in elements {
+                            match self.constant(element).kind {
+                                ConstKind::Int(value) => indices.push(Some(value)),
+                                ConstKind::Undef | ConstKind::Poison => indices.push(None),
+                                _ => return None,
+                            }
+                        }
+                        indices
+                    }
+                    ConstKind::ZeroInitializer => vec![Some(0); dest_len as usize],
+                    ConstKind::Undef => return Some(self.const_undef(ty)),
+                    ConstKind::Poison => return Some(self.const_poison(ty)),
+                    _ => return None,
+                };
+                if mask_indices.len() != dest_len as usize {
+                    return None;
+                }
+                let dest_elem = self.types.vector_element(ty)?;
+                let index_ty = self.types.int(32);
+                let mut elements = Vec::with_capacity(dest_len as usize);
+                for index in mask_indices {
+                    let Some(index) = index else {
+                        elements.push(self.const_undef(dest_elem));
+                        continue;
+                    };
+                    let (source, source_index) = if index < u128::from(lhs_len) {
+                        (lhs_id, index)
+                    } else if index < u128::from(lhs_len) + u128::from(rhs_len) {
+                        (rhs_id, index - u128::from(lhs_len))
+                    } else {
+                        elements.push(self.const_poison(dest_elem));
+                        continue;
+                    };
+                    let source_ty = self.constant(source).ty;
+                    let source_kind = self.constant(source).kind.clone();
+                    match source_kind {
+                        ConstKind::Aggregate(values) => {
+                            if let Some(value) = values.get(source_index as usize) {
+                                elements.push(*value);
+                            } else {
+                                elements.push(self.const_poison(dest_elem));
+                            }
+                        }
+                        ConstKind::Undef => elements.push(self.const_undef(dest_elem)),
+                        ConstKind::Poison => elements.push(self.const_poison(dest_elem)),
+                        _ => {
+                            let index_const = self.const_int(index_ty, source_index);
+                            let expr = ConstExpr::ExtractElement {
+                                vector: Operand::constant(source_ty, source),
+                                index: Operand::constant(index_ty, index_const),
+                            };
+                            elements.push(
+                                self.add_constant(Constant::new(dest_elem, ConstKind::Expr(expr))),
+                            );
+                        }
+                    }
+                }
+                Some(self.const_aggregate(ty, elements))
+            }
+            ConstExpr::Gep(gep) => {
+                let base = operand_const_id(gep.ptr)?;
+                if gep.inrange.is_none()
+                    && gep.indices.iter().all(|index| {
+                        operand_const_id(index.value).is_some_and(|index| {
+                            matches!(self.constant(index).kind, ConstKind::Int(0))
+                        })
+                    })
+                {
+                    return Some(base);
+                }
+                match self.constant(base).kind {
+                    ConstKind::Undef => Some(self.const_undef(ty)),
+                    ConstKind::Poison => Some(self.const_poison(ty)),
+                    ConstKind::Null | ConstKind::ZeroInitializer
+                        if gep.indices.iter().all(|index| {
+                            operand_const_id(index.value).is_some_and(|id| {
+                                matches!(self.constant(id).kind, ConstKind::Int(0))
+                                    || is_zero_aggregate(self, id)
+                            })
+                        }) =>
+                    {
+                        Some(self.const_null(ty))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn fold_vector_bitcast(&mut self, ty: TypeId, value: ConstId) -> Option<ConstId> {
+        let Type::Vector { elem, len, .. } = self.types.get(ty) else {
+            return None;
+        };
+        let dest_elem = *elem;
+        let dest_len = *len;
+        let source_ty = self.constant(value).ty;
+        let Type::Vector { elem, .. } = self.types.get(source_ty) else {
+            return None;
+        };
+        let source_elem = *elem;
+        let (source_value, all_same) = match &self.constant(value).kind {
+            ConstKind::ZeroInitializer => (0, true),
+            ConstKind::Aggregate(elements) if !elements.is_empty() => {
+                let first = match self.constant(elements[0]).kind {
+                    ConstKind::Int(value) => value,
+                    _ => return None,
+                };
+                let all_same = elements.iter().all(|elem| {
+                    matches!(self.constant(*elem).kind, ConstKind::Int(value) if value == first)
+                });
+                (first, all_same)
+            }
+            _ => return None,
+        };
+        let source_bits = self.types.get(source_elem).int_bits()?;
+        let dest_bits = self.types.get(dest_elem).int_bits()?;
+        if source_bits == 0 || dest_bits == 0 || source_bits > 128 || dest_bits > 128 {
+            return None;
+        }
+        let source_mask = int_mask(source_bits);
+        let dest_mask = int_mask(dest_bits);
+        let source_value = source_value & source_mask;
+        if all_same && (source_value == 0 || source_value == source_mask) {
+            if source_value == 0 {
+                return Some(self.const_zero(ty));
+            }
+            let element = self.const_int(dest_elem, dest_mask);
+            return Some(self.const_aggregate(ty, vec![element; dest_len as usize]));
+        }
+        None
     }
 
     /// Reserves a constant slot without uniquing it.
@@ -2448,6 +5534,107 @@ impl Module {
     /// Creates an aggregate constant.
     pub fn const_aggregate(&mut self, ty: TypeId, elems: Vec<ConstId>) -> ConstId {
         self.add_constant(Constant::new(ty, ConstKind::Aggregate(elems)))
+    }
+
+    /// Canonicalizes constant GEP index types the way LLVM's constant folder
+    /// does: scalar indices of a vector GEP become splats, while splatted
+    /// struct-field indices become scalars.
+    pub fn normalize_gep_indices(
+        &mut self,
+        source_ty: TypeId,
+        result_ty: TypeId,
+        indices: &mut [GepIndex],
+    ) {
+        let result_vector = match self.types.get(result_ty) {
+            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
+            _ => None,
+        };
+        let mut current = source_ty;
+        for (position, index) in indices.iter_mut().enumerate() {
+            let current_ty = (current != INVALID_TYPE).then(|| self.types.get(current).clone());
+            #[allow(clippy::collapsible_if)]
+            if position > 0 && matches!(current_ty, Some(Type::Struct { .. })) {
+                if let Some((elem_ty, scalar)) = self.scalar_from_splat(index.ty, index.value) {
+                    index.ty = elem_ty;
+                    index.value = Operand::constant(elem_ty, scalar);
+                }
+            } else if position > 0 || result_vector.is_some() {
+                if let Some((len, scalable)) = result_vector
+                    && matches!(self.types.get(index.ty), Type::Int(_) | Type::Byte(_))
+                    && let OperandKind::Const(value) = index.value.kind()
+                {
+                    let vector_ty = self.types.vector(index.ty, len, scalable);
+                    let kind = if matches!(self.constant(value).kind, ConstKind::Int(0)) {
+                        ConstKind::ZeroInitializer
+                    } else {
+                        ConstKind::Aggregate(vec![value; len as usize])
+                    };
+                    index.ty = vector_ty;
+                    index.value = Operand::constant(
+                        vector_ty,
+                        self.add_constant(Constant::new(vector_ty, kind)),
+                    );
+                }
+            }
+            if position > 0 && current != INVALID_TYPE {
+                current = self.gep_index_result_type(current, index);
+            }
+        }
+    }
+
+    fn scalar_from_splat(&mut self, ty: TypeId, operand: Operand) -> Option<(TypeId, ConstId)> {
+        let elem = match self.types.get(ty) {
+            Type::Vector { elem, .. } => *elem,
+            _ => return None,
+        };
+        let OperandKind::Const(id) = operand.kind() else {
+            return None;
+        };
+        match &self.constant(id).kind {
+            ConstKind::ZeroInitializer => {
+                let scalar = if self.types.get(elem).is_integer() {
+                    self.const_int(elem, 0)
+                } else {
+                    self.const_zero(elem)
+                };
+                Some((elem, scalar))
+            }
+            ConstKind::Aggregate(elems)
+                if !elems.is_empty()
+                    && elems
+                        .iter()
+                        .all(|elem| self.constant(*elem).kind == self.constant(elems[0]).kind) =>
+            {
+                Some((elem, elems[0]))
+            }
+            _ => None,
+        }
+    }
+
+    fn gep_index_result_type(&self, current: TypeId, index: &GepIndex) -> TypeId {
+        let lane = match index.value.kind() {
+            OperandKind::Const(id) => match &self.constant(id).kind {
+                ConstKind::Int(value) => Some(*value),
+                ConstKind::ZeroInitializer => Some(0),
+                ConstKind::Aggregate(elems) => elems.first().and_then(|elem| {
+                    if let ConstKind::Int(value) = self.constant(*elem).kind {
+                        Some(value)
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        match self.types.get(current) {
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => *elem,
+            Type::Struct { fields, .. } => lane
+                .and_then(|lane| usize::try_from(lane).ok())
+                .and_then(|lane| fields.get(lane).copied())
+                .unwrap_or(current),
+            _ => INVALID_TYPE,
+        }
     }
 
     /// Returns the type of a constant.
@@ -2604,6 +5791,7 @@ mod tests {
             init: None,
             linkage: Linkage::External,
             visibility: Visibility::Default,
+            dll_storage: DllStorageClass::None,
             is_const: false,
             tls_model: ThreadLocal::None,
             unnamed_addr: false,
@@ -2620,6 +5808,7 @@ mod tests {
             sanitize_memtag: false,
             sanitize_address_dyninit: false,
             comdat: None,
+            attr_group: None,
             metadata: None,
         };
         let global_id = module.add_global(global);
@@ -2637,6 +5826,7 @@ mod tests {
             init: None,
             linkage: Linkage::External,
             visibility: Visibility::Default,
+            dll_storage: DllStorageClass::None,
             is_const: false,
             tls_model: ThreadLocal::None,
             unnamed_addr: false,
@@ -2653,6 +5843,7 @@ mod tests {
             sanitize_memtag: false,
             sanitize_address_dyninit: false,
             comdat: None,
+            attr_group: None,
             metadata: None,
         };
         module.add_global(named);
@@ -2924,11 +6115,11 @@ mod tests {
     }
 
     #[test]
-    fn x86_defaults_do_not_shadow_flagged_pointer_specs() {
+    fn x86_defaults_keep_flagged_pointer_specs() {
         let layout =
             canonicalize_data_layout("e-m:e-pe270:64:64", Some("x86_64-unknown-linux-gnu"));
         assert!(layout.contains("pe270:64:64"), "{layout}");
-        assert!(!layout.contains("-p270:"), "{layout}");
+        assert!(layout.contains("-p270:"), "{layout}");
     }
 
     #[test]
@@ -2983,6 +6174,63 @@ mod tests {
         assert_eq!(module.type_store_size(ty), 32);
         assert_eq!(module.type_alloc_size(ty), 32);
         assert_eq!(module.type_bit_width(ty), Some(256));
+    }
+
+    #[test]
+    fn expands_removed_const_exprs() {
+        let mut module = Module::new();
+        let i1 = module.types.int(1);
+        let i32_ty = module.types.int(32);
+        let i64_ty = module.types.int(64);
+        let one = module
+            .constants
+            .alloc(Constant::new(i64_ty, ConstKind::Int(1)));
+        let zero = module
+            .constants
+            .alloc(Constant::new(i64_ty, ConstKind::Int(0)));
+        let cmp = module.constants.alloc(Constant::new(
+            i1,
+            ConstKind::Expr(ConstExpr::Cmp {
+                pred: 1,
+                is_float: false,
+                lhs: Operand::constant(i64_ty, one),
+                rhs: Operand::constant(i64_ty, zero),
+            }),
+        ));
+        let one32 = module
+            .constants
+            .alloc(Constant::new(i32_ty, ConstKind::Int(1)));
+        let two32 = module
+            .constants
+            .alloc(Constant::new(i32_ty, ConstKind::Int(2)));
+        let select = module.constants.alloc(Constant::new(
+            i32_ty,
+            ConstKind::Expr(ConstExpr::Select {
+                cond: Operand::constant(i1, cmp),
+                true_value: Operand::constant(i32_ty, one32),
+                false_value: Operand::constant(i32_ty, two32),
+            }),
+        ));
+        let fnty = module.types.function(i32_ty, vec![], false);
+        let name = module.intern("f");
+        let mut function = Function::new(name, fnty);
+        let entry = function.add_block(None);
+        function.is_declaration = false;
+        function.add_inst(
+            entry,
+            Instruction::new(InstKind::Ret {
+                value: Some(Operand::constant(i32_ty, select)),
+            }),
+        );
+        module.add_function(function);
+
+        module.expand_removed_const_exprs();
+
+        let text = crate::print::print_module(&module);
+        assert!(text.contains("%constexpr = icmp ne i64 1, 0"), "{text}");
+        assert!(text.contains("%constexpr1 = select i1 %constexpr, i32 1, i32 2"));
+        assert!(text.contains("ret i32 %constexpr1"));
+        assert!(!text.contains("ret i32 select ("));
     }
 
     #[test]
@@ -3049,7 +6297,103 @@ fn remap_attachment_list(
     }
 }
 
-fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)) {
+fn is_float_binop(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem
+    )
+}
+
+fn int_flags_from_const(op: BinOp, flags: u32) -> IntFlags {
+    let mut int_flags = IntFlags::default();
+    if matches!(op, BinOp::UDiv | BinOp::SDiv | BinOp::LShr | BinOp::AShr) {
+        int_flags.exact = flags & 1 != 0;
+    } else if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl) {
+        int_flags.nuw = flags & 1 != 0;
+        int_flags.nsw = flags & 2 != 0;
+    } else if op == BinOp::Or {
+        int_flags.disjoint = flags & 1 != 0;
+    }
+    int_flags
+}
+
+fn is_removed_const_expr(expr: &ConstExpr) -> bool {
+    match expr {
+        ConstExpr::Cmp { .. } | ConstExpr::Select { .. } | ConstExpr::Unary { op: 0, .. } => true,
+        ConstExpr::Binary { op, .. } => !is_supported_binop(*op),
+        ConstExpr::Cast { op, .. } => !is_supported_cast_op(*op),
+        _ => false,
+    }
+}
+
+fn is_supported_binop(op: BinOp) -> bool {
+    matches!(op, BinOp::Add | BinOp::Sub | BinOp::Xor)
+}
+
+fn is_supported_cast_op(op: CastOp) -> bool {
+    matches!(
+        op,
+        CastOp::Trunc
+            | CastOp::PtrToAddr
+            | CastOp::PtrToInt
+            | CastOp::IntToPtr
+            | CastOp::BitCast
+            | CastOp::AddrSpaceCast
+    )
+}
+
+fn for_each_const_expr_operand_mut(expr: &mut ConstExpr, mut visit: impl FnMut(&mut Operand)) {
+    match expr {
+        ConstExpr::Gep(gep) => {
+            visit(&mut gep.ptr);
+            for index in &mut gep.indices {
+                visit(&mut index.value);
+            }
+        }
+        ConstExpr::Cast { value, .. }
+        | ConstExpr::DsoLocalEquivalent { value }
+        | ConstExpr::NoCfi { value } => visit(value),
+        ConstExpr::Unary { value, .. } => visit(value),
+        ConstExpr::Select {
+            cond,
+            true_value,
+            false_value,
+        } => {
+            visit(cond);
+            visit(true_value);
+            visit(false_value);
+        }
+        ConstExpr::Cmp { lhs, rhs, .. } | ConstExpr::Binary { lhs, rhs, .. } => {
+            visit(lhs);
+            visit(rhs);
+        }
+        ConstExpr::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            visit(vector);
+            visit(value);
+            visit(index);
+        }
+        ConstExpr::ExtractElement { vector, index } => {
+            visit(vector);
+            visit(index);
+        }
+        ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+            visit(lhs);
+            visit(rhs);
+            visit(mask);
+        }
+        ConstExpr::Ptrauth { operands } => {
+            for operand in operands {
+                visit(operand);
+            }
+        }
+    }
+}
+
+pub(crate) fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)) {
     match kind {
         InstKind::Binary { lhs, rhs, .. } | InstKind::ICmp { lhs, rhs, .. } => {
             visit(lhs);
@@ -3091,7 +6435,7 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
                 }
             }
         }
-        InstKind::Phi { incoming } => {
+        InstKind::Phi { incoming, .. } => {
             for (value, _) in incoming {
                 visit(value);
             }
@@ -3361,9 +6705,12 @@ impl Module {
             Type::Array { elem, .. } | Type::Vector { elem, .. } => {
                 self.is_sized_type_inner(*elem, active, completed)
             }
-            Type::Struct { fields, .. } => fields
-                .iter()
-                .all(|field| self.is_sized_type_inner(*field, active, completed)),
+            Type::Struct { fields, .. } => {
+                !self.types.is_opaque(ty)
+                    && fields
+                        .iter()
+                        .all(|field| self.is_sized_type_inner(*field, active, completed))
+            }
             Type::Target { name, types, ints } => {
                 !matches!(self.target_layout(name, types, ints), TargetLayout::Void)
             }
@@ -3649,12 +6996,28 @@ impl Module {
 const MAX_POINTER_BITS: u64 = (1 << 24) - 1;
 
 pub(crate) fn validate_data_layout(layout: &str) -> core::result::Result<(), String> {
+    const MAX_ADDRSPACE: u64 = (1 << 24) - 1;
     for part in layout.split('-') {
+        if let Some(rest) = part.strip_prefix('A').or_else(|| part.strip_prefix('P')) {
+            if !matches!(rest.parse::<u64>(), Ok(value) if value <= MAX_ADDRSPACE) {
+                return Err("address space must be a 24-bit integer".to_string());
+            }
+            continue;
+        }
         let Some((name, rest)) = part.split_once(':') else {
             continue;
         };
-        if parse_pointer_addrspace(name).is_none() {
+        if name == "A" || name == "P" {
+            if !matches!(rest.parse::<u64>(), Ok(value) if value <= MAX_ADDRSPACE) {
+                return Err("address space must be a 24-bit integer".to_string());
+            }
             continue;
+        }
+        let Some(addrspace) = parse_pointer_addrspace(name) else {
+            continue;
+        };
+        if u64::from(addrspace) > MAX_ADDRSPACE {
+            return Err("address space must be a 24-bit integer".to_string());
         }
         let size = rest
             .split(':')
@@ -3741,38 +7104,54 @@ pub fn canonicalize_data_layout(layout: &str, triple: Option<&str>) -> String {
         triple.split('-').next().unwrap_or(""),
         "i386" | "i486" | "i586" | "i686" | "x86_64" | "amd64"
     ) || triple.starts_with("x86_64");
-    if is_x86 && parts.iter().any(|part| part == "m:e") {
-        let mut index = 0;
-        while index < parts.len()
-            && (parts[index] == "e"
-                || parts[index] == "E"
-                || parts[index].starts_with("m:")
-                || parts[index].starts_with('p'))
-        {
-            index += 1;
-        }
-        for spec in ["p270:32:32", "p271:32:32", "p272:64:64"] {
-            let key = spec.split(':').next().unwrap();
-            let addrspace = parse_pointer_addrspace(key).unwrap();
-            let present = parts.iter().any(|part| {
-                part.split_once(':')
-                    .and_then(|(name, _)| parse_pointer_addrspace(name))
-                    == Some(addrspace)
-            });
-            if !present {
+    let is_aarch64 = matches!(
+        triple.split('-').next().unwrap_or(""),
+        "aarch64" | "arm64" | "aarch64_be" | "arm64_be"
+    );
+    if is_aarch64 && !layout.is_empty() && !layout.contains("-Fn32") {
+        parts.push("Fn32".to_string());
+    }
+    if is_x86 || is_aarch64 {
+        const ADDR_SPACES: &str = "p270:32:32-p271:32:32-p272:64:64";
+        let has_addr_spaces = layout.contains(ADDR_SPACES);
+        let shaped = parts.len() >= 2
+            && matches!(parts[0].as_str(), "e" | "E")
+            && parts[1].len() == 3
+            && parts[1].starts_with("m:");
+        if !has_addr_spaces && shaped {
+            let mut index = 2;
+            if parts.get(index).is_some_and(|part| part == "p:32:32") {
+                index += 1;
+            }
+            for spec in ["p270:32:32", "p271:32:32", "p272:64:64"] {
                 parts.insert(index, spec.to_string());
                 index += 1;
             }
         }
     }
+    let arch = triple.split('-').next().unwrap_or("");
+    if matches!(arch, "i386" | "i486" | "i586" | "i686") && triple.contains("windows-msvc") {
+        for part in &mut parts {
+            if part == "f80:32" {
+                *part = "f80:128".to_string();
+            }
+        }
+    }
+    let mut seen_other = false;
+    let i128_shape = parts.first().is_some_and(|part| part == "e")
+        && parts.iter().skip(1).all(|part| {
+            let group = part.starts_with('m') || part.starts_with('p') || part.starts_with('i');
+            if group && seen_other {
+                return false;
+            }
+            if !group {
+                seen_other = true;
+            }
+            true
+        });
     if is_x86
+        && i128_shape
         && !triple.contains("-iamcu")
-        && parts.iter().any(|part| {
-            part.starts_with('i')
-                && part.split(':').next().is_some_and(|width| {
-                    width.len() > 1 && width[1..].chars().all(|ch| ch.is_ascii_digit())
-                })
-        })
         && !parts.iter().any(|part| part.starts_with("i128:"))
     {
         let index = parts
@@ -3807,4 +7186,286 @@ fn retarget_operand_type(types: &TypeTable, operand: &mut Operand, expected: Typ
         )));
     }
     Ok(())
+}
+
+fn operand_const_id(operand: Operand) -> Option<ConstId> {
+    match operand.kind() {
+        OperandKind::Const(id) => Some(id),
+        _ => None,
+    }
+}
+
+fn int_mask(bits: u32) -> u128 {
+    if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+fn sign_extend(value: u128, bits: u32) -> i128 {
+    if bits == 0 {
+        return 0;
+    }
+    if bits >= 128 {
+        return value as i128;
+    }
+    let shift = 128 - bits;
+    ((value << shift) as i128) >> shift
+}
+
+fn is_zero_aggregate(module: &Module, id: ConstId) -> bool {
+    match &module.constant(id).kind {
+        ConstKind::ZeroInitializer => true,
+        ConstKind::Aggregate(elements) => elements
+            .iter()
+            .all(|elem| matches!(module.constant(*elem).kind, ConstKind::Int(0))),
+        _ => false,
+    }
+}
+
+/// Rewrites legacy `llvm.dbg.*` intrinsics into `#dbg_*` records.
+/// Old bitcode omits the implicit C++ personality on functions with landing pads.
+pub fn upgrade_landingpad_personality(module: &mut Module) {
+    let symbol = module.intern("__gxx_personality_v0");
+    let Some(personality) = module.function_named(symbol) else {
+        return;
+    };
+    let ty = module.types.pointer();
+    let functions: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in functions {
+        let function = &module.functions[id];
+        if function.personality().is_some() || function.is_declaration {
+            continue;
+        }
+        if !function
+            .insts
+            .iter()
+            .any(|(_, inst)| matches!(inst.kind, InstKind::LandingPad { .. }))
+        {
+            continue;
+        }
+        module.functions[id].set_personality(Some(Operand::function(ty, personality)));
+    }
+}
+
+fn is_upgradeable_debug_intrinsic(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("llvm.dbg."),
+        Some("declare" | "value" | "addr" | "label" | "assign")
+    )
+}
+
+pub fn upgrade_debug_intrinsics(module: &mut Module) {
+    use crate::debug::{DebugRecord, DebugRecordKind};
+
+    fn metadata_arg(args: &[Operand], index: usize) -> Option<MetadataId> {
+        match args.get(index).map(|operand| operand.kind()) {
+            Some(OperandKind::Metadata(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn deref_expression(module: &mut Module, id: MetadataId) -> Option<MetadataId> {
+        let mut elements = match module.metadata(id) {
+            Metadata::Debug(node) => match &node.kind {
+                DebugKind::Expression { elements } => elements.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        crate::parser::append_deref_expression(&mut elements);
+        let id = module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+            distinct: false,
+            kind: DebugKind::Expression { elements },
+        })));
+        module.metadata_nodes.push(id);
+        Some(id)
+    }
+
+    fn poison_constant_expr(module: &mut Module, id: MetadataId) -> MetadataId {
+        let (ty, is_expr) = match module.metadata(id) {
+            Metadata::Value { ty, value } => (
+                *ty,
+                matches!(module.constant(*value).kind, ConstKind::Expr(_)),
+            ),
+            _ => return id,
+        };
+        if !is_expr {
+            return id;
+        }
+        let value = module.const_poison(ty);
+        module.add_metadata(Metadata::Value { ty, value })
+    }
+
+    fn is_single_deref(module: &Module, id: MetadataId) -> bool {
+        matches!(
+            module.metadata(id),
+            Metadata::Debug(node)
+                if matches!(&node.kind, DebugKind::Expression { elements } if elements == &[0x6])
+        )
+    }
+
+    fn strip_leading_deref(module: &mut Module, id: MetadataId) -> MetadataId {
+        let mut elements = match module.metadata(id) {
+            Metadata::Debug(node) => match &node.kind {
+                DebugKind::Expression { elements } => elements.clone(),
+                _ => return id,
+            },
+            _ => return id,
+        };
+        if elements.first() != Some(&0x6) {
+            return id;
+        }
+        elements.remove(0);
+        let id = module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+            distinct: false,
+            kind: DebugKind::Expression { elements },
+        })));
+        module.metadata_nodes.push(id);
+        id
+    }
+
+    fn record_for(
+        module: &mut Module,
+        kind: &InstKind,
+        debug_loc: MetadataId,
+    ) -> Option<DebugRecord> {
+        let InstKind::Call { data, .. } = kind else {
+            return None;
+        };
+        let OperandKind::Function(callee) = data.callee.kind() else {
+            return None;
+        };
+        let suffix = module.functions.try_get(callee)?.name;
+        let suffix = module.name(suffix).strip_prefix("llvm.dbg.")?.to_owned();
+        let mut record = DebugRecord::new(DebugRecordKind::Value);
+        record.debug_loc = Some(debug_loc);
+        match suffix.as_str() {
+            "declare" | "value" => {
+                record.kind = if suffix == "declare" {
+                    DebugRecordKind::Declare
+                } else {
+                    DebugRecordKind::Value
+                };
+                let mut variable_index = 1;
+                let mut expression_index = 2;
+                if suffix == "value" && data.args.len() == 4 {
+                    let zero_offset = matches!(
+                        data.args.get(1).map(|operand| operand.kind()),
+                        Some(OperandKind::Const(id))
+                            if matches!(module.constant(id).kind, ConstKind::Int(0))
+                    );
+                    if !zero_offset {
+                        return None;
+                    }
+                    variable_index = 2;
+                    expression_index = 3;
+                }
+                record.location = metadata_arg(&data.args, 0);
+                record.variable = metadata_arg(&data.args, variable_index);
+                record.expression = metadata_arg(&data.args, expression_index);
+                if suffix == "value"
+                    && let Some(location) = record.location
+                {
+                    record.location = Some(poison_constant_expr(module, location));
+                }
+                if record.location.is_none()
+                    || record.variable.is_none()
+                    || record.expression.is_none()
+                {
+                    return None;
+                }
+            }
+            "addr" => {
+                record.location = metadata_arg(&data.args, 0);
+                record.variable = metadata_arg(&data.args, 1);
+                let expression = metadata_arg(&data.args, 2)?;
+                record.expression = Some(deref_expression(module, expression)?);
+            }
+            "label" => {
+                record.kind = DebugRecordKind::Label;
+                record.label = metadata_arg(&data.args, 0);
+                record.label?;
+            }
+            "assign" => {
+                record.kind = DebugRecordKind::Assign;
+                record.location = metadata_arg(&data.args, 0);
+                record.variable = metadata_arg(&data.args, 1);
+                record.expression = metadata_arg(&data.args, 2);
+                record.assign_id = metadata_arg(&data.args, 3);
+                record.address = metadata_arg(&data.args, 4);
+                record.address_expression = metadata_arg(&data.args, 5);
+            }
+            _ => return None,
+        }
+        Some(record)
+    }
+
+    let function_ids: Vec<_> = module.functions.iter().map(|(id, _)| id).collect();
+    for function_id in function_ids {
+        let block_ids: Vec<_> = module.functions[function_id]
+            .blocks
+            .iter()
+            .map(|(id, _)| id)
+            .collect();
+        for block_id in block_ids {
+            let inst_ids = module.functions[function_id].blocks[block_id].insts.clone();
+            let mut carry = Vec::new();
+            let mut removed = Vec::new();
+            for inst_id in inst_ids {
+                let (kind, attachments) = {
+                    let inst = &module.functions[function_id].insts[inst_id];
+                    (inst.kind.clone(), inst.metadata().to_vec())
+                };
+                let debug_loc = attachments
+                    .iter()
+                    .find(|attachment| attachment.kind == "dbg")
+                    .map(|attachment| attachment.node);
+                let is_debug = matches!(
+                    &kind,
+                    InstKind::Call { data, .. }
+                        if matches!(data.callee.kind(), OperandKind::Function(callee)
+                            if is_upgradeable_debug_intrinsic(
+                                module.name(module.functions[callee].name)
+                            ))
+                );
+                if is_debug {
+                    removed.push(inst_id);
+                    if let Some(loc) = debug_loc
+                        && let Some(mut record) = record_for(module, &kind, loc)
+                    {
+                        if record.kind == DebugRecordKind::Declare
+                            && let Some(expression) = record.expression
+                            && is_single_deref(module, expression)
+                            && let Some(location) = record.location
+                            && matches!(
+                                module.metadata(location),
+                                Metadata::LocalValue { local, .. }
+                                    if *local < module.functions[function_id].param_count() as u32
+                            )
+                        {
+                            record.expression = Some(strip_leading_deref(module, expression));
+                        }
+                        carry.push(record);
+                    }
+                    continue;
+                }
+                if !carry.is_empty() {
+                    let mut records = carry;
+                    records.extend(
+                        module.functions[function_id].insts[inst_id]
+                            .debug_records()
+                            .iter()
+                            .cloned(),
+                    );
+                    module.functions[function_id].insts[inst_id].set_debug_records(records);
+                    carry = Vec::new();
+                }
+            }
+            for inst_id in removed {
+                module.functions[function_id].remove_inst(block_id, inst_id);
+            }
+        }
+    }
 }
