@@ -1,25 +1,40 @@
 //! Structural verifier for the first Track B IR slice.
 
+use std::collections::HashSet;
+
 use llvm_rust_support::{Error, Symbol};
 
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
 use crate::debug::{DebugKind, DebugNode};
-use crate::function::{Function, LocalId};
+use crate::function::{FuncId, Function, LocalId};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
     InsertValueData, InstKind, Instruction, LandingPadClause, MetadataAttachment,
 };
 use crate::linkage::{Linkage, Visibility};
-use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
+use crate::module::{Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
 use crate::ty::{Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
 
 /// Verification error type.
 pub type VerifyError = Error;
 
+fn is_debug_type(module: &Module, id: MetadataId) -> bool {
+    matches!(module.metadata(id), Metadata::Debug(node) if node.kind.is_type())
+}
+
 /// Verifies module structure. Returns every error found.
 pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
+    let mut errors = verify_module_globals(module);
+    for (id, function) in module.functions.iter() {
+        verify_function_entry(module, id, function, &mut errors);
+    }
+    verify_module_tail(module, errors)
+}
+
+/// Verifies every module-level table except function bodies.
+pub fn verify_module_globals(module: &Module) -> Vec<VerifyError> {
     let mut errors = Vec::new();
 
     for (id, ty) in module.types.iter() {
@@ -196,87 +211,108 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
         }
     }
 
-    for (id, function) in module.functions.iter() {
-        if function.is_placeholder && module.name(function.name).starts_with(".remangle.") {
-            continue;
-        }
-        if !module.types.is_valid(function.ty) {
-            if module.global_named(function.name).is_some()
-                || module.name(function.name).starts_with("llvm.")
-            {
-                continue;
-            }
-            errors.push(Error::verify(format!(
-                "function @{} is referenced but never defined",
-                module.name(function.name)
-            )));
-            continue;
-        }
-        let Some((ret, params, _)) = module.function_type(id) else {
-            errors.push(Error::verify(format!(
-                "function @{} does not have a function type",
-                module.name(function.name)
-            )));
-            continue;
-        };
-        verify_symbol_visibility(
-            module,
-            "function",
-            function.name,
-            function.linkage,
-            function.visibility,
-            &mut errors,
-        );
-        if params.len() != function.param_count() {
-            errors.push(Error::verify(format!(
-                "function @{} parameter count does not match its type",
-                module.name(function.name)
-            )));
-        } else {
-            for (index, expected) in params.iter().enumerate() {
-                if function.local_type(index as u32) != *expected {
-                    errors.push(Error::verify(format!(
-                        "parameter {index} of @{} does not match the function type",
-                        module.name(function.name)
-                    )));
-                }
-                if matches!(module.types.get(*expected), Type::Void | Type::Label) {
-                    errors.push(Error::verify(format!(
-                        "invalid type for function argument in @{}",
-                        module.name(function.name)
-                    )));
-                }
-            }
-        }
-        if let Some(comdat) = function.comdat()
-            && module.comdat_named(comdat).is_none()
+    errors
+}
+
+/// Verifies one function and its body. Errors stay in the function's source order.
+pub fn verify_function_errors(module: &Module, id: FuncId) -> Vec<VerifyError> {
+    let mut errors = Vec::new();
+    if let Some(function) = module.functions.try_get(id) {
+        verify_function_entry(module, id, function, &mut errors);
+    }
+    errors
+}
+
+fn verify_function_entry(
+    module: &Module,
+    id: FuncId,
+    function: &Function,
+    errors: &mut Vec<VerifyError>,
+) {
+    if function.is_placeholder && module.name(function.name).starts_with(".remangle.") {
+        return;
+    }
+    if !module.types.is_valid(function.ty) {
+        if module.global_named(function.name).is_some()
+            || module.name(function.name).starts_with("llvm.")
         {
-            errors.push(Error::verify(format!(
-                "function @{} uses undefined comdat `${}`",
-                module.name(function.name),
-                module.name(comdat)
-            )));
+            return;
         }
-        verify_function_attributes(module, function, ret, &params, &mut errors);
-        verify_intrinsic_signature(module, function, ret, &params, &mut errors);
-        if function.is_declaration {
-            if function.comdat().is_some() {
+        errors.push(Error::verify(format!(
+            "function @{} is referenced but never defined",
+            module.name(function.name)
+        )));
+        return;
+    }
+    let Some((ret, params, _)) = module.function_type(id) else {
+        errors.push(Error::verify(format!(
+            "function @{} does not have a function type",
+            module.name(function.name)
+        )));
+        return;
+    };
+    verify_symbol_visibility(
+        module,
+        "function",
+        function.name,
+        function.linkage,
+        function.visibility,
+        errors,
+    );
+    if params.len() != function.param_count() {
+        errors.push(Error::verify(format!(
+            "function @{} parameter count does not match its type",
+            module.name(function.name)
+        )));
+    } else {
+        for (index, expected) in params.iter().enumerate() {
+            if function.local_type(index as u32) != *expected {
                 errors.push(Error::verify(format!(
-                    "declaration @{} may not be in a comdat",
+                    "parameter {index} of @{} does not match the function type",
                     module.name(function.name)
                 )));
             }
-            continue;
+            if matches!(module.types.get(*expected), Type::Void | Type::Label) {
+                errors.push(Error::verify(format!(
+                    "invalid type for function argument in @{}",
+                    module.name(function.name)
+                )));
+            }
         }
-        if function.entry().is_none() {
+    }
+    if let Some(comdat) = function.comdat()
+        && module.comdat_named(comdat).is_none()
+    {
+        errors.push(Error::verify(format!(
+            "function @{} uses undefined comdat `${}`",
+            module.name(function.name),
+            module.name(comdat)
+        )));
+    }
+    verify_function_attributes(module, function, ret, &params, errors);
+    verify_intrinsic_signature(module, function, ret, &params, errors);
+    if function.is_declaration {
+        if function.comdat().is_some() {
             errors.push(Error::verify(format!(
-                "function @{} has a body but no entry block",
+                "declaration @{} may not be in a comdat",
                 module.name(function.name)
             )));
         }
-        verify_function(module, function, ret, &mut errors);
+        return;
     }
+    if function.entry().is_none() {
+        errors.push(Error::verify(format!(
+            "function @{} has a body but no entry block",
+            module.name(function.name)
+        )));
+    }
+    verify_function(module, function, ret, errors);
+}
 
+pub fn verify_module_tail(
+    module: &Module,
+    mut errors: Vec<VerifyError>,
+) -> Result<(), Vec<VerifyError>> {
     verify_metadata(module, &mut errors);
 
     if errors.is_empty() {
@@ -287,6 +323,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
 }
 
 fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
+    let live = module.live_metadata_ref();
     for (id, metadata) in module.metadata.iter() {
         match metadata {
             Metadata::Placeholder => {
@@ -344,7 +381,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
             Metadata::Debug(node) => {
-                verify_debug_node(module, node, errors);
+                verify_debug_node(module, node, live.contains(&id), errors);
                 let mut refs = Vec::new();
                 node.push_metadata_refs(&mut refs);
                 for referenced in refs {
@@ -402,6 +439,23 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                         "invalid !dbg attachment: expected DILocation",
                     ));
                 }
+                if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
+                    verify_alias_scope_list(module, attachment.node, false, errors);
+                }
+            }
+            if let InstKind::Call { data, .. } = &instruction.kind
+                && let OperandKind::Function(callee) = data.callee.kind()
+                && module.name(module.functions[callee].name)
+                    == "llvm.experimental.noalias.scope.decl"
+            {
+                match data.args.first().map(|arg| arg.kind()) {
+                    Some(OperandKind::Metadata(id)) => {
+                        verify_alias_scope_list(module, id, true, errors)
+                    }
+                    _ => errors.push(Error::verify(
+                        "llvm.experimental.noalias.scope.decl must have a MetadataAsValue argument",
+                    )),
+                }
             }
             for record in instruction.debug_records() {
                 if let Some(id) = record.debug_loc
@@ -435,6 +489,140 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
     }
 }
 
+fn metadata_operand_node(module: &Module, operand: &MetadataOperand) -> Option<MetadataId> {
+    match operand {
+        MetadataOperand::Node(id) => Some(*id),
+        MetadataOperand::Inline(id)
+            if matches!(
+                module.metadata(*id),
+                Metadata::Node { .. } | Metadata::Debug(_)
+            ) =>
+        {
+            Some(*id)
+        }
+        _ => None,
+    }
+}
+
+fn metadata_operand_string(module: &Module, operand: &MetadataOperand) -> bool {
+    match operand {
+        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
+            matches!(module.metadata(*id), Metadata::String(_))
+        }
+        MetadataOperand::Null => false,
+    }
+}
+
+/// Returns metadata operands in LLVM order for tuple and specialized nodes.
+fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOperand>> {
+    match module.metadata(id) {
+        Metadata::Node { operands, .. } => Some(operands.clone()),
+        Metadata::Debug(node) => match &node.kind {
+            crate::debug::DebugKind::Expression { .. } => Some(Vec::new()),
+            crate::debug::DebugKind::Generic {
+                header, operands, ..
+            } => {
+                let mut view = Vec::with_capacity(1 + operands.len());
+                view.push(match *header {
+                    Some(id) if matches!(module.metadata(id), Metadata::String(_)) => {
+                        MetadataOperand::Inline(id)
+                    }
+                    Some(_) => return None,
+                    None => MetadataOperand::Null,
+                });
+                view.extend(operands.iter().copied().map(|id| {
+                    if matches!(
+                        module.metadata(id),
+                        Metadata::Node { .. } | Metadata::Debug(_)
+                    ) {
+                        MetadataOperand::Node(id)
+                    } else {
+                        MetadataOperand::Inline(id)
+                    }
+                }));
+                Some(view)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn verify_alias_scope_list(
+    module: &Module,
+    id: MetadataId,
+    single_scope: bool,
+    errors: &mut Vec<VerifyError>,
+) {
+    let Some(operands) = metadata_operands(module, id) else {
+        errors.push(Error::verify("scope list must be a metadata node"));
+        return;
+    };
+    if single_scope && operands.len() != 1 {
+        errors.push(Error::verify(
+            "!id.scope.list must point to a list with a single scope",
+        ));
+    }
+    for operand in &operands {
+        let Some(scope) = metadata_operand_node(module, operand) else {
+            errors.push(Error::verify("scope list must consist of MDNodes"));
+            continue;
+        };
+        verify_alias_scope(module, scope, errors);
+    }
+}
+
+fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyError>) {
+    let Some(operands) = metadata_operands(module, id) else {
+        errors.push(Error::verify("scope must have two or three operands"));
+        return;
+    };
+    if !(2..=3).contains(&operands.len()) {
+        errors.push(Error::verify("scope must have two or three operands"));
+        return;
+    }
+    let first_ok = matches!(
+        &operands[0],
+        MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) if *operand == id
+    ) || metadata_operand_string(module, &operands[0]);
+    if !first_ok {
+        errors.push(Error::verify(
+            "first scope operand must be self-referential or string",
+        ));
+    }
+    if operands.len() == 3 && !metadata_operand_string(module, &operands[2]) {
+        errors.push(Error::verify(
+            "third scope operand must be string (if used)",
+        ));
+    }
+    let Some(domain) = metadata_operand_node(module, &operands[1]) else {
+        errors.push(Error::verify("second scope operand must be MDNode"));
+        return;
+    };
+    let Some(domain_operands) = metadata_operands(module, domain) else {
+        errors.push(Error::verify("domain must have one or two operands"));
+        return;
+    };
+    if !(1..=2).contains(&domain_operands.len()) {
+        errors.push(Error::verify("domain must have one or two operands"));
+        return;
+    }
+    let first_ok = matches!(
+        &domain_operands[0],
+        MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) if *operand == domain
+    ) || metadata_operand_string(module, &domain_operands[0]);
+    if !first_ok {
+        errors.push(Error::verify(
+            "first domain operand must be self-referential or string",
+        ));
+    }
+    if domain_operands.len() == 2 && !metadata_operand_string(module, &domain_operands[1]) {
+        errors.push(Error::verify(
+            "second domain operand must be string (if used)",
+        ));
+    }
+}
+
 fn verify_symbol_visibility(
     module: &Module,
     kind: &str,
@@ -452,7 +640,12 @@ fn verify_symbol_visibility(
     }
 }
 
-fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyError>) {
+fn verify_debug_node(
+    module: &Module,
+    node: &DebugNode,
+    reachable: bool,
+    errors: &mut Vec<VerifyError>,
+) {
     let what = node.tag();
     match &node.kind {
         DebugKind::File {
@@ -494,9 +687,21 @@ fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyE
                 errors.push(Error::verify("value for 'emissionKind' too large"));
             }
         }
-        DebugKind::Subprogram { ty, sp_flags, .. } => {
+        DebugKind::Subprogram {
+            ty,
+            sp_flags,
+            containing_type,
+            ..
+        } => {
             if ty.is_none() {
                 errors.push(Error::verify("'type' cannot be null on !DISubprogram"));
+            }
+            // LLVM only checks containing types on metadata the module uses.
+            if reachable
+                && let Some(containing_type) = *containing_type
+                && !is_debug_type(module, containing_type)
+            {
+                errors.push(Error::verify("invalid containing type on !DISubprogram"));
             }
             if *sp_flags & (1 << 3) != 0 && !node.distinct {
                 errors.push(Error::verify(
@@ -574,7 +779,7 @@ fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyE
             }
         }
         DebugKind::Expression { elements } => {
-            if !valid_di_expression(elements) {
+            if reachable && !valid_di_expression(elements) {
                 errors.push(Error::verify("invalid expression"));
             }
         }
@@ -908,8 +1113,8 @@ fn verify_cast(
     if from_len != to_len && op != CastOp::BitCast {
         errors.push(Error::verify(format!(
             "invalid cast opcode for cast from '{}' to '{}'",
-            module.types.display(from),
-            module.types.display(to)
+            module.types.display_bounded(from, 512),
+            module.types.display_bounded(to, 512)
         )));
         return;
     }
@@ -973,8 +1178,8 @@ fn verify_cast(
     if !valid {
         errors.push(Error::verify(format!(
             "invalid cast opcode for cast from '{}' to '{}'",
-            module.types.display(from),
-            module.types.display(to)
+            module.types.display_bounded(from, 512),
+            module.types.display_bounded(to, 512)
         )));
     }
 }
@@ -1772,7 +1977,11 @@ fn verify_function(
             module.name(function.name)
         )));
     }
-    for (_, block) in function.blocks.iter() {
+    let mut predecessors = collect_predecessors(function);
+    for list in &mut predecessors {
+        list.sort_unstable();
+    }
+    for (block_id, block) in function.blocks.iter() {
         if block.insts.is_empty() {
             let label = block.name().map(|name| module.name(name)).unwrap_or("0");
             errors.push(Error::verify(format!(
@@ -1781,9 +1990,40 @@ fn verify_function(
             )));
             continue;
         }
+        let mut saw_non_phi = false;
+        let mut saw_eh_pad = false;
         for (index, &inst_id) in block.insts.iter().enumerate() {
             let inst = &function.insts[inst_id];
             let is_last = index + 1 == block.insts.len();
+            let is_phi = matches!(inst.kind, InstKind::Phi { .. });
+            let is_eh_pad = matches!(
+                inst.kind,
+                InstKind::LandingPad { .. }
+                    | InstKind::CatchPad { .. }
+                    | InstKind::CleanupPad { .. }
+                    | InstKind::CatchSwitch { .. }
+            );
+            if is_phi {
+                if saw_non_phi {
+                    errors.push(Error::verify("PHI nodes not grouped at top of basic block"));
+                }
+            } else {
+                if is_eh_pad {
+                    if function.entry() == Some(block_id) {
+                        errors.push(Error::verify("EH pad cannot be in entry block"));
+                    }
+                    if saw_non_phi {
+                        errors.push(Error::verify(
+                            "EH pad is not the first non-PHI instruction in the block",
+                        ));
+                    }
+                    if saw_eh_pad {
+                        errors.push(Error::verify("multiple EH pads in one block"));
+                    }
+                    saw_eh_pad = true;
+                }
+                saw_non_phi = true;
+            }
             if !is_last && inst.kind.is_terminator() {
                 errors.push(Error::verify(format!(
                     "instruction after terminator in @{}",
@@ -1817,7 +2057,185 @@ fn verify_function(
                 ret,
                 errors,
             );
+            if let InstKind::Phi { incoming, .. } = &inst.kind {
+                verify_phi_predecessors(module, block_id, incoming, &predecessors, errors);
+            }
         }
+    }
+}
+
+fn collect_predecessors(function: &Function) -> Vec<Vec<crate::function::BlockId>> {
+    let mut predecessors = vec![Vec::new(); function.blocks.len()];
+    for (source, block) in function.blocks.iter() {
+        let Some(inst_id) = block.insts.last().copied() else {
+            continue;
+        };
+        let mut add = |dest: crate::function::BlockId| {
+            if let Some(list) = predecessors.get_mut(dest.index()) {
+                list.push(source);
+            }
+        };
+        match &function.insts[inst_id].kind {
+            InstKind::Br { dest } => add(*dest),
+            InstKind::CondBr {
+                then_block,
+                else_block,
+                ..
+            } => {
+                add(*then_block);
+                add(*else_block);
+            }
+            InstKind::Switch { default, cases, .. } => {
+                add(*default);
+                for (_, dest) in cases.iter() {
+                    add(*dest);
+                }
+            }
+            InstKind::IndirectBr { destinations, .. } => {
+                for dest in destinations.iter() {
+                    add(*dest);
+                }
+            }
+            InstKind::Invoke {
+                normal_dest,
+                unwind_dest,
+                ..
+            } => {
+                add(*normal_dest);
+                add(*unwind_dest);
+            }
+            InstKind::CallBr {
+                default_dest,
+                indirect_dests,
+                ..
+            } => {
+                add(*default_dest);
+                for dest in indirect_dests.iter() {
+                    add(*dest);
+                }
+            }
+            InstKind::CatchSwitch { data } => {
+                for dest in data.handlers.iter() {
+                    add(*dest);
+                }
+                if let Some(dest) = data.unwind_dest {
+                    add(dest);
+                }
+            }
+            InstKind::CatchRet { successor, .. } => add(*successor),
+            InstKind::CleanupRet { unwind_dest, .. } => {
+                if let Some(dest) = unwind_dest {
+                    add(*dest);
+                }
+            }
+            _ => {}
+        }
+    }
+    predecessors
+}
+
+fn verify_phi_predecessors(
+    module: &Module,
+    block: crate::function::BlockId,
+    incoming: &[(Operand, crate::function::BlockId)],
+    predecessors: &[Vec<crate::function::BlockId>],
+    errors: &mut Vec<VerifyError>,
+) {
+    let Some(expected) = predecessors.get(block.index()) else {
+        return;
+    };
+    let mut values: Vec<_> = incoming
+        .iter()
+        .map(|(value, block)| (*block, *value))
+        .collect();
+    values.sort_unstable_by_key(|(block, _)| *block);
+
+    let mut mismatch = values.len() != expected.len();
+    let mut conflicting = false;
+    for (index, (block, value)) in values.iter().enumerate() {
+        if expected.get(index) != Some(block) {
+            mismatch = true;
+        }
+        if index > 0 {
+            let (previous_block, previous_value) = values[index - 1];
+            if previous_block == *block && !operands_equivalent(module, previous_value, *value) {
+                conflicting = true;
+            }
+        }
+    }
+    if conflicting {
+        errors.push(Error::verify(
+            "PHI node has multiple entries for the same basic block with different incoming values",
+        ));
+    }
+    if mismatch {
+        errors.push(Error::verify("PHI node entries do not match predecessors"));
+    }
+}
+
+fn operands_equivalent(module: &Module, lhs: Operand, rhs: Operand) -> bool {
+    if lhs == rhs {
+        return true;
+    }
+    let (OperandKind::Const(lhs), OperandKind::Const(rhs)) = (lhs.kind(), rhs.kind()) else {
+        return false;
+    };
+    constants_equivalent(module, module.constant(lhs), module.constant(rhs))
+}
+
+fn constants_equivalent(
+    module: &Module,
+    lhs: &crate::constant::Constant,
+    rhs: &crate::constant::Constant,
+) -> bool {
+    if lhs.ty != rhs.ty {
+        return false;
+    }
+    if lhs == rhs || (constant_is_zero(module, lhs) && constant_is_zero(module, rhs)) {
+        return true;
+    }
+    match (&lhs.kind, &rhs.kind) {
+        (ConstKind::String(lhs), ConstKind::String(rhs)) => lhs == rhs,
+        (ConstKind::String(bytes), ConstKind::Aggregate(elements))
+        | (ConstKind::Aggregate(elements), ConstKind::String(bytes)) => {
+            elements.len() == bytes.len()
+                && elements.iter().zip(bytes).all(|(element, byte)| {
+                    match module.constant(*element).kind {
+                        ConstKind::Int(value) => value == u128::from(*byte),
+                        ConstKind::ZeroInitializer => *byte == 0,
+                        _ => false,
+                    }
+                })
+        }
+        (ConstKind::Aggregate(lhs), ConstKind::Aggregate(rhs)) => {
+            lhs.len() == rhs.len()
+                && lhs.iter().zip(rhs).all(|(lhs, rhs)| {
+                    constants_equivalent(module, module.constant(*lhs), module.constant(*rhs))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn constant_is_zero(module: &Module, constant: &crate::constant::Constant) -> bool {
+    match &constant.kind {
+        ConstKind::Int(value) => *value == 0,
+        ConstKind::Float(bits) => *bits == 0,
+        ConstKind::Float128(bits) => *bits == 0,
+        ConstKind::Null | ConstKind::ZeroInitializer => true,
+        ConstKind::String(bytes) => bytes.iter().all(|byte| *byte == 0),
+        ConstKind::Aggregate(elements) => elements
+            .iter()
+            .all(|element| constant_is_zero(module, module.constant(*element))),
+        _ => false,
+    }
+}
+
+fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u128> {
+    match module.constant(case).kind {
+        ConstKind::Int(value) => Some(value),
+        ConstKind::ZeroInitializer => Some(0),
+        _ => None,
     }
 }
 
@@ -2115,11 +2533,6 @@ fn verify_instruction(
                     "callbr indirect destination",
                 );
             }
-            if indirect_dests.is_empty() {
-                errors.push(Error::verify(
-                    "callbr requires at least one indirect destination",
-                ));
-            }
             for (index, destination) in indirect_dests.iter().enumerate() {
                 if indirect_dests[..index].contains(destination) {
                     errors.push(Error::verify("callbr has a duplicate indirect destination"));
@@ -2340,6 +2753,14 @@ fn verify_instruction(
                     "select condition is not i1 or a vector of i1",
                 ));
             }
+            if on_true.ty != on_false.ty {
+                errors.push(Error::verify("both values to select must have same type"));
+            }
+            if result_ty != Some(on_true.ty) {
+                errors.push(Error::verify(
+                    "select result type does not match the selected values",
+                ));
+            }
             if !fastmath.is_empty() && !result_ty.is_some_and(|ty| is_fp_select_type(module, ty)) {
                 errors.push(Error::verify(
                     "fast-math-flags specified for select without floating-point scalar or vector return type",
@@ -2396,7 +2817,16 @@ fn verify_instruction(
         } => {
             check_operand(module, function, *value, errors, "switch value");
             check_block(function, *default, errors, "switch default");
+            let mut seen_ints = HashSet::with_capacity(cases.len());
+            let mut seen_ids = HashSet::with_capacity(cases.len());
             for (case, block) in cases {
+                let duplicate = match switch_case_key(module, *case) {
+                    Some(key) => !seen_ints.insert(key),
+                    None => !seen_ids.insert(*case),
+                };
+                if duplicate {
+                    errors.push(Error::verify("duplicate case value in switch"));
+                }
                 let constant = module.constant(*case);
                 if constant.ty != value.ty {
                     errors.push(Error::verify(

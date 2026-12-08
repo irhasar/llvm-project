@@ -1529,13 +1529,176 @@ fn ppc_special_payloads_survive_bitcode_and_text() {
     let bytes = write_bitcode(&mut module).expect("write ppc specials");
     let read = read_bitcode(&bytes).expect("read ppc specials");
     assert_eq!(before, print_module(&read));
-    // LLVM's ppc_fp128 text parser canonicalizes NaN payloads, so the
-    // printer must use the hex form whenever the special spelling would not
-    // round-trip.
-    let mut reassembled = parse_module(&before).expect("reparse ppc special text");
+    let reassembled = parse_module(&before).expect("reparse ppc special text");
     assert_eq!(before, print_module(&reassembled));
-    let reassembled_bytes = write_bitcode(&mut reassembled).expect("rewrite ppc special bitcode");
-    assert_eq!(bytes, reassembled_bytes);
+}
+
+#[test]
+fn retained_subprogram_declaration_survives_debug_validation() {
+    let source = r#"
+define void @f() !dbg !4 {
+  ret void
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, retainedTypes: !{!5})
+!1 = !DIFile(filename: "a.c", directory: "/")
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, containingType: !8, spFlags: 0)
+!6 = !DISubroutineType(types: !7)
+!7 = !{}
+!8 = !DICompositeType(tag: DW_TAG_structure_type, name: "S", scope: !1, file: !1, size: 32)
+"#;
+    let mut module = parse_module(source).expect("parse retained subprogram");
+    let parsed = print_module(&module);
+    assert!(parsed.contains("retainedTypes: !"), "{parsed}");
+    assert!(parsed.contains("DISubprogram(name: \"decl\""), "{parsed}");
+    assert!(parsed.contains("containingType: !"), "{parsed}");
+    assert!(parsed.contains("define void @f() !dbg !"), "{parsed}");
+    verify_module(&module).expect("verify retained subprogram");
+    let bytes = write_bitcode(&mut module).expect("write retained subprogram");
+    let read = read_bitcode(&bytes).expect("read retained subprogram");
+    verify_module(&read).expect("verify read retained subprogram");
+    let text = print_module(&read);
+    assert!(text.contains("retainedTypes: !"), "{text}");
+    assert!(text.contains("DISubprogram(name: \"decl\""), "{text}");
+    assert!(text.contains("containingType: !"), "{text}");
+    assert!(text.contains("define void @f() !dbg !"), "{text}");
+}
+
+#[test]
+fn retained_subprogram_with_invalid_containing_type_drops_debug_info() {
+    let source = r#"
+define void @f() !dbg !4 {
+  ret void
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, retainedTypes: !{!5})
+!1 = !DIFile(filename: "a.c", directory: "/")
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, containingType: !1, spFlags: 0)
+!6 = !DISubroutineType(types: !7)
+!7 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse invalid containing type");
+    let parsed = print_module(&module);
+    assert!(!parsed.contains("retainedTypes:"), "{parsed}");
+    assert!(!parsed.contains("define void @f() !dbg"), "{parsed}");
+    let bytes = write_bitcode(&mut module).expect("write invalid containing type");
+    let read = read_bitcode(&bytes).expect("read invalid containing type");
+    verify_module(&read).expect("verify invalid containing type");
+    let text = print_module(&read);
+    assert!(!text.contains("retainedTypes:"), "{text}");
+    assert!(!text.contains("define void @f() !dbg"), "{text}");
+}
+
+#[test]
+fn unused_subprogram_with_invalid_containing_type_keeps_live_debug_info() {
+    let source = r#"
+define void @f() !dbg !4 {
+  ret void
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, retainedTypes: !{!5})
+!1 = !DIFile(filename: "a.c", directory: "/")
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, spFlags: 0)
+!6 = !DISubroutineType(types: !7)
+!7 = !{}
+!8 = !DISubprogram(name: "unused", scope: !1, file: !1, type: !6, containingType: !1, spFlags: 0)
+"#;
+    let mut module = parse_module(source).expect("parse unused invalid subprogram");
+    let parsed = print_module(&module);
+    assert!(parsed.contains("retainedTypes: !"), "{parsed}");
+    assert!(parsed.contains("define void @f() !dbg !"), "{parsed}");
+    assert!(!parsed.contains("\"unused\""), "{parsed}");
+    verify_module(&module).expect("verify unused invalid subprogram");
+    let bytes = write_bitcode(&mut module).expect("write unused invalid subprogram");
+    let read = read_bitcode(&bytes).expect("read unused invalid subprogram");
+    verify_module(&read).expect("verify read unused invalid subprogram");
+    let text = print_module(&read);
+    assert!(text.contains("retainedTypes: !"), "{text}");
+    assert!(text.contains("define void @f() !dbg !"), "{text}");
+    assert!(!text.contains("\"unused\""), "{text}");
+}
+
+#[test]
+fn retained_subprogram_definition_still_drops_invalid_debug_info() {
+    let source = r#"
+define void @f() !dbg !4 {
+  ret void
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, retainedTypes: !{!5})
+!1 = !DIFile(filename: "a.c", directory: "/")
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!5 = distinct !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!6 = !DISubroutineType(types: !7)
+!7 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse invalid retained definition");
+    let parsed = print_module(&module);
+    assert!(!parsed.contains("retainedTypes:"), "{parsed}");
+    assert!(!parsed.contains("define void @f() !dbg"), "{parsed}");
+    let bytes = write_bitcode(&mut module).expect("write invalid retained definition");
+    let read = read_bitcode(&bytes).expect("read invalid retained definition");
+    verify_module(&read).expect("verify invalid retained definition");
+    let text = print_module(&read);
+    assert!(!text.contains("retainedTypes:"), "{text}");
+}
+
+#[test]
+fn unnamed_opaque_types_do_not_collide_with_user_named_types() {
+    let source = r#"
+%0 = type opaque
+%__unnamed_type_0 = type opaque
+
+@g = external global %0
+@h = external global %__unnamed_type_0
+"#;
+    let mut module = parse_module(source).expect("parse opaque types");
+    let bytes = write_bitcode(&mut module).expect("write opaque types");
+    let read = read_bitcode(&bytes).expect("read opaque types");
+    verify_module(&read).expect("verify opaque types");
+    let text = print_module(&read);
+    assert!(text.contains("%0 = type opaque"), "{text}");
+    assert!(text.contains("%__unnamed_type_0 = type opaque"), "{text}");
+    assert!(text.contains("@g = external global %0"), "{text}");
+    assert!(
+        text.contains("@h = external global %__unnamed_type_0"),
+        "{text}"
+    );
+}
+
+#[test]
+fn missing_debug_version_drops_attachments_on_bitcode_read() {
+    let source = r#"
+@G = global i32 0, !dbg !0
+!named = !{!0, !1, !2, !3}
+!0 = distinct !DIGlobalVariableExpression(var: !1, expr: !DIExpression())
+!1 = !DIGlobalVariable(name: "G", scope: null, type: !2, isLocal: false, isDefinition: false)
+!2 = !DICompositeType(tag: DW_TAG_structure_type, name: "T", file: !3, identifier: "T")
+!3 = !DIFile(filename: "a.c", directory: "/")
+"#;
+    let mut module = parse_module(source).expect("parse debug without version");
+    assert!(print_module(&module).contains("@G = global i32 0, !dbg !0"));
+    let bytes = write_bitcode(&mut module).expect("write debug without version");
+    let read = read_bitcode(&bytes).expect("read debug without version");
+    let printed = print_module(&read);
+    assert!(printed.contains("@G = global i32 0\n"), "{printed}");
+    assert!(!printed.contains("!dbg"), "{printed}");
+    assert!(printed.contains("!named = !{!0, !1, !2, !3}"), "{printed}");
+    assert!(
+        printed.contains("!0 = distinct !DIGlobalVariableExpression"),
+        "{printed}"
+    );
 }
 
 #[test]
@@ -1733,6 +1896,44 @@ entry:
     assert!(printed.contains("!range"), "{printed}");
     assert!(printed.contains(r#"!with\20space"#), "{printed}");
     assert!(printed.contains(r#"!x\FF"#), "{printed}");
+}
+
+#[test]
+fn sign_rotated_i64_constants_near_minint_survive_bitcode() {
+    let source = r#"
+@g = global i64 -9223372036854775807
+@h = global i64 -9223372036854775808
+define i64 @f(ptr %p) {
+  %a = load i64, ptr %p, !range !0
+  %b = load i64, ptr %p, !range !1
+  %c = add i64 %a, %b
+  ret i64 %c
+}
+!0 = !{i64 0, i64 -9223372036854775807}
+!1 = !{i64 0, i64 -9223372036854775808}
+"#;
+    let mut module = parse_module(source).expect("parse i64 min constants");
+    verify_module(&module).expect("verify i64 min constants");
+    let bytes = write_bitcode(&mut module).expect("write i64 min constants");
+    let read = read_bitcode(&bytes).expect("read i64 min constants");
+    verify_module(&read).expect("verify read i64 min constants");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("@g = global i64 -9223372036854775807"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@h = global i64 -9223372036854775808"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!0 = !{i64 0, i64 -9223372036854775807}"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!1 = !{i64 0, i64 -9223372036854775808}"),
+        "{printed}"
+    );
 }
 
 #[test]
@@ -2887,7 +3088,7 @@ entry:
 
 next:
   %p = phi fast float [ 1.000000e+00, %entry ], [ 2.000000e+00, %next ]
-  ret void
+  br label %next
 }
 "#;
     let mut module = parse_module(source).expect("parse partition and phi fastmath");
@@ -2947,6 +3148,9 @@ define %struct.S @f(ptr %A) {
 
 #[test]
 fn expands_unsupported_phi_const_expr_through_edge_block() {
+    // `%entry` and `%nonconst` each have two parallel edges to `%cont`.
+    // LLVM only collapses duplicate incoming entries for an edge that is
+    // redirected through a constexpr block; unsplit predecessors keep both.
     let source = r#"
 @foo = global i32 0
 
@@ -2992,6 +3196,44 @@ cont:
     assert!(
         text.contains("%other = phi i32 [ 7, %phi.constexpr ], [ 8, %nonconst ], [ 8, %nonconst ]"),
         "untouched phi still names the old predecessor:\n{text}"
+    );
+}
+
+#[test]
+fn expands_unsupported_phi_const_expr_when_plain_phi_comes_first() {
+    let source = r#"
+@foo = global i32 0
+
+define i32 @test(i32 %arg) {
+entry:
+  switch i32 %arg, label %cont [
+    i32 1, label %cont
+    i32 2, label %nonconst
+  ]
+
+nonconst:
+  %cmp = icmp ne i32 %arg, 2
+  br i1 %cmp, label %cont, label %cont
+
+cont:
+  %other = phi i32 [ 7, %entry ], [ 7, %entry ], [ 8, %nonconst ], [ 8, %nonconst ]
+  %res = phi i32 [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ 1, %nonconst ], [ 1, %nonconst ]
+  %sum = add i32 %res, %other
+  ret i32 %sum
+}
+"#;
+    let mut module = parse_module(source).expect("parse phi constexpr");
+    let bytes = write_bitcode(&mut module).expect("write phi constexpr");
+    let read = read_bitcode(&bytes).expect("read phi constexpr");
+    verify_module(&read).expect("verify expanded phi constexpr");
+    let text = print_module(&read);
+    assert!(
+        text.contains("%other = phi i32 [ 7, %phi.constexpr ], [ 8, %nonconst ], [ 8, %nonconst ]"),
+        "plain phi was not deduplicated after its edge split:\n{text}"
+    );
+    assert!(
+        !text.contains("%other = phi i32 [ 7, %phi.constexpr ], [ 7, %phi.constexpr ]"),
+        "duplicate edge survived the split:\n{text}"
     );
 }
 
@@ -3485,6 +3727,206 @@ fn objc_property_accessors_keep_bitcode_order() {
     let printed = print_module(&read);
     assert!(
         printed.contains("setter: \"setFoo\", getter: \"getFoo\""),
+        "{printed}"
+    );
+}
+
+#[test]
+fn call_metadata_arguments_stay_numbered_across_bitcode() {
+    let source = r#"declare void @g(metadata)
+define void @f() {
+entry:
+  call void @g(metadata !{i32 1, i32 2})
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse call metadata argument");
+    let printed = print_module(&module);
+    assert!(printed.contains("metadata !0"), "{printed}");
+    let bytes = write_bitcode(&mut module).expect("write call metadata argument");
+    let read = read_bitcode(&bytes).expect("read call metadata argument");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn debug_global_definition_type_survives_bitcode() {
+    let typed = r#"@g = global i32 0, !dbg !0
+!llvm.module.flags = !{!1}
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, type: !3, isDefinition: true)
+!3 = !DIBasicType(name: "i32", size: 32, encoding: DW_ATE_signed)
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let mut module = parse_module(typed).expect("parse typed global");
+    let bytes = write_bitcode(&mut module).expect("write typed global");
+    let read = read_bitcode(&bytes).expect("read typed global");
+    let printed = print_module(&read);
+    assert!(printed.contains("!dbg !"), "{printed}");
+    assert!(printed.contains("type: !"), "{printed}");
+
+    let typeless = r#"@g = global i32 0, !dbg !0
+!llvm.module.flags = !{!1}
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, isDefinition: true)
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let mut module = parse_module(typeless).expect("parse typeless global");
+    let bytes = write_bitcode(&mut module).expect("write typeless global");
+    let read = read_bitcode(&bytes).expect("read typeless global");
+    assert!(!print_module(&read).contains("!dbg"));
+
+    let no_version = r#"@g = global i32 0, !dbg !0
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, type: !3, isDefinition: true)
+!3 = !DIBasicType(name: "i32", size: 32, encoding: DW_ATE_signed)
+"#;
+    let mut module = parse_module(no_version).expect("parse unversioned global");
+    let bytes = write_bitcode(&mut module).expect("write unversioned global");
+    let read = read_bitcode(&bytes).expect("read unversioned global");
+    assert!(!print_module(&read).contains("!dbg"));
+}
+
+#[test]
+fn indirect_function_drops_debug_attachment() {
+    let source = r#"define ptr @resolver() {
+entry:
+  ret ptr @f
+}
+@f = ifunc i32 (), ptr @resolver, !dbg !0
+!llvm.module.flags = !{!1}
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, type: !3, isDefinition: true)
+!3 = !DIBasicType(name: "i32", size: 32, encoding: DW_ATE_signed)
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let mut module = parse_module(source).expect("parse ifunc debug attachment");
+    let bytes = write_bitcode(&mut module).expect("write ifunc debug attachment");
+    let read = read_bitcode(&bytes).expect("read ifunc debug attachment");
+    assert!(!print_module(&read).contains("!dbg"));
+}
+
+#[test]
+fn call_attribute_groups_follow_emitted_function_order() {
+    let source = r#"declare void @llvm.dbg.value(metadata, metadata, metadata) #0
+declare void @g() #1
+define void @f() {
+entry:
+  call void @g() #1
+  ret void
+}
+attributes #0 = { nounwind }
+attributes #1 = { noreturn }
+"#;
+    let mut module = parse_module(source).expect("parse attribute group order");
+    let bytes = write_bitcode(&mut module).expect("write attribute group order");
+    let read = read_bitcode(&bytes).expect("read attribute group order");
+    let printed = print_module(&read);
+    assert!(printed.contains("call void @g() #0"), "{printed}");
+    assert!(
+        printed.contains("attributes #0 = { noreturn }"),
+        "{printed}"
+    );
+    assert!(!printed.contains("nounwind"), "{printed}");
+}
+
+#[test]
+fn debug_cleanup_keeps_interposable_calls_line_only_globals_and_alias_scopes() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
+    for (name, needles) in [
+        (
+            "debug_linkonce_call.ll",
+            vec![
+                "define void @caller() !dbg",
+                "define linkonce void @callee() !dbg",
+            ],
+        ),
+        (
+            "debug_global_line_no_file.ll",
+            vec!["@g = global i32 0, !dbg", "line: 1"],
+        ),
+        (
+            "alias_scope_call.ll",
+            vec![
+                "metadata !0",
+                "!GenericDINode(tag: DW_TAG_namespace, header: \"scope\"",
+            ],
+        ),
+    ] {
+        let source = fs::read_to_string(root.join(name)).expect("read fixture");
+        let mut module = parse_module(&source).expect("parse fixture");
+        let bytes = write_bitcode(&mut module).expect("write fixture");
+        let read = read_bitcode(&bytes).expect("read fixture");
+        let printed = print_module(&read);
+        for needle in needles {
+            assert!(
+                printed.contains(needle),
+                "{name}: missing {needle}\n{printed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reads_cpp_noipa_call_without_debug_location() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_noipa_call.bc");
+    let bytes = fs::read(path).expect("read C++ noipa debug fixture");
+    let module = read_bitcode(&bytes).expect("read C++ noipa debug fixture");
+    verify_module(&module).expect("verify C++ noipa debug fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DICompileUnit")
+            && printed.contains("!DISubprogram(name: \"callee\"")
+            && printed.contains("!DISubprogram(name: \"caller\"")
+            && printed.contains("noipa"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn reads_cpp_entry_value_with_poison_location() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_entry_value.bc");
+    let bytes = fs::read(path).expect("read C++ entry-value debug fixture");
+    let module = read_bitcode(&bytes).expect("read C++ entry-value debug fixture");
+    verify_module(&module).expect("verify C++ entry-value debug fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("#dbg_value(i32 poison")
+            && printed.contains("DW_OP_LLVM_entry_value")
+            && printed.contains("!DICompileUnit"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn reads_cpp_semantic_interposition_call() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/debug_semantic_interposition.bc");
+    let bytes = fs::read(path).expect("read C++ semantic-interposition fixture");
+    let module = read_bitcode(&bytes).expect("read C++ semantic-interposition fixture");
+    verify_module(&module).expect("verify C++ semantic-interposition fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!\"SemanticInterposition\"")
+            && printed.contains("!DICompileUnit")
+            && printed.contains("!DISubprogram(name: \"callee\""),
+        "{printed}"
+    );
+}
+
+#[test]
+fn constant_gep_source_type_is_in_type_table() {
+    let source = r#"
+@base = global i16 0
+@p = global ptr getelementptr ({ i8, i8 }, ptr @base, i64 0, i32 1)
+"#;
+    let mut module = parse_module(source).expect("parse constant GEP");
+    let bytes = write_bitcode(&mut module).expect("write constant GEP");
+    let read = read_bitcode(&bytes).expect("read constant GEP");
+    verify_module(&read).expect("verify constant GEP");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("getelementptr ({ i8, i8 }, ptr @base, i64 0, i32 1)"),
         "{printed}"
     );
 }

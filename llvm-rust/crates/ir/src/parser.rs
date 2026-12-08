@@ -8,10 +8,10 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Span, Symbol};
+use llvm_rust_support::{Error, FastHashMap, FastHashSet, FastHasher, Result, Span, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
@@ -56,6 +56,106 @@ pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
     parse_module_with_release(source, |_| {})
 }
 
+/// Finds a trailing top-level block that contains only metadata definitions.
+pub fn metadata_suffix_start(source: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut start = None;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('!') {
+            start.get_or_insert(offset);
+        } else if !trimmed.is_empty() && !trimmed.starts_with(';') {
+            start = None;
+        }
+        offset += line.len();
+    }
+    let start = start?;
+    let prefix = &source[..start];
+    if !prefix.contains("define ") && !prefix.contains("declare ") {
+        return None;
+    }
+    Some(start)
+}
+
+/// A parsed function/global prefix waiting for metadata chunks.
+pub struct PrefixParse<'a> {
+    parser: Parser<'a>,
+}
+
+pub fn parse_prefix(source: &str) -> core::result::Result<PrefixParse<'_>, ParseError> {
+    let mut parser = Parser::new(Lexer::new(source));
+    parser.record_uses = source.contains("uselistorder");
+    parser
+        .module
+        .functions
+        .reserve((source.len() / 512).clamp(4, 1 << 20));
+    parser
+        .module
+        .constants
+        .reserve((source.len() / 128).clamp(16, 1 << 22));
+    parser.ensure(2);
+    parser.parse_top_level()?;
+    if let Some(error) = parser.lex_error {
+        return Err(error);
+    }
+    for id in &parser.summary_vtable_refs {
+        if !parser.summary_gv_ids.contains(id) {
+            return Err(parser.error(format!("use of undefined summary '^{id}'")));
+        }
+    }
+    Ok(PrefixParse { parser })
+}
+
+impl PrefixParse<'_> {
+    /// Merges raw metadata chunks and finishes the module pipeline.
+    pub fn merge_chunks_and_finish(
+        mut self,
+        chunks: Vec<(
+            Module,
+            Vec<(u32, MetadataId)>,
+            FastHashMap<MetadataId, MetadataId>,
+        )>,
+    ) -> core::result::Result<Module, ParseError> {
+        if !self.parser.metadata_redirects.is_empty() {
+            return Err(Error::parse("split metadata merge is unsupported"));
+        }
+        let dest_slots: Vec<(u32, MetadataId)> = self.parser.metadata_slots.iter().collect();
+        let (slots, redirects) = self
+            .parser
+            .module
+            .merge_metadata_chunks(chunks, &dest_slots)
+            .ok_or_else(|| Error::parse("split metadata merge is unsupported"))?;
+        for (number, id) in slots {
+            self.parser.metadata_slots.set(number, id);
+        }
+        self.parser.metadata_redirects.extend(redirects);
+        finish_parsed_module(self.parser, true)
+    }
+}
+
+/// Parses one raw metadata chunk. Cross-chunk references stay as placeholders.
+pub fn parse_metadata_chunk(
+    source: &str,
+) -> core::result::Result<
+    (
+        Module,
+        Vec<(u32, MetadataId)>,
+        FastHashMap<MetadataId, MetadataId>,
+    ),
+    ParseError,
+> {
+    let mut parser = Parser::new(Lexer::new(source));
+    parser.record_uses = false;
+    parser.ensure(2);
+    parser.parse_top_level()?;
+    if let Some(error) = parser.lex_error {
+        return Err(error);
+    }
+    let slots = parser.metadata_slots.iter().collect();
+    let redirects = std::mem::take(&mut parser.metadata_redirects);
+    Ok((parser.module, slots, redirects))
+}
+
 /// Parses a module and reports how much of the source has been consumed.
 ///
 /// The callback runs after each top-level construct. It lets a memory-mapped
@@ -66,6 +166,7 @@ pub fn parse_module_with_release<'a>(
     release: impl FnMut(usize) + 'a,
 ) -> core::result::Result<Module, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
+    parser.record_uses = source.contains("uselistorder");
     parser.release = Some(Box::new(release));
     parser
         .module
@@ -85,10 +186,19 @@ pub fn parse_module_with_release<'a>(
             return Err(parser.error(format!("use of undefined summary '^{id}'")));
         }
     }
+    finish_parsed_module(parser, true)
+}
+
+fn finish_parsed_module(
+    mut parser: Parser<'_>,
+    uniquify: bool,
+) -> core::result::Result<Module, ParseError> {
     parser.resolve_block_addresses()?;
     parser.finish_metadata()?;
     parser.finalize_summary()?;
-    parser.module.uniquify_metadata();
+    if uniquify {
+        parser.module.uniquify_metadata();
+    }
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands()?;
     if let Some(layout) = parser.module.data_layout.clone() {
@@ -685,6 +795,20 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
             function.set_align(align);
         }
     }
+}
+
+#[inline]
+fn hash_metadata_operands(operands: &[MetadataOperand]) -> u64 {
+    let mut hasher = FastHasher::default();
+    operands.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[inline]
+fn hash_debug_node(node: &DebugNode) -> u64 {
+    let mut hasher = FastHasher::default();
+    node.hash(&mut hasher);
+    hasher.finish()
 }
 
 const LOCAL_CACHE_LEN: usize = 256;
@@ -5777,15 +5901,15 @@ enum DebugName {
 }
 
 fn debug_field<'a>(
-    fields: &'a [(String, DebugFieldValue)],
+    fields: &'a [(&str, DebugFieldValue)],
     name: &str,
 ) -> Option<&'a DebugFieldValue> {
     fields
         .iter()
-        .find_map(|(field, value)| (field == name).then_some(value))
+        .find_map(|(field, value)| (*field == name).then_some(value))
 }
 
-fn debug_wide_value(fields: &[(String, DebugFieldValue)], name: &str) -> u128 {
+fn debug_wide_value(fields: &[(&str, DebugFieldValue)], name: &str) -> u128 {
     match debug_field(fields, name) {
         Some(DebugFieldValue::Int(value)) => u128::from(*value),
         Some(DebugFieldValue::Signed(value)) => *value as u128,
@@ -5796,7 +5920,7 @@ fn debug_wide_value(fields: &[(String, DebugFieldValue)], name: &str) -> u128 {
     }
 }
 
-fn debug_int(fields: &[(String, DebugFieldValue)], name: &str) -> Option<u64> {
+fn debug_int(fields: &[(&str, DebugFieldValue)], name: &str) -> Option<u64> {
     match debug_field(fields, name)? {
         DebugFieldValue::Int(value) => Some(*value),
         DebugFieldValue::Signed(value) => Some(*value as u64),
@@ -5804,7 +5928,7 @@ fn debug_int(fields: &[(String, DebugFieldValue)], name: &str) -> Option<u64> {
     }
 }
 
-fn debug_signed(fields: &[(String, DebugFieldValue)], name: &str) -> Option<i64> {
+fn debug_signed(fields: &[(&str, DebugFieldValue)], name: &str) -> Option<i64> {
     match debug_field(fields, name)? {
         DebugFieldValue::Int(value) => Some(*value as i64),
         DebugFieldValue::Signed(value) => Some(*value),
@@ -5812,7 +5936,7 @@ fn debug_signed(fields: &[(String, DebugFieldValue)], name: &str) -> Option<i64>
     }
 }
 
-fn debug_bool(fields: &[(String, DebugFieldValue)], name: &str) -> Option<bool> {
+fn debug_bool(fields: &[(&str, DebugFieldValue)], name: &str) -> Option<bool> {
     match debug_field(fields, name)? {
         DebugFieldValue::Int(value) => Some(*value != 0),
         DebugFieldValue::Signed(value) => Some(*value != 0),
@@ -5821,7 +5945,7 @@ fn debug_bool(fields: &[(String, DebugFieldValue)], name: &str) -> Option<bool> 
 }
 
 fn debug_enum(
-    fields: &[(String, DebugFieldValue)],
+    fields: &[(&str, DebugFieldValue)],
     name: &str,
     parse: fn(&str) -> Option<u64>,
 ) -> Option<u64> {
@@ -5837,7 +5961,7 @@ fn debug_enum(
 }
 
 fn debug_flags(
-    fields: &[(String, DebugFieldValue)],
+    fields: &[(&str, DebugFieldValue)],
     name: &str,
     parse: fn(&str) -> Option<u64>,
 ) -> Option<u64> {
@@ -5993,8 +6117,11 @@ struct Parser<'a> {
     next_unnamed: u64,
     unnamed_symbols: FastHashMap<u32, Symbol>,
     metadata_slots: MetadataSlots,
-    metadata_node_cache: FastHashMap<Vec<MetadataOperand>, MetadataId>,
-    debug_node_cache: FastHashMap<DebugNode, MetadataId>,
+    metadata_node_cache: FastHashMap<u64, MetadataId>,
+    debug_node_cache: FastHashMap<u64, MetadataId>,
+    empty_di_expression: Option<MetadataId>,
+    di_expression_cache: FastHashMap<&'a str, MetadataId>,
+    debug_fields: Vec<(&'a str, DebugFieldValue)>,
     metadata_operand_scratch: Vec<MetadataOperand>,
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
@@ -6051,6 +6178,9 @@ impl<'a> Parser<'a> {
             metadata_slots: MetadataSlots::default(),
             metadata_node_cache: FastHashMap::default(),
             debug_node_cache: FastHashMap::default(),
+            empty_di_expression: None,
+            di_expression_cache: FastHashMap::default(),
+            debug_fields: Vec::new(),
             metadata_operand_scratch: Vec::new(),
             metadata_line_cache: FastHashMap::default(),
             metadata_redirects: FastHashMap::default(),
@@ -6291,8 +6421,8 @@ impl<'a> Parser<'a> {
             if actual_ty != ty && matches!(key, Some(UseKey::Local { .. })) {
                 return Err(self.error(format!(
                     "uselistorder type '{}' does not match the value type '{}'",
-                    self.module.types.display(ty),
-                    self.module.types.display(actual_ty)
+                    self.module.types.display_bounded(ty, 512),
+                    self.module.types.display_bounded(actual_ty, 512)
                 )));
             }
             key
@@ -6591,8 +6721,13 @@ impl<'a> Parser<'a> {
             }
             let resolved = self.metadata_operands_resolved(&operands);
             if resolved {
-                if let Some(&existing) = self.metadata_node_cache.get(operands.as_slice())
+                let hash = hash_metadata_operands(&operands);
+                if let Some(&existing) = self.metadata_node_cache.get(&hash)
                     && existing != id
+                    && matches!(
+                        self.module.metadata(existing),
+                        Metadata::Node { operands: cached, .. } if cached == &operands
+                    )
                 {
                     self.metadata_redirects.insert(id, existing);
                     self.metadata_slots.set(number, existing);
@@ -6604,7 +6739,7 @@ impl<'a> Parser<'a> {
                     self.metadata_operand_scratch = operands;
                     return Ok(());
                 }
-                self.metadata_node_cache.insert(operands.clone(), id);
+                self.metadata_node_cache.entry(hash).or_insert(id);
             }
             *self.module.metadata.get_mut(id) = Metadata::Node {
                 distinct: false,
@@ -6630,7 +6765,7 @@ impl<'a> Parser<'a> {
             };
             let existing = self
                 .module
-                .define_metadata_string(id, Rc::from(bytes.into_owned()));
+                .define_metadata_string(id, Arc::from(bytes.into_owned()));
             if existing != id {
                 self.metadata_redirects.insert(id, existing);
                 self.metadata_slots.set(number, existing);
@@ -6648,7 +6783,7 @@ impl<'a> Parser<'a> {
             if let Metadata::Debug(node) = &metadata
                 && !node.distinct
             {
-                if let Some(&existing) = self.debug_node_cache.get(node.as_ref()) {
+                if let Some(existing) = self.cached_debug_node(node) {
                     self.metadata_redirects.insert(id, existing);
                     self.metadata_slots.set(number, existing);
                     *self.module.metadata.get_mut(id) = Metadata::Node {
@@ -6657,7 +6792,7 @@ impl<'a> Parser<'a> {
                     };
                     return Ok(());
                 }
-                self.debug_node_cache.insert((**node).clone(), id);
+                self.cache_debug_node(node, id);
             }
             metadata
         } else {
@@ -6666,6 +6801,37 @@ impl<'a> Parser<'a> {
         *self.module.metadata.get_mut(id) = metadata;
         self.module.metadata_nodes.push(id);
         Ok(())
+    }
+
+    fn empty_di_expression(&mut self) -> MetadataId {
+        if let Some(id) = self.empty_di_expression {
+            return id;
+        }
+        let id = self
+            .module
+            .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: DebugKind::Expression {
+                    elements: Vec::new(),
+                },
+            })));
+        self.empty_di_expression = Some(id);
+        id
+    }
+
+    fn cached_debug_node(&self, node: &DebugNode) -> Option<MetadataId> {
+        let existing = *self.debug_node_cache.get(&hash_debug_node(node))?;
+        matches!(
+            self.module.metadata(existing),
+            Metadata::Debug(cached) if cached.as_ref() == node
+        )
+        .then_some(existing)
+    }
+
+    fn cache_debug_node(&mut self, node: &DebugNode, id: MetadataId) {
+        self.debug_node_cache
+            .entry(hash_debug_node(node))
+            .or_insert(id);
     }
 
     fn parse_named_metadata_list(&mut self) -> Result<Vec<MetadataId>> {
@@ -6685,7 +6851,7 @@ impl<'a> Parser<'a> {
                 let (node, _) = self.parse_debug_node(&name, false)?;
                 if let Metadata::Debug(debug_node) = &node
                     && !debug_node.distinct
-                    && let Some(&existing) = self.debug_node_cache.get(debug_node.as_ref())
+                    && let Some(existing) = self.cached_debug_node(debug_node)
                 {
                     nodes.push(existing);
                     continue;
@@ -6694,7 +6860,8 @@ impl<'a> Parser<'a> {
                 if let Metadata::Debug(debug_node) = &self.module.metadata(id)
                     && !debug_node.distinct
                 {
-                    self.debug_node_cache.insert((**debug_node).clone(), id);
+                    let hash = hash_debug_node(debug_node);
+                    self.debug_node_cache.entry(hash).or_insert(id);
                 }
                 self.mark_metadata_resolved(id);
                 nodes.push(id);
@@ -6751,7 +6918,8 @@ impl<'a> Parser<'a> {
                 true,
             ));
         }
-        let mut fields: Vec<(String, DebugFieldValue)> = Vec::new();
+        let mut fields = std::mem::take(&mut self.debug_fields);
+        fields.clear();
         while !self.at_punct(')') {
             let token = self.take();
             let TokenKind::Ident(name) = token.kind else {
@@ -6760,14 +6928,20 @@ impl<'a> Parser<'a> {
                     token.span,
                 ));
             };
+            let Cow::Borrowed(name) = name else {
+                return Err(Error::parse_at(
+                    "expected a debug metadata field name",
+                    token.span,
+                ));
+            };
             self.expect_punct(':')?;
-            if fields.iter().any(|(field, _)| field == name.as_ref()) {
+            if fields.iter().any(|(field, _)| *field == name) {
                 return Err(
                     self.error(format!("field '{name}' cannot be specified more than once"))
                 );
             }
             let value = self.parse_debug_field_value()?;
-            fields.push((name.into_owned(), value));
+            fields.push((name, value));
             self.skip_eol();
             if self.eat_punct(',') {
                 self.skip_eol();
@@ -6778,6 +6952,7 @@ impl<'a> Parser<'a> {
         self.expect_punct(')')?;
         self.validate_debug_fields(tag, &fields)?;
         let kind = self.build_debug_kind(tag, &fields)?;
+        self.debug_fields = fields;
         Ok((
             Metadata::Debug(Box::new(DebugNode { distinct, kind })),
             true,
@@ -6949,11 +7124,10 @@ impl<'a> Parser<'a> {
                 elements.push(value);
                 self.advance();
             } else if let TokenKind::Ident(name) = self.peek_kind() {
-                let name = name.clone().into_owned();
-                self.advance();
-                let value = debug::parse_expression_op(&name)
-                    .or_else(|| debug::parse_attribute_encoding(&name))
+                let value = debug::parse_expression_op(name)
+                    .or_else(|| debug::parse_attribute_encoding(name))
                     .ok_or_else(|| self.error(format!("unknown DIExpression element `{name}`")))?;
+                self.advance();
                 elements.push(value);
             } else {
                 return Err(self.error("expected a DIExpression element"));
@@ -6968,18 +7142,14 @@ impl<'a> Parser<'a> {
         Ok(elements)
     }
 
-    fn debug_required(&self, fields: &[(String, DebugFieldValue)], name: &str) -> Result<()> {
+    fn debug_required(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
         if debug_field(fields, name).is_none() {
             return Err(self.error(format!("missing required field '{name}'")));
         }
         Ok(())
     }
 
-    fn debug_required_nonnull(
-        &self,
-        fields: &[(String, DebugFieldValue)],
-        name: &str,
-    ) -> Result<()> {
+    fn debug_required_nonnull(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
         match debug_field(fields, name) {
             None => Err(self.error(format!("missing required field '{name}'"))),
             Some(DebugFieldValue::Null) => Err(self.error(format!("'{name}' cannot be null"))),
@@ -6989,7 +7159,7 @@ impl<'a> Parser<'a> {
 
     fn debug_unsigned(
         &self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
         limit: u64,
     ) -> Result<()> {
@@ -7010,7 +7180,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn debug_tag(&self, fields: &[(String, DebugFieldValue)], name: &str) -> Result<()> {
+    fn debug_tag(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
         self.debug_required_nonnull(fields, name)?;
         match debug_field(fields, name) {
             Some(DebugFieldValue::Names(names)) => {
@@ -7039,7 +7209,7 @@ impl<'a> Parser<'a> {
 
     fn debug_flags_valid(
         &self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
         parse: fn(&str) -> Option<u64>,
     ) -> Result<()> {
@@ -7059,7 +7229,7 @@ impl<'a> Parser<'a> {
     fn validate_debug_fields(
         &mut self,
         tag: &str,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
     ) -> Result<()> {
         match tag {
             "DIFile" => {
@@ -7159,7 +7329,7 @@ impl<'a> Parser<'a> {
     fn build_debug_kind(
         &mut self,
         tag: &str,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
     ) -> Result<DebugKind> {
         let kind = match tag {
             "DIFile" => DebugKind::File {
@@ -7476,7 +7646,7 @@ impl<'a> Parser<'a> {
             "DISubprogram" => {
                 let mut sp_flags =
                     debug_flags(fields, "spFlags", debug::parse_subprogram_flag).unwrap_or(0);
-                if !fields.iter().any(|(name, _)| name == "spFlags") {
+                if !fields.iter().any(|(name, _)| *name == "spFlags") {
                     if debug_bool(fields, "isDefinition").unwrap_or(true) {
                         sp_flags |= 8;
                     }
@@ -7612,7 +7782,7 @@ impl<'a> Parser<'a> {
         Ok(kind)
     }
 
-    fn debug_meta(&self, fields: &[(String, DebugFieldValue)], name: &str) -> Option<MetadataId> {
+    fn debug_meta(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Option<MetadataId> {
         match debug_field(fields, name)? {
             DebugFieldValue::Meta(id) => Some(*id),
             DebugFieldValue::Null => None,
@@ -7622,7 +7792,7 @@ impl<'a> Parser<'a> {
 
     fn debug_meta_list(
         &self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<Vec<MetadataId>> {
         match debug_field(fields, name)? {
@@ -7633,11 +7803,11 @@ impl<'a> Parser<'a> {
 
     fn debug_string(
         &mut self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         match debug_field(fields, name)? {
-            DebugFieldValue::Str(bytes) => Some(self.module.add_metadata_string(bytes.clone())),
+            DebugFieldValue::Str(bytes) => Some(self.module.intern_metadata_string(bytes)),
             DebugFieldValue::Meta(id) => Some(*id),
             _ => None,
         }
@@ -7645,7 +7815,7 @@ impl<'a> Parser<'a> {
 
     fn debug_nonempty_string(
         &mut self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         let id = self.debug_string(fields, name)?;
@@ -7659,7 +7829,7 @@ impl<'a> Parser<'a> {
 
     fn debug_generic_bound(
         &mut self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         match debug_field(fields, name)? {
@@ -7682,7 +7852,7 @@ impl<'a> Parser<'a> {
 
     fn debug_meta_or_int(
         &mut self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         match debug_field(fields, name)? {
@@ -7726,7 +7896,7 @@ impl<'a> Parser<'a> {
 
     fn debug_size_or_int(
         &mut self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         let id = self.debug_meta_or_int(fields, name)?;
@@ -7857,8 +8027,45 @@ impl<'a> Parser<'a> {
                     return Ok(MetadataOperand::Inline(id));
                 }
                 if debug::is_tag(&name) {
+                    let expression_text = if &*name == "DIExpression" && self.at_punct('(') {
+                        let source: &'a str = self.lexer.source;
+                        let start = self.peek().span.start as usize;
+                        source[start + 1..]
+                            .find(')')
+                            .map(|offset| &source[start..start + offset + 2])
+                            .filter(|text| !text.contains(';') && !text.contains('"'))
+                    } else {
+                        None
+                    };
+                    if let Some(text) = expression_text
+                        && let Some(&id) = self.di_expression_cache.get(text)
+                    {
+                        self.expect_punct('(')?;
+                        while !self.at_punct(')') {
+                            self.advance();
+                        }
+                        self.expect_punct(')')?;
+                        self.mark_metadata_resolved(id);
+                        return Ok(MetadataOperand::Inline(id));
+                    }
+                    if &*name == "DIExpression"
+                        && self.at_punct('(')
+                        && matches!(self.peek_kind_at(1), TokenKind::Punct(')'))
+                    {
+                        self.advance();
+                        self.advance();
+                        let id = self.empty_di_expression();
+                        if let Some(text) = expression_text {
+                            self.di_expression_cache.insert(text, id);
+                        }
+                        self.mark_metadata_resolved(id);
+                        return Ok(MetadataOperand::Inline(id));
+                    }
                     let (node, _) = self.parse_debug_node(&name, false)?;
                     let id = self.module.add_metadata(node);
+                    if let Some(text) = expression_text {
+                        self.di_expression_cache.insert(text, id);
+                    }
                     self.mark_metadata_resolved(id);
                     return Ok(MetadataOperand::Inline(id));
                 }
@@ -8383,9 +8590,14 @@ impl<'a> Parser<'a> {
         let mut kind = GlobalKind::Variable;
         let mut saw_kind = false;
         let mut comdat = None;
+        let mut explicit_declaration = false;
+        let mut saw_tls = false;
         while let TokenKind::Ident(text) = self.peek_kind() {
             let text = text.clone();
             if let Some(parsed) = Linkage::parse(&text) {
+                if text == "external" || text == "extern_weak" {
+                    explicit_declaration = true;
+                }
                 linkage = parsed;
                 self.advance();
                 continue;
@@ -8409,6 +8621,10 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 "thread_local" => {
+                    if saw_tls {
+                        return Err(self.error("expected 'global' or 'constant'"));
+                    }
+                    saw_tls = true;
                     self.advance();
                     tls_model = ThreadLocal::GeneralDynamic;
                     if self.eat_punct('(') {
@@ -8501,6 +8717,15 @@ impl<'a> Parser<'a> {
             };
             (ty, init)
         };
+        if kind == GlobalKind::Variable {
+            match (&init, explicit_declaration) {
+                (Some(_), true) => {
+                    return Err(self.error("external global cannot have an initializer"));
+                }
+                (None, false) => return Err(self.error("expected value token")),
+                _ => {}
+            }
+        }
         let mut align = None;
         let mut section = None;
         let mut partition = None;
@@ -8540,17 +8765,19 @@ impl<'a> Parser<'a> {
                 TokenKind::Ident(key) => match &*key {
                     "align" => {
                         self.advance();
-                        align = Some(self.expect_u64("alignment")?);
+                        let value = self.expect_u64("alignment")?;
+                        self.validate_alignment(value)?;
+                        align = Some(value);
                     }
                     "section" => {
                         self.advance();
                         let text = self.expect_rc_string()?;
-                        section = Some(Rc::from(canonicalize_section_name(&text).as_ref()));
+                        section = Some(Arc::from(canonicalize_section_name(&text).as_ref()));
                     }
                     "partition" => {
                         self.advance();
                         let bytes = self.expect_string_bytes()?;
-                        partition = Some(Rc::from(decode_name_bytes(&bytes).as_str()));
+                        partition = Some(Arc::from(decode_name_bytes(&bytes).as_str()));
                     }
                     "code_model" => {
                         if kind.is_alias() {
@@ -8902,8 +9129,9 @@ impl<'a> Parser<'a> {
                 true
             }
         });
-        if align.is_some() {
-            function.set_align(align);
+        if let Some(value) = align {
+            self.validate_alignment(value)?;
+            function.set_align(Some(value));
         }
         function.attrs = into_attributes(function_attrs);
         if let Some(expected) = self.forward_global_types.get(&symbol).copied() {
@@ -9353,6 +9581,9 @@ impl<'a> Parser<'a> {
         if self.at_punct('=') {
             self.advance();
             let value = self.expect_u64(name.as_ref())?;
+            if name.as_ref() == "align" {
+                self.validate_alignment(value)?;
+            }
             let mut text = String::with_capacity(name.len() + 24);
             if name.as_ref() == "align" {
                 text.push_str("align ");
@@ -9367,6 +9598,7 @@ impl<'a> Parser<'a> {
         }
         if name.as_ref() == "align" {
             let value = self.expect_u64("alignment")?;
+            self.validate_alignment(value)?;
             let mut text = String::with_capacity(24);
             text.push_str("align ");
             write_u64(&mut text, value);
@@ -9878,7 +10110,7 @@ impl<'a> Parser<'a> {
             return Err(self.error(message));
         }
         Ok(self.module.types.intern(Type::Target {
-            name: std::rc::Rc::from(name.as_str()),
+            name: Arc::from(name.as_str()),
             types,
             ints,
         }))
@@ -10538,6 +10770,16 @@ impl<'a> Parser<'a> {
                 }),
             )));
         }
+        if matches!(self.module.constant(vector).kind, ConstKind::Expr(_)) {
+            return Ok(self.module.add_constant(Constant::new(
+                vector_ty,
+                ConstKind::Expr(ConstExpr::InsertElement {
+                    vector: Operand::constant(vector_ty, vector),
+                    value: Operand::constant(value_ty, value),
+                    index: Operand::constant(index_ty, index),
+                }),
+            )));
+        }
         let mut lanes = self.const_vector_lanes(vector, len, elem, span)?;
         let index = match self.module.constant(index).kind.clone() {
             ConstKind::Int(index) => index,
@@ -10546,10 +10788,14 @@ impl<'a> Parser<'a> {
                 return Ok(self.module.const_poison(vector_ty));
             }
             _ => {
-                return Err(Error::parse_at(
-                    "insertelement index is not a constant integer",
-                    span,
-                ));
+                return Ok(self.module.add_constant(Constant::new(
+                    vector_ty,
+                    ConstKind::Expr(ConstExpr::InsertElement {
+                        vector: Operand::constant(vector_ty, vector),
+                        value: Operand::constant(value_ty, value),
+                        index: Operand::constant(index_ty, index),
+                    }),
+                )));
             }
         };
         let zero_value = self.const_is_zero(value);
@@ -11154,7 +11400,7 @@ impl<'a> Parser<'a> {
 
     fn parse_value_inner(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
-            let (name, numeric, _) = self.expect_local()?;
+            let (name, numeric, span) = self.expect_local()?;
             let local = self
                 .local_lookup(&name, numeric)
                 .ok_or_else(|| self.error(format!("use of undefined local value %{name}")))?;
@@ -11162,6 +11408,17 @@ impl<'a> Parser<'a> {
             if local_ty == INVALID_TYPE {
                 function.set_local_type(local, ty);
                 return Ok(Operand::local(ty, local));
+            }
+            if local_ty != ty {
+                return Err(Error::parse_at(
+                    format!(
+                        "`%{}` defined with type '{}' but expected '{}'",
+                        name,
+                        self.module.types.display_bounded(local_ty, 512),
+                        self.module.types.display_bounded(ty, 512)
+                    ),
+                    span,
+                ));
             }
             return Ok(Operand::local(local_ty, local));
         }
@@ -11186,13 +11443,13 @@ impl<'a> Parser<'a> {
 
     fn parse_value_forward(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
-            let (name, numeric, _) = self.expect_local()?;
+            let (name, numeric, span) = self.expect_local()?;
             let local = match self.local_lookup(&name, numeric) {
                 Some(local) => local,
                 None => {
                     let symbol = self.local_reference_symbol(&name, numeric);
                     let local = function.forward_local(symbol, ty);
-                    self.local_bind(name, numeric, local);
+                    self.local_bind(name.clone(), numeric, local);
                     self.saw_forward_local = true;
                     local
                 }
@@ -11205,6 +11462,17 @@ impl<'a> Parser<'a> {
                 function.set_local_type(local, ty);
                 ty
             } else {
+                if local_ty != ty {
+                    return Err(Error::parse_at(
+                        format!(
+                            "`%{}` defined with type '{}' but expected '{}'",
+                            name,
+                            self.module.types.display_bounded(local_ty, 512),
+                            self.module.types.display_bounded(ty, 512)
+                        ),
+                        span,
+                    ));
+                }
                 local_ty
             };
             let operand = Operand::local(local_ty, local);
@@ -11472,11 +11740,15 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Local(_) => {
                 let (name, numeric, _) = self.expect_local()?;
+                let callee_ty = self
+                    .module
+                    .types
+                    .pointer_in(addrspace.unwrap_or_else(|| self.program_address_space()));
                 let local = match self.local_lookup(&name, numeric) {
                     Some(local) => local,
                     None => {
                         let symbol = self.local_reference_symbol(&name, numeric);
-                        let local = function.forward_local(symbol, INVALID_TYPE);
+                        let local = function.forward_local(symbol, callee_ty);
                         self.local_bind(name, numeric, local);
                         self.saw_forward_local = true;
                         local
@@ -11484,6 +11756,9 @@ impl<'a> Parser<'a> {
                 };
                 if numeric {
                     function.set_local_name_is_slot(local, true);
+                }
+                if function.local_type(local) == INVALID_TYPE {
+                    function.set_local_type(local, callee_ty);
                 }
                 Ok(Operand::local(function.local_type(local), local))
             }
@@ -12521,16 +12796,15 @@ impl<'a> Parser<'a> {
         let default_dest = self.parse_block_ref(function)?;
         self.expect_punct('[')?;
         let mut indirect_dests = Vec::new();
-        if self.eat_punct(']') {
-            return Err(self.error("callbr requires at least one indirect destination"));
-        }
-        loop {
-            indirect_dests.push(self.parse_block_ref(function)?);
-            if !self.eat_punct(',') {
-                break;
+        if !self.eat_punct(']') {
+            loop {
+                indirect_dests.push(self.parse_block_ref(function)?);
+                if !self.eat_punct(',') {
+                    break;
+                }
             }
+            self.expect_punct(']')?;
         }
-        self.expect_punct(']')?;
         let result_ty = if self.module.types.get(call.ret_ty).is_void() {
             None
         } else {
@@ -12865,7 +13139,7 @@ impl<'a> Parser<'a> {
                         }
                         arg_attrs.push(into_attributes(attrs));
                     }
-                    args.push(self.parse_value(function, arg_ty)?);
+                    args.push(self.parse_value_forward(function, arg_ty)?);
                 }
                 if !self.eat_punct(',') {
                     break;
@@ -13077,6 +13351,19 @@ impl<'a> Parser<'a> {
                 _ => return Ok(flags),
             }
         }
+    }
+
+    fn validate_alignment(&self, value: u64) -> Result<()> {
+        if value == 0 {
+            return Err(self.error("alignment must be non-zero"));
+        }
+        if !value.is_power_of_two() {
+            return Err(self.error("alignment is not a power of two"));
+        }
+        if value > MAX_ALIGNMENT {
+            return Err(self.error("huge alignments are not supported yet"));
+        }
+        Ok(())
     }
 
     fn checked_alignment(&self, align: Option<u64>) -> Result<Alignment> {
@@ -13408,7 +13695,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expect_rc_string(&mut self) -> Result<Rc<str>> {
+    fn expect_rc_string(&mut self) -> Result<Arc<str>> {
         let token = self.take();
         let TokenKind::Str(bytes) = token.kind else {
             return Err(Error::parse_at(
@@ -13421,13 +13708,13 @@ impl<'a> Parser<'a> {
                 let text = core::str::from_utf8(bytes).map_err(|_| {
                     Error::parse_at("string literal is not valid UTF-8", token.span)
                 })?;
-                Ok(Rc::from(text))
+                Ok(Arc::from(text))
             }
             Cow::Owned(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|_| {
                     Error::parse_at("string literal is not valid UTF-8", token.span)
                 })?;
-                Ok(Rc::from(text))
+                Ok(Arc::from(text))
             }
         }
     }
@@ -14961,7 +15248,7 @@ entry:
     fn accepts_nonzero_address_spaces() {
         let module = parse_module("@g = addrspace(1) global i32 0\n").expect("parse global");
         assert_eq!(module.globals.iter().next().unwrap().1.addrspace, 1);
-        let source = "define ptr @f(ptr addrspace(1) %p) {\nentry:\n  ret ptr %p\n}\n";
+        let source = "define ptr addrspace(1) @f(ptr addrspace(1) %p) {\nentry:\n  ret ptr addrspace(1) %p\n}\n";
         parse_module(source).expect("parse function");
     }
 
@@ -15069,6 +15356,30 @@ entry:
         assert!(verify_module(&module).is_ok());
         let printed = print_module(&module);
         assert!(printed.contains("ret ptr @f"), "{printed}");
+    }
+
+    #[test]
+    fn resolves_forward_local_in_call_argument() {
+        let source = r#"
+declare void @g(i32)
+
+define void @f() {
+entry:
+  br label %def
+use:
+  call void @g(i32 %x)
+  ret void
+def:
+  %x = add i32 1, 2
+  br label %use
+}
+"#;
+        let module = parse_module(source).expect("parse forward call argument");
+        assert!(verify_module(&module).is_ok());
+        let printed = print_module(&module);
+        assert!(printed.contains("call void @g(i32 %x)"), "{printed}");
+        assert!(printed.contains("%x = add i32 1, 2"), "{printed}");
+        parse_module(&printed).expect("reparse forward call argument");
     }
 
     #[test]
@@ -15257,7 +15568,7 @@ def:
 }
 "#;
         let error = parse_module(source).expect_err("forward indirect call address space mismatch");
-        assert!(error.message.contains("address space"), "{error:?}");
+        assert!(error.message.contains("type"), "{error:?}");
 
         let valid = source.replace(
             "%fp = load ptr, ptr null",
@@ -15282,7 +15593,7 @@ def:
 }
 "#;
         let error = parse_module(source).expect_err("non-pointer forward callee");
-        assert!(error.message.contains("pointer"), "{error:?}");
+        assert!(error.message.contains("type"), "{error:?}");
     }
 
     #[test]

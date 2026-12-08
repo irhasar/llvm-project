@@ -16,7 +16,6 @@ use llvm_rust_ir::{
 };
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 use std::fs::File;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::attrs::{
@@ -251,7 +250,8 @@ pub fn write_bitcode(module: &mut Module) -> Result<Vec<u8>> {
     ensure_ptrauth_operands(module);
     let mut writer = Writer::new(module);
     writer.write()?;
-    Ok(writer.finish())
+    let bytes = writer.finish();
+    Ok(bytes)
 }
 
 /// Writes bitcode directly to a file, flushing completed chunks as it goes.
@@ -342,8 +342,8 @@ fn ensure_token_none(module: &mut Module) {
 
 fn intern_shared(
     strtab: &mut Vec<u8>,
-    str_offsets: &mut FastHashMap<Rc<str>, u32>,
-    text: Rc<str>,
+    str_offsets: &mut FastHashMap<Arc<str>, u32>,
+    text: Arc<str>,
 ) -> u32 {
     if let Some(offset) = str_offsets.get(&*text) {
         return *offset;
@@ -357,8 +357,8 @@ fn intern_shared(
 
 fn intern_shared_bytes(
     strtab: &mut Vec<u8>,
-    offsets: &mut FastHashMap<Rc<str>, u32>,
-    text: Rc<str>,
+    offsets: &mut FastHashMap<Arc<str>, u32>,
+    text: Arc<str>,
 ) -> u32 {
     if let Some(offset) = offsets.get(&*text) {
         return *offset;
@@ -371,15 +371,15 @@ fn intern_shared_bytes(
 }
 
 fn intern_section(
-    sections: &mut Vec<Rc<str>>,
-    section_ids: &mut FastHashMap<Rc<str>, u32>,
-    section: Rc<str>,
+    sections: &mut Vec<Arc<str>>,
+    section_ids: &mut FastHashMap<Arc<str>, u32>,
+    section: Arc<str>,
 ) -> u32 {
     if let Some(id) = section_ids.get(&*section) {
         return *id;
     }
     let id = sections.len() as u32 + 1;
-    section_ids.insert(Rc::clone(&section), id);
+    section_ids.insert(Arc::clone(&section), id);
     sections.push(section);
     id
 }
@@ -400,16 +400,12 @@ fn enumerate_metadata_ids(module: &Module) -> (Vec<u64>, Vec<MetadataId>) {
         return (Vec::new(), Vec::new());
     }
     let mut ids = vec![0u64; module.metadata.len()];
-    let (ordered, live_set) = module.live_metadata_in_order();
+    let (ordered, live_set) = module.live_metadata_in_order_ref();
     let mut live = Vec::with_capacity(live_set.len());
-    for id in ordered {
-        if live_set.contains(&id) {
-            live.push(id);
-        }
-    }
+    live.extend_from_slice(ordered);
     if live.len() < live_set.len() {
         let mut seen: FastHashSet<MetadataId> = live.iter().copied().collect();
-        let mut remaining: Vec<_> = live_set.into_iter().collect();
+        let mut remaining: Vec<_> = live_set.iter().copied().collect();
         remaining.sort_unstable_by_key(|id| id.index());
         for id in remaining {
             if seen.insert(id) {
@@ -459,6 +455,7 @@ struct Writer<'a> {
     metadata_order: Vec<MetadataId>,
     local_metadata_ids: FastHashMap<MetadataId, u32>,
     local_metadata_order: Vec<MetadataId>,
+    record_scratch: Vec<u64>,
     metadata_kinds: Vec<String>,
     metadata_kind_ids: FastHashMap<String, u32>,
     constants: Vec<ConstId>,
@@ -471,12 +468,12 @@ struct Writer<'a> {
     functions: Vec<u32>,
     base_local: u32,
     strtab: Vec<u8>,
-    str_offsets: FastHashMap<Rc<str>, u32>,
-    partition_offsets: FastHashMap<Rc<str>, u32>,
+    str_offsets: FastHashMap<Arc<str>, u32>,
+    partition_offsets: FastHashMap<Arc<str>, u32>,
     i32_one: Option<ConstId>,
     token_none: Option<ConstId>,
-    sections: Vec<Rc<str>>,
-    section_ids: FastHashMap<Rc<str>, u32>,
+    sections: Vec<Arc<str>>,
+    section_ids: FastHashMap<Arc<str>, u32>,
     operand_bundle_tags: Vec<String>,
     operand_bundle_ids: FastHashMap<String, u32>,
     sync_scope_names: Vec<String>,
@@ -633,33 +630,33 @@ impl<'a> Writer<'a> {
         for &id in &global_ids {
             let global = &module.globals[id];
             if let Some(section) = &global.section {
-                intern_section(&mut sections, &mut section_ids, Rc::clone(section));
+                intern_section(&mut sections, &mut section_ids, Arc::clone(section));
             }
         }
         for &id in &function_ids {
             let function = &module.functions[id];
             if let Some(section) = function.section() {
-                intern_section(&mut sections, &mut section_ids, Rc::clone(section));
+                intern_section(&mut sections, &mut section_ids, Arc::clone(section));
             }
         }
         for &id in &global_ids {
             if let Some(partition) = &module.globals[id].partition {
-                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Arc::clone(partition));
             }
         }
         for &id in &alias_ids {
             if let Some(partition) = &module.globals[id].partition {
-                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Arc::clone(partition));
             }
         }
         for &id in &ifunc_ids {
             if let Some(partition) = &module.globals[id].partition {
-                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Arc::clone(partition));
             }
         }
         for &id in &function_ids {
             if let Some(partition) = module.functions[id].partition() {
-                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Arc::clone(partition));
             }
         }
         let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
@@ -748,6 +745,7 @@ impl<'a> Writer<'a> {
             metadata_order,
             local_metadata_ids: FastHashMap::default(),
             local_metadata_order: Vec::new(),
+            record_scratch: Vec::new(),
             metadata_kinds,
             metadata_kind_ids,
             constants,
@@ -1106,14 +1104,14 @@ impl<'a> Writer<'a> {
     }
 
     fn write_attributes(&mut self) -> Result<()> {
-        let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let functions = self.function_ids.clone();
         let group_hint = functions.len().saturating_mul(4).min(262_144);
         self.paramattr_groups.reserve(group_hint);
         self.paramattr_group_ids.reserve(group_hint);
         let list_hint = functions.len().min(262_144);
         self.paramattr_lists.reserve(list_hint);
         self.paramattr_list_ids.reserve(list_hint);
-        let globals: Vec<GlobalId> = self.module.globals.iter().map(|(id, _)| id).collect();
+        let globals = self.global_ids.clone();
         for global_id in globals {
             self.write_attributes_for_global(global_id)?;
         }
@@ -1757,6 +1755,12 @@ impl<'a> Writer<'a> {
                 .any(|(name, _)| module.name(*name) == "llvm.dbg.cu")
     }
 
+    /// Global `dbg` attachments do not need a compile unit; LLVM keeps them
+    /// whenever the module carries a valid debug-info version.
+    fn global_attachment_is_live(module: &Module, attachment: &MetadataAttachment) -> bool {
+        attachment.kind != "dbg" || module.debug_info_version() == Some(3)
+    }
+
     fn debug_loc_uses_record(module: &Module, attachment: &MetadataAttachment) -> bool {
         if attachment.kind != "dbg" {
             return false;
@@ -1884,7 +1888,7 @@ impl<'a> Writer<'a> {
             let attachments: Vec<_> = self.module.globals[id]
                 .metadata()
                 .iter()
-                .filter(|attachment| Self::attachment_is_live(self.module, attachment))
+                .filter(|attachment| attachment.kind != "dbg")
                 .cloned()
                 .collect();
             if !attachments.is_empty() {
@@ -1897,7 +1901,7 @@ impl<'a> Writer<'a> {
             let attachments: Vec<_> = self.module.globals[id]
                 .metadata()
                 .iter()
-                .filter(|attachment| Self::attachment_is_live(self.module, attachment))
+                .filter(|attachment| Self::global_attachment_is_live(self.module, attachment))
                 .cloned()
                 .collect();
             if !attachments.is_empty() {
@@ -1935,7 +1939,8 @@ impl<'a> Writer<'a> {
     }
 
     fn write_debug_record(&mut self, node: &DebugNode) -> Result<()> {
-        let mut record = Vec::new();
+        let mut record = std::mem::take(&mut self.record_scratch);
+        record.clear();
         match &node.kind {
             DebugKind::File {
                 filename,
@@ -1973,18 +1978,16 @@ impl<'a> Writer<'a> {
                 } else {
                     0
                 };
-                let mut record = vec![
-                    size_is_metadata | u64::from(node.distinct),
-                    u64::from(*tag),
-                    self.debug_opt_id(*name)?,
-                    match plain_size {
-                        Some(value) => value,
-                        None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
-                        None => 0,
-                    },
-                    u64::from(*align),
-                    u64::from(*encoding),
-                ];
+                record.push(size_is_metadata | u64::from(node.distinct));
+                record.push(u64::from(*tag));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(match plain_size {
+                    Some(value) => value,
+                    None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
+                    None => 0,
+                });
+                record.push(u64::from(*align));
+                record.push(u64::from(*encoding));
                 record.push(u64::from(*flags));
                 if *extra_inhabitants != 0
                     || *data_size != 0
@@ -2022,17 +2025,15 @@ impl<'a> Writer<'a> {
                     None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
                     None => 0,
                 };
-                let record = vec![
-                    size_is_metadata | u64::from(node.distinct),
-                    u64::from(*tag),
-                    self.debug_opt_id(*name)?,
-                    self.debug_opt_id(*string_length)?,
-                    self.debug_opt_id(*string_length_exp)?,
-                    self.debug_opt_id(*string_location_exp)?,
-                    size_field,
-                    u64::from(*align),
-                    u64::from(*encoding),
-                ];
+                record.push(size_is_metadata | u64::from(node.distinct));
+                record.push(u64::from(*tag));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*string_length)?);
+                record.push(self.debug_opt_id(*string_length_exp)?);
+                record.push(self.debug_opt_id(*string_location_exp)?);
+                record.push(size_field);
+                record.push(u64::from(*align));
+                record.push(u64::from(*encoding));
                 let _ = char_type;
                 self.stream.emit_record(METADATA_STRING_TYPE, &record);
             }
@@ -2685,18 +2686,19 @@ impl<'a> Writer<'a> {
                 self.stream.emit_record(METADATA_ASSIGN_ID, &record);
             }
         }
+        self.record_scratch = record;
         Ok(())
     }
 
     fn write_metadata_strings(&mut self) {
-        let strings: Vec<&[u8]> = self
-            .metadata_order
-            .iter()
-            .filter_map(|id| match self.module.metadata(*id) {
-                Metadata::String(text) => Some(&text[..]),
-                _ => None,
-            })
-            .collect();
+        // `enumerate_metadata_ids` places every string before the other kinds.
+        let mut strings = Vec::new();
+        for id in &self.metadata_order {
+            let Metadata::String(text) = self.module.metadata(*id) else {
+                break;
+            };
+            strings.push(&text[..]);
+        }
         if strings.is_empty() {
             return;
         }
@@ -2752,28 +2754,28 @@ impl<'a> Writer<'a> {
         self.write_metadata_strings();
         for index in 0..self.metadata_order.len() {
             let id = self.metadata_order[index];
-            let metadata = self.module.metadata(id).clone();
-            match metadata {
-                Metadata::Placeholder => {
-                    return Err(Error::bitcode("unresolved metadata placeholder"));
-                }
-                Metadata::String(_) => {}
+            let metadata =
+                std::mem::replace(self.module.metadata.get_mut(id), Metadata::Placeholder);
+            let result = match &metadata {
+                Metadata::Placeholder => Err(Error::bitcode("unresolved metadata placeholder")),
+                Metadata::String(_) => Ok(()),
                 Metadata::Value { ty, value } => {
                     let operands = [
-                        self.type_index(ty)? as u64,
-                        self.const_value_id(value)? as u64,
+                        self.type_index(*ty)? as u64,
+                        self.const_value_id(*value)? as u64,
                     ];
                     self.stream.emit_record(METADATA_VALUE, &operands);
+                    Ok(())
                 }
-                Metadata::LocalValue { .. } => {
-                    return Err(Error::bitcode(
-                        "function-local metadata cannot be emitted in the module block",
-                    ));
-                }
-                Metadata::Debug(node) => self.write_debug_record(&node)?,
+                Metadata::LocalValue { .. } => Err(Error::bitcode(
+                    "function-local metadata cannot be emitted in the module block",
+                )),
+                Metadata::Debug(node) => self.write_debug_record(node),
                 Metadata::Node { distinct, operands } => {
-                    let mut record = Vec::with_capacity(operands.len());
-                    for operand in &operands {
+                    let mut record = std::mem::take(&mut self.record_scratch);
+                    record.clear();
+                    record.reserve(operands.len());
+                    for operand in operands {
                         let operand = match operand {
                             MetadataOperand::Null => 0,
                             MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *self
@@ -2784,14 +2786,18 @@ impl<'a> Writer<'a> {
                         };
                         record.push(operand);
                     }
-                    let code = if distinct {
+                    let code = if *distinct {
                         METADATA_DISTINCT_NODE
                     } else {
                         METADATA_NODE
                     };
                     self.stream.emit_record(code, &record);
+                    self.record_scratch = record;
+                    Ok(())
                 }
-            }
+            };
+            *self.module.metadata.get_mut(id) = metadata;
+            result?;
         }
         for (name, named_nodes) in &self.module.named_metadata {
             let name = self.module.name(*name);
@@ -3302,13 +3308,14 @@ impl<'a> Writer<'a> {
     fn collect_local_metadata(&mut self, function: &Function) -> Result<()> {
         self.local_metadata_ids.clear();
         self.local_metadata_order.clear();
+        let mut refs = Vec::new();
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
                 for record in inst.debug_records() {
-                    let mut refs = Vec::new();
+                    refs.clear();
                     record.push_metadata_refs(&mut refs);
-                    for id in refs {
+                    for &id in &refs {
                         self.note_local_metadata_id(id)?;
                     }
                 }
@@ -4355,7 +4362,7 @@ impl<'a> Writer<'a> {
     }
 
     fn summary_strtab(&mut self, text: &str) -> u32 {
-        intern_shared(&mut self.strtab, &mut self.str_offsets, Rc::from(text))
+        intern_shared(&mut self.strtab, &mut self.str_offsets, Arc::from(text))
     }
 
     fn summary_module_value_id(&self, entry: &GlobalSummary) -> Option<u32> {
@@ -4941,9 +4948,6 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
     let mut roots = Vec::new();
     for global in module.globals.values() {
         roots.push(global.ty);
-        if let Some(init) = global.init {
-            collect_constant_type_roots(module, init, &mut roots);
-        }
     }
     for function in module.functions.values() {
         roots.push(function.ty);
@@ -4962,15 +4966,13 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
     for (_, text) in module.attr_groups() {
         collect_attribute_text_roots(module, text, &mut roots);
     }
-    for constant in module.constants.values() {
-        if let Type::Struct {
-            name: Some(name), ..
-        } = module.types.get(constant.ty)
-            && (name.contains("objc_method") || name.contains("ivar_t") || name.contains("prop_t"))
-        {
-            eprintln!("DBG constant root type {name}");
+    for (id, constant) in module.constants.iter() {
+        match &constant.kind {
+            ConstKind::Expr(_) | ConstKind::InlineAsm(_) => {
+                collect_constant_type_roots(module, id, &mut roots);
+            }
+            _ => roots.push(constant.ty),
         }
-        roots.push(constant.ty);
     }
     for (_, metadata) in module.metadata.iter() {
         match metadata {
@@ -5007,7 +5009,7 @@ fn collect_constant_type_roots(module: &Module, id: ConstId, roots: &mut Vec<Typ
     match &constant.kind {
         ConstKind::Aggregate(elements) => {
             for element in elements {
-                collect_constant_type_roots(module, *element, roots);
+                roots.push(module.constant(*element).ty);
             }
         }
         ConstKind::Expr(expr) => match expr {
@@ -5065,11 +5067,8 @@ fn collect_constant_type_roots(module: &Module, id: ConstId, roots: &mut Vec<Typ
     }
 }
 
-fn push_operand_type(module: &Module, roots: &mut Vec<TypeId>, operand: &Operand) {
+fn push_operand_type(_module: &Module, roots: &mut Vec<TypeId>, operand: &Operand) {
     roots.push(operand.ty);
-    if let OperandKind::Const(id) = operand.kind() {
-        collect_constant_type_roots(module, id, roots);
-    }
 }
 
 fn type_named(module: &Module, name: &str) -> Option<TypeId> {
@@ -5119,7 +5118,6 @@ fn collect_attribute_type_roots(module: &Module, attrs: &[Attribute], roots: &mu
                 roots.push(id);
             }
         }
-        collect_attribute_text_roots(module, &attr.0, roots);
     }
 }
 

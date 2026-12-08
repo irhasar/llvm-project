@@ -55,6 +55,7 @@ pub fn print_module(module: &Module) -> String {
         .sum();
     let mut result = String::with_capacity(
         instruction_count.saturating_mul(48)
+            + module.metadata.len().saturating_mul(96)
             + module.globals.len().saturating_mul(64)
             + module.named_types.len().saturating_mul(32)
             + 4096,
@@ -217,7 +218,10 @@ fn print_module_into(
             }
         }
         for (_, inst) in function.insts.iter() {
-            if let InstKind::Call { data, .. } = &inst.kind {
+            if let InstKind::Call { data, .. }
+            | InstKind::CallBr { data, .. }
+            | InstKind::Invoke { data, .. } = &inst.kind
+            {
                 if let Some(raw) = data.attr_group {
                     referenced.insert(raw);
                 }
@@ -3636,6 +3640,7 @@ fn print_function(
             _ => {}
         }
         if index > 0 {
+            out.push(' ');
             pad_to_column(out, line_start, 50);
             out.push_str("; ");
             let preds = &predecessors[block_id.index()];
@@ -4518,7 +4523,9 @@ fn write_instruction(
         }
         InstKind::Unreachable => out.push_str("unreachable"),
     }
-    for attachment in inst.metadata() {
+    let mut attachments: Vec<_> = inst.metadata().iter().collect();
+    attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
+    for attachment in attachments {
         out.push_str(", !");
         write_metadata_identifier(out, &attachment.kind);
         out.push(' ');

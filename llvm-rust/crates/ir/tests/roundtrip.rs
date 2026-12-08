@@ -951,6 +951,79 @@ fn constant_vector_index_edges_fold_like_llvm() {
 }
 
 #[test]
+fn nonfoldable_insertelement_index_stays_a_constant_expression() {
+    let source = r#"
+@g = extern_weak global i32
+define <2 x i8> @f() {
+  ret <2 x i8> insertelement (<2 x i8> poison, i8 42, i32 ptrtoint (ptr @g to i32))
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(
+            "ret <2 x i8> insertelement (<2 x i8> poison, i8 42, i32 ptrtoint (ptr @g to i32))"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn callbr_allows_no_indirect_destinations() {
+    let source = r#"
+define void @f(ptr %p) {
+  callbr void asm "", "=*rm,r"(ptr elementtype(i32) %p)
+          to label %cont []
+cont:
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("to label %cont []"), "{printed}");
+}
+
+#[test]
+fn global_variable_fragments_keep_debug_info() {
+    let source = r#"
+@g = common global i8 0, align 4, !dbg !0
+
+!llvm.dbg.cu = !{!2}
+!llvm.module.flags = !{!7, !8}
+
+!0 = distinct !DIGlobalVariableExpression(var: !1, expr: !DIExpression(DW_OP_LLVM_fragment, 8, 8))
+!1 = distinct !DIGlobalVariable(name: "g", scope: !2, file: !3, line: 1, type: !6, isLocal: false, isDefinition: true)
+!2 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: "clang", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, enums: !4, globals: !5)
+!3 = !DIFile(filename: "a.c", directory: "/")
+!4 = !{}
+!5 = !{!0}
+!6 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+!7 = !{i32 2, !"Dwarf Version", i32 4}
+!8 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!llvm.dbg.cu = !{!2}"), "{printed}");
+    assert!(printed.contains("DW_OP_LLVM_fragment, 8, 8"), "{printed}");
+}
+
+#[test]
+fn ppc_fp128_nan_payloads_print_like_llvm() {
+    let source = r#"
+@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001
+@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001
+"#;
+    let module = parse_module(source).expect("parse ppc_fp128 NaNs");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001"),
+        "{printed}"
+    );
+    assert_eq!(print_module(&parse_module(&printed).unwrap()), printed);
+}
+
+#[test]
 fn metadata_attachment_kinds_are_unescaped_and_deduplicated() {
     let source = r#"
 define void @f(ptr %p) {
@@ -1571,7 +1644,8 @@ entry:
     for source in cases {
         let error = parse_module(source).expect_err("mistyped operand must fail");
         assert!(
-            error.message.contains("type does not match"),
+            error.message.contains("defined with type")
+                || error.message.contains("type does not match"),
             "unexpected error: {error}"
         );
     }
@@ -4841,7 +4915,7 @@ fn validates_debug_expression_and_subrange_numeric_limits() {
         "!0 = !DISubrange(count: 9223372036854775808)\n",
         "!0 = !DISubrange(count: 30, lowerBound: 9223372036854775808)\n",
         "!0 = !DISubrange(count: 30, lowerBound: -9223372036854775809)\n",
-        "!0 = !DIExpression(0, 1, 9, 7, 2)\n",
+        "!named = !{!0}\n!0 = !DIExpression(0, 1, 9, 7, 2)\n",
     ] {
         assert!(
             rejects_or_fails_verification(source),
@@ -4853,6 +4927,100 @@ fn validates_debug_expression_and_subrange_numeric_limits() {
     roundtrip("!0 = !DIExpression(4096, 0, 32)\n");
     roundtrip("!0 = !DIExpression(159)\n");
     roundtrip("!0 = !DISubrange(count: 9223372036854775807, lowerBound: -9223372036854775808)\n");
+}
+
+#[test]
+fn rejects_invalid_alias_scope_metadata() {
+    let cases = [
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !alias.scope !0
+  ret void
+}
+!0 = !{!"scope"}
+"#,
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !noalias !0
+  ret void
+}
+!0 = !{!1}
+!1 = distinct !{!1}
+"#,
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !alias.scope !0
+  ret void
+}
+!0 = !{!1}
+!1 = distinct !{!1, !"domain"}
+"#,
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !alias.scope !0
+  ret void
+}
+!0 = !{!1}
+!1 = distinct !{!1, !2, !"scope"}
+!2 = distinct !{!2, i32 0}
+"#,
+        r#"declare void @llvm.experimental.noalias.scope.decl(metadata)
+
+define void @f() {
+entry:
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  ret void
+}
+!0 = !{!1, !2}
+!1 = distinct !{!1, !3, !"s1"}
+!2 = distinct !{!2, !3, !"s2"}
+!3 = distinct !{!3, !"domain"}
+"#,
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !alias.scope !0
+  ret void
+}
+!0 = !{!1}
+!1 = distinct !GenericDINode(tag: DW_TAG_namespace, header: !1, operands: {!2})
+!2 = !{!"domain"}
+"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn accepts_valid_alias_scope_metadata() {
+    roundtrip(
+        r#"declare void @llvm.experimental.noalias.scope.decl(metadata)
+
+define void @f(ptr %p) {
+entry:
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  %v = load i64, ptr %p, !alias.scope !0, !noalias !1
+  ret void
+}
+!0 = !{!2}
+!1 = !{!3}
+!2 = distinct !{!2, !4, !"f: %p"}
+!3 = distinct !{!3, !5, !"f: %v"}
+!4 = distinct !{!4, !"f"}
+!5 = distinct !{!5, !"f"}
+"#,
+    );
+}
+
+#[test]
+fn ignores_unreachable_debug_expression() {
+    let module =
+        parse_module("!0 = !DIExpression(0, 1, 9, 7, 2)\n").expect("parse unused expression");
+    verify_module(&module).expect("unreachable expression is not verified");
+    assert!(!print_module(&module).contains("DIExpression"));
 }
 
 #[test]
@@ -5518,7 +5686,7 @@ define void @f() {
 }
 
 #[test]
-fn drops_debug_info_with_local_globals_in_compile_unit() {
+fn keeps_debug_info_with_local_globals_in_compile_unit() {
     let printed = roundtrip(
         r#"
 !llvm.dbg.cu = !{!0}
@@ -5527,12 +5695,13 @@ fn drops_debug_info_with_local_globals_in_compile_unit() {
 !1 = !DIFile(filename: "a.c", directory: "/")
 !2 = !{!3}
 !3 = !DIGlobalVariableExpression(var: !4, expr: !DIExpression())
-!4 = distinct !DIGlobalVariable(name: "a", scope: !0, file: !1, line: 1, isLocal: true, isDefinition: true)
+!4 = distinct !DIGlobalVariable(name: "a", scope: !0, file: !1, line: 1, type: !6, isLocal: true, isDefinition: true)
 !5 = !{i32 2, !"Debug Info Version", i32 3}
+!6 = !DIBasicType(name: "i32", size: 32, encoding: DW_ATE_signed)
 "#,
     );
-    assert!(!printed.contains("!llvm.dbg.cu"), "{printed}");
-    assert!(printed.contains("!llvm.module.flags"), "{printed}");
+    assert!(printed.contains("!llvm.dbg.cu = !{!0}"), "{printed}");
+    assert!(printed.contains("isLocal: true"), "{printed}");
 }
 
 #[test]
@@ -6017,4 +6186,364 @@ fn parameterless_vector_splice_declaration_is_dropped() {
         parse_module("declare void @llvm.vector.splice()\n").expect("parameterless vector splice");
     let printed = print_module(&module);
     assert!(!printed.contains("llvm.vector.splice"), "{printed}");
+}
+
+#[test]
+fn accepts_specialized_alias_metadata() {
+    roundtrip(
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !noalias !DIExpression()
+  ret void
+}
+"#,
+    );
+    roundtrip(
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !alias.scope !0
+  ret void
+}
+!0 = !{!1}
+!1 = !GenericDINode(tag: DW_TAG_namespace, header: "scope", operands: {!2})
+!2 = !GenericDINode(tag: DW_TAG_namespace, header: "domain")
+"#,
+    );
+}
+
+#[test]
+fn validates_debug_global_definition_type() {
+    let typed = r#"@g = global i32 0, !dbg !0
+!llvm.module.flags = !{!1}
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, type: !3, isDefinition: true)
+!3 = !DIBasicType(name: "i32", size: 32, encoding: DW_ATE_signed)
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let module = parse_module(typed).expect("parse typed scope-less global");
+    verify_module(&module).expect("verify typed scope-less global");
+    let printed = print_module(&module);
+    assert!(printed.contains("!dbg !"), "{printed}");
+    assert!(printed.contains("DIGlobalVariable"), "{printed}");
+
+    let typeless = r#"@g = global i32 0, !dbg !0
+!llvm.module.flags = !{!1}
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, isDefinition: true)
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let module = parse_module(typeless).expect("parse typeless global");
+    verify_module(&module).expect("verify typeless global after debug cleanup");
+    let printed = print_module(&module);
+    assert!(!printed.contains("!dbg"), "{printed}");
+    assert!(!printed.contains("DIGlobalVariable"), "{printed}");
+}
+
+#[test]
+fn invoke_and_callbr_keep_call_site_attribute_groups() {
+    let source = r#"declare void @callee() #0
+declare i32 @__gxx_personality_v0(...)
+
+define void @f() personality ptr @__gxx_personality_v0 {
+entry:
+  invoke void @callee() #0 to label %normal unwind label %cleanup
+
+normal:
+  callbr void asm sideeffect "jmp ${0:l}", "!i"() #0 to label %done [label %other]
+
+other:
+  br label %done
+
+done:
+  ret void
+
+cleanup:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+attributes #0 = { cold }
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("invoke void @callee() #0"), "{printed}");
+    assert!(
+        printed.contains("callbr void asm sideeffect \"jmp ${0:l}\", \"!i\"() #0"),
+        "{printed}"
+    );
+    assert!(printed.contains("attributes #0 = { cold }"), "{printed}");
+}
+
+#[test]
+fn parser_rejects_mistyped_explicit_operands() {
+    for source in [
+        "define i32 @f(i32 %x) {\nentry:\n  ret i64 %x\n}\n",
+        "define i32 @f(i32 %x) {\nentry:\n  %r = add i64 %x, 1\n  ret i32 %r\n}\n",
+    ] {
+        let error = parse_module(source).expect_err("mistyped operand must fail");
+        assert!(
+            error.message.contains("defined with type"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
+fn parser_rejects_non_power_of_two_alignments() {
+    for source in [
+        "@g = global i32 0, align 3\n",
+        "define void @f() align 3 {\nentry:\n  ret void\n}\n",
+        "declare void @f(ptr align 3)\n",
+    ] {
+        let error = parse_module(source).expect_err("invalid alignment must fail");
+        assert!(
+            error.message.contains("power of two"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
+fn verifier_rejects_select_phi_and_switch_inconsistencies() {
+    let select =
+        "define i32 @f(i1 %c) {\nentry:\n  %r = select i1 %c, i32 1, i64 2\n  ret i32 0\n}\n";
+    let error = parse_module(select)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("select values with different types must fail");
+    assert!(error.message.contains("select"), "{error:?}");
+
+    let phi = "define i32 @f(i1 %c) {\nentry:\n  br i1 %c, label %a, label %b\na:\n  br label %join\nb:\n  br label %join\njoin:\n  %x = phi i32 [ 1, %a ], [ 2, %entry ]\n  ret i32 %x\n}\n";
+    let error = parse_module(phi)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("phi entries that do not match predecessors must fail");
+    assert!(error.message.contains("predecessor"), "{error:?}");
+
+    let switch = "define void @f(i32 %x) {\nentry:\n  switch i32 %x, label %d [ i32 1, label %a i32 1, label %b ]\na:\n  ret void\nb:\n  ret void\nd:\n  ret void\n}\n";
+    let error = parse_module(switch)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("duplicate switch cases must fail");
+    assert!(error.message.contains("duplicate case"), "{error:?}");
+}
+
+#[test]
+fn verifier_rejects_misplaced_phi_and_eh_pads() {
+    let phi = "define i32 @f(i32 %a) {\nentry:\n  %x = add i32 %a, 1\n  %p = phi i32 [ 0, %entry ]\n  ret i32 %p\n}\n";
+    let error = parse_module(phi)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("phi after a non-phi must fail");
+    assert!(error.message.contains("PHI nodes not grouped"), "{error:?}");
+
+    let landingpad = "declare i32 @__gxx_personality_v0(...)\ndefine void @f() personality ptr @__gxx_personality_v0 {\nentry:\n  %lp = landingpad { ptr, i32 } cleanup\n  ret void\n}\n";
+    let error = parse_module(landingpad)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("landingpad in the entry block must fail");
+    assert!(error.message.contains("EH pad"), "{error:?}");
+}
+
+#[test]
+fn parser_rejects_invalid_global_declarations() {
+    for (source, needle) in [
+        ("@x = external global i32 0\n", "initializer"),
+        ("@x = global i32\n", "expected value token"),
+        (
+            "@x = thread_local(localexec) thread_local(generaldynamic) global i32 0\n",
+            "expected 'global' or 'constant'",
+        ),
+    ] {
+        let error = parse_module(source).expect_err("invalid global must fail");
+        assert!(error.message.contains(needle), "unexpected error: {error}");
+    }
+    for source in [
+        "@x = external global i32\n",
+        "@x = extern_weak global i32\n",
+    ] {
+        parse_module(source).expect("valid declaration");
+    }
+}
+
+#[test]
+fn verifier_rejects_phi_edge_multiset_mismatches() {
+    let missing = "define i32 @f(i1 %c) {\nentry:\n  br i1 %c, label %a, label %b\na:\n  br label %join\nb:\n  br label %join\njoin:\n  %p = phi i32 [ 1, %a ], [ 1, %a ]\n  ret i32 %p\n}\n";
+    let error = parse_module(missing)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("phi with a missing predecessor edge must fail");
+    assert!(error.message.contains("predecessors"), "{error:?}");
+
+    let conflict = "define i32 @f(i1 %c) {\nentry:\n  br label %a\na:\n  br i1 %c, label %join, label %join\njoin:\n  %p = phi i32 [ 1, %a ], [ 2, %a ]\n  ret i32 %p\n}\n";
+    let error = parse_module(conflict)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("parallel phi edges with different values must fail");
+    assert!(
+        error.message.contains("different incoming values"),
+        "{error:?}"
+    );
+
+    let valid = "define i32 @f(i1 %c) {\nentry:\n  br label %a\na:\n  br i1 %c, label %join, label %join\njoin:\n  %p = phi i32 [ 1, %a ], [ 1, %a ]\n  ret i32 %p\n}\n";
+    roundtrip(valid);
+
+    let float_zero = "define float @f(i1 %c) {\nentry:\n  br label %a\na:\n  br i1 %c, label %join, label %join\njoin:\n  %p = phi float [ zeroinitializer, %a ], [ 0.0, %a ]\n  ret float %p\n}\n";
+    roundtrip(float_zero);
+}
+
+#[test]
+fn verifier_rejects_duplicate_zero_switch_cases() {
+    let source = "define void @f(i32 %x) {\nentry:\n  switch i32 %x, label %d [ i32 0, label %a i32 zeroinitializer, label %b ]\na:\n  ret void\nb:\n  ret void\nd:\n  ret void\n}\n";
+    let error = parse_module(source)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("numeric zero and zeroinitializer are the same switch case");
+    assert!(error.message.contains("duplicate case"), "{error:?}");
+}
+
+#[test]
+fn parser_rejects_mistyped_uses_of_forward_callees() {
+    let source = "define void @caller() {\nentry:\n  br label %def\ncall:\n  call void %fp(i32 %fp)\n  ret void\ndef:\n  %fp = load ptr, ptr null\n  br label %call\n}\n";
+    let error = parse_module(source).expect_err("forward callee type must not be inferred");
+    assert!(
+        error.message.contains("defined with type 'ptr'"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn parser_bounds_huge_type_diagnostics() {
+    let mut source = String::from("%t0 = type { i8, i8 }\n");
+    for index in 1..=32 {
+        source.push_str(&format!(
+            "%t{index} = type [1 x {{ %t{}, %t{} }}]\n",
+            index - 1,
+            index - 1
+        ));
+    }
+    source.push_str(
+        "declare void @f(%t32)\ndefine void @g(i32 %x) {\nentry:\n  call void @f(%t32 %x)\n  ret void\n}\n",
+    );
+    let error = parse_module(&source).expect_err("mistyped aggregate argument must fail");
+    assert!(error.message.contains("defined with type 'i32'"), "{error}");
+    assert!(
+        error.message.len() < 1024,
+        "diagnostic length {}",
+        error.message.len()
+    );
+}
+
+#[test]
+fn nested_nonfoldable_insertelement_stays_a_constant_expression() {
+    let source = r#"
+@g = extern_weak global i32
+define <2 x i8> @f() {
+  ret <2 x i8> insertelement (<2 x i8> insertelement (<2 x i8> poison, i8 42, i32 ptrtoint (ptr @g to i32)), i8 7, i32 0)
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(
+            "insertelement (<2 x i8> insertelement (<2 x i8> poison, i8 42, i32 ptrtoint (ptr @g to i32)), i8 7, i32 0)"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn verifier_accepts_equivalent_byte_string_phi_edges() {
+    let source = "define void @f(i1 %c) {\nentry:\n  br i1 %c, label %join, label %join\njoin:\n  %p = phi [2 x i8] [ c\"AB\", %entry ], [ [i8 65, i8 66], %entry ]\n  ret void\n}\n";
+    roundtrip(source);
+
+    let conflict = "define void @f(i1 %c) {\nentry:\n  br i1 %c, label %join, label %join\njoin:\n  %p = phi [2 x i8] [ c\"AB\", %entry ], [ [i8 65, i8 67], %entry ]\n  ret void\n}\n";
+    let error = parse_module(conflict)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("differing byte-array values must conflict");
+    assert!(
+        error.message.contains("different incoming values"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn obsolete_debug_info_keeps_loop_hints_without_locations() {
+    let source = r#"
+define void @f() !dbg !4 {
+entry:
+  br label %loop, !llvm.loop !5
+
+loop:
+  br i1 true, label %loop, label %exit, !llvm.loop !5
+
+exit:
+  ret void
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2, !3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: "clang", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{i32 7, !"Dwarf Version", i32 5}
+!3 = !{i32 2, !"Debug Info Version", i32 2}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, type: !8, spFlags: DISPFlagDefinition, unit: !0)
+!5 = distinct !{!5, !6, !7}
+!6 = !DILocation(line: 1, column: 1, scope: !4)
+!7 = !{!"llvm.loop.unroll.disable"}
+!8 = !DISubroutineType(types: !9)
+!9 = !{null}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("llvm.loop.unroll.disable"), "{printed}");
+    assert!(!printed.contains("DILocation"), "{printed}");
+}
+
+#[test]
+fn obsolete_debug_info_drops_location_only_loop_metadata() {
+    let source = r#"
+define void @f() !dbg !4 {
+entry:
+  br label %loop, !llvm.loop !5
+
+loop:
+  br i1 true, label %loop, label %exit, !llvm.loop !5
+
+exit:
+  ret void
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2, !3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: "clang", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{i32 7, !"Dwarf Version", i32 5}
+!3 = !{i32 2, !"Debug Info Version", i32 2}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, type: !8, spFlags: DISPFlagDefinition, unit: !0)
+!5 = distinct !{!5, !6}
+!6 = !DILocation(line: 1, column: 1, scope: !4)
+!8 = !DISubroutineType(types: !9)
+!9 = !{null}
+"#;
+    let printed = roundtrip(source);
+    assert!(!printed.contains("llvm.loop"), "{printed}");
+    assert!(!printed.contains("DILocation"), "{printed}");
+}
+
+#[test]
+fn cyclic_inline_scope_is_rejected_as_debug_info() {
+    let source = r#"
+define void @caller() !dbg !4 {
+entry:
+  %x = add i32 0, 0, !dbg !5
+  ret void
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2, !3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: "clang", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{i32 7, !"Dwarf Version", i32 5}
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "caller", scope: !1, file: !1, line: 1, type: !11, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DILocation(line: 1, column: 1, scope: !10, inlinedAt: !6)
+!6 = !DILocation(line: 2, column: 1, scope: !7)
+!7 = !DILexicalBlock(scope: !8, file: !1, line: 1)
+!8 = !DILexicalBlock(scope: !7, file: !1, line: 1)
+!10 = distinct !DISubprogram(name: "callee", scope: !1, file: !1, line: 1, type: !11, spFlags: DISPFlagDefinition, unit: !0)
+!11 = !DISubroutineType(types: !12)
+!12 = !{null}
+"#;
+    let printed = roundtrip(source);
+    assert!(!printed.contains("DILocation"), "{printed}");
+    assert!(!printed.contains("DICompileUnit"), "{printed}");
 }

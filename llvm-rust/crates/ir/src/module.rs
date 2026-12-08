@@ -2,7 +2,8 @@
 
 use llvm_rust_support::FastHashSet;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
@@ -112,8 +113,8 @@ pub struct Global {
     pub externally_initialized: bool,
     pub addrspace: u32,
     pub align: Option<u64>,
-    pub section: Option<Rc<str>>,
-    pub partition: Option<Rc<str>>,
+    pub section: Option<Arc<str>>,
+    pub partition: Option<Arc<str>>,
     pub code_model: CodeModel,
     pub no_sanitize_address: bool,
     pub no_sanitize_hwaddress: bool,
@@ -304,7 +305,7 @@ pub enum Metadata {
     /// Forward reference slot filled while parsing or reading.
     Placeholder,
     /// A metadata string, spelled `!"..."`.
-    String(Rc<[u8]>),
+    String(Arc<[u8]>),
     /// A typed constant wrapped as metadata, spelled `i32 3`.
     Value { ty: TypeId, value: ConstId },
     /// A function-local value wrapped as metadata, spelled `i32 %x`.
@@ -362,6 +363,75 @@ enum MetadataOperandKey {
     Forward(MetadataId),
 }
 
+const EMPTY_CANONICAL: MetadataId = MetadataId::from_raw(u32::MAX);
+
+trait MetadataLookup {
+    fn lookup(&self, id: MetadataId) -> Option<MetadataId>;
+}
+
+impl MetadataLookup for FastHashMap<MetadataId, MetadataId> {
+    fn lookup(&self, id: MetadataId) -> Option<MetadataId> {
+        self.get(&id).copied()
+    }
+}
+
+/// Dense metadata redirect table. Metadata ids are arena indices, so a vector
+/// is cheaper than hashing every lookup in the uniquing passes.
+struct CanonicalMap {
+    entries: Vec<MetadataId>,
+}
+
+impl CanonicalMap {
+    fn new(len: usize, redirects: FastHashMap<MetadataId, MetadataId>) -> Self {
+        let mut entries = vec![EMPTY_CANONICAL; len];
+        for (from, to) in redirects {
+            entries[from.index()] = to;
+        }
+        Self { entries }
+    }
+
+    #[inline]
+    fn get(&self, id: MetadataId) -> Option<MetadataId> {
+        let target = *self.entries.get(id.index())?;
+        (target != EMPTY_CANONICAL).then_some(target)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: MetadataId, target: MetadataId) -> Option<MetadataId> {
+        let slot = &mut self.entries[id.index()];
+        let previous = *slot;
+        *slot = target;
+        (previous != EMPTY_CANONICAL).then_some(previous)
+    }
+
+    #[inline]
+    fn contains_key(&self, id: MetadataId) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn all_identity(&self) -> bool {
+        self.entries
+            .iter()
+            .enumerate()
+            .all(|(index, &target)| target == EMPTY_CANONICAL || target.index() == index)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (MetadataId, MetadataId)> + '_ {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &target)| {
+                (target != EMPTY_CANONICAL).then_some((MetadataId::from_raw(index as u32), target))
+            })
+    }
+}
+
+impl MetadataLookup for CanonicalMap {
+    fn lookup(&self, id: MetadataId) -> Option<MetadataId> {
+        self.get(id)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum MetadataNodeKey {
     Empty,
@@ -373,7 +443,7 @@ enum MetadataNodeKey {
 impl MetadataNodeKey {
     fn new(
         operands: &[MetadataOperand],
-        canonical: &FastHashMap<MetadataId, MetadataId>,
+        canonical: &CanonicalMap,
         order: &FastHashMap<MetadataId, usize>,
         id: MetadataId,
         metadata: &Arena<Metadata>,
@@ -434,10 +504,7 @@ impl MetadataNodeKey {
         }
     }
 
-    fn resolved(
-        operands: &[MetadataOperand],
-        canonical: &FastHashMap<MetadataId, MetadataId>,
-    ) -> Self {
+    fn resolved(operands: &[MetadataOperand], canonical: &CanonicalMap) -> Self {
         let operand_key = |operand: &MetadataOperand| match operand {
             MetadataOperand::Null => MetadataOperandKey::Null,
             MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
@@ -554,7 +621,8 @@ pub struct Module {
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
     pub named_metadata: Vec<(Symbol, Vec<MetadataId>)>,
-    metadata_strings: FastHashMap<Rc<[u8]>, MetadataId>,
+    metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
+    metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
     metadata_definition_order: FastHashMap<MetadataId, u32>,
@@ -721,7 +789,7 @@ impl Module {
         if let Some(&id) = self.metadata_strings.get(bytes.as_slice()) {
             return id;
         }
-        self.add_metadata_string_rc(Rc::from(bytes))
+        self.add_metadata_string_rc(Arc::from(bytes))
     }
 
     /// Looks up an existing metadata string without allocating a copy.
@@ -729,12 +797,292 @@ impl Module {
         self.metadata_strings.get(bytes).copied()
     }
 
+    /// Merges metadata-only chunks into this module.
+    ///
+    /// Each chunk may contain placeholders for numbers defined by another
+    /// chunk. Returns every numbered slot and the redirects produced by
+    /// string interning or duplicate destinations.
+    pub(crate) fn merge_metadata_chunks(
+        &mut self,
+        chunks: Vec<(
+            Module,
+            Vec<(u32, MetadataId)>,
+            FastHashMap<MetadataId, MetadataId>,
+        )>,
+        dest_slots: &[(u32, MetadataId)],
+    ) -> Option<(Vec<(u32, MetadataId)>, FastHashMap<MetadataId, MetadataId>)> {
+        let mut targets: FastHashMap<u32, MetadataId> = dest_slots.iter().copied().collect();
+        for (_, slots, _) in &chunks {
+            for &(number, _) in slots {
+                targets.entry(number).or_insert_with(|| {
+                    let id = self.add_metadata(Metadata::Placeholder);
+                    id
+                });
+            }
+        }
+        let mut redirects: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
+        let mut defined: FastHashSet<u32> = dest_slots
+            .iter()
+            .filter(|(_, id)| !matches!(self.metadata(*id), Metadata::Placeholder))
+            .map(|(number, _)| *number)
+            .collect();
+        for (mut chunk, slots, chunk_redirects) in chunks {
+            let mut type_map: Vec<Option<TypeId>> = vec![None; chunk.types.len()];
+            let mut const_map: Vec<Option<ConstId>> = vec![None; chunk.constants.len()];
+            let mut map: Vec<Option<MetadataId>> = vec![None; chunk.metadata.len()];
+            let mut resolve: Vec<MetadataId> = chunk.metadata.iter().map(|(id, _)| id).collect();
+            for (&from, &to) in &chunk_redirects {
+                if from.index() >= resolve.len() || to.index() >= resolve.len() {
+                    return None;
+                }
+                let mut target = to;
+                let mut steps = 0;
+                while let Some(&next) = chunk_redirects.get(&target) {
+                    target = next;
+                    steps += 1;
+                    if steps > chunk_redirects.len() {
+                        return None;
+                    }
+                }
+                resolve[from.index()] = target;
+            }
+            for &(number, src_id) in &slots {
+                let target = *targets.get(&number)?;
+                let canonical = *resolve.get(src_id.index())?;
+                let metadata = chunk.metadata(canonical);
+                if !matches!(metadata, Metadata::Placeholder) && !defined.insert(number) {
+                    return None;
+                }
+                let mapped = match metadata {
+                    Metadata::String(text) => {
+                        let id = self.intern_metadata_string(text);
+                        if id != target {
+                            redirects.insert(target, id);
+                            *self.metadata.get_mut(target) = Metadata::Node {
+                                distinct: false,
+                                operands: Vec::new(),
+                            };
+                        }
+                        id
+                    }
+                    Metadata::Placeholder => target,
+                    Metadata::LocalValue { .. } => return None,
+                    _ => target,
+                };
+                map[src_id.index()] = Some(mapped);
+                map[canonical.index()] = Some(mapped);
+            }
+            let mut is_defined = vec![false; chunk.metadata.len()];
+            for (id, metadata) in chunk.metadata.iter() {
+                is_defined[id.index()] = !matches!(metadata, Metadata::Placeholder)
+                    && !chunk_redirects.contains_key(&id);
+            }
+            for (id, metadata) in chunk.metadata.iter() {
+                if map[id.index()].is_some() || chunk_redirects.contains_key(&id) {
+                    continue;
+                }
+                map[id.index()] = Some(match metadata {
+                    Metadata::String(text) => self.intern_metadata_string(text),
+                    Metadata::Placeholder | Metadata::LocalValue { .. } => return None,
+                    _ => self.add_metadata(Metadata::Placeholder),
+                });
+            }
+            for (&src, _) in &chunk_redirects {
+                let canonical = *resolve.get(src.index())?;
+                map[src.index()] = Some(*map.get(canonical.index())?.as_ref()?);
+            }
+            let remap = |child: MetadataId, map: &[Option<MetadataId>]| -> Option<MetadataId> {
+                let canonical = *resolve.get(child.index())?;
+                map.get(canonical.index()).copied().flatten()
+            };
+            let metadata_ids: Vec<MetadataId> = chunk.metadata.iter().map(|(id, _)| id).collect();
+            for id in metadata_ids {
+                if chunk_redirects.contains_key(&id) {
+                    continue;
+                }
+                let target = map[id.index()]?;
+                if matches!(chunk.metadata(id), Metadata::Debug(_)) {
+                    let Metadata::Debug(mut node) =
+                        std::mem::replace(chunk.metadata.get_mut(id), Metadata::Placeholder)
+                    else {
+                        unreachable!("debug metadata changed during merge");
+                    };
+                    node.remap_metadata_refs(|child| remap(child, &map).unwrap_or(child));
+                    *self.metadata.get_mut(target) = Metadata::Debug(node);
+                    continue;
+                }
+                if matches!(chunk.metadata(id), Metadata::Node { .. }) {
+                    let Metadata::Node {
+                        distinct,
+                        mut operands,
+                    } = std::mem::replace(chunk.metadata.get_mut(id), Metadata::Placeholder)
+                    else {
+                        unreachable!("node metadata changed during merge");
+                    };
+                    for operand in &mut operands {
+                        *operand = match *operand {
+                            MetadataOperand::Null => MetadataOperand::Null,
+                            MetadataOperand::Inline(child) => {
+                                MetadataOperand::Inline(remap(child, &map)?)
+                            }
+                            MetadataOperand::Node(child) => {
+                                MetadataOperand::Node(remap(child, &map)?)
+                            }
+                        };
+                    }
+                    *self.metadata.get_mut(target) = Metadata::Node { distinct, operands };
+                    continue;
+                }
+                match chunk.metadata(id) {
+                    Metadata::String(_) | Metadata::Placeholder => {}
+                    Metadata::LocalValue { .. } => return None,
+                    Metadata::Value { ty, value } => {
+                        let dest_ty = self.merge_metadata_type(&chunk, *ty, &mut type_map)?;
+                        let dest_value = self.merge_metadata_constant(
+                            &chunk,
+                            *value,
+                            &mut type_map,
+                            &mut const_map,
+                        )?;
+                        *self.metadata.get_mut(target) = Metadata::Value {
+                            ty: dest_ty,
+                            value: dest_value,
+                        };
+                    }
+                    Metadata::Node { .. } | Metadata::Debug(_) => {
+                        unreachable!("handled above")
+                    }
+                }
+            }
+            let mut seen: FastHashSet<MetadataId> = self.metadata_nodes.iter().copied().collect();
+            for &id in &chunk.metadata_nodes {
+                if chunk_redirects.contains_key(&id) {
+                    continue;
+                }
+                let Some(target) = map[id.index()] else {
+                    continue;
+                };
+                if is_defined[id.index()] && seen.insert(target) {
+                    self.metadata_nodes.push(target);
+                }
+            }
+            for (&id, &order) in &chunk.metadata_definition_order {
+                if !is_defined[id.index()] {
+                    continue;
+                }
+                if let Some(Some(target)) = map.get(id.index()) {
+                    self.metadata_definition_order
+                        .entry(*target)
+                        .or_insert(order);
+                }
+            }
+            for (name, roots) in &chunk.named_metadata {
+                let name_text = chunk.name(*name).to_string();
+                let mut mapped_roots = Vec::with_capacity(roots.len());
+                for root in roots {
+                    let canonical = *resolve.get(root.index())?;
+                    mapped_roots.push(*map.get(canonical.index())?.as_ref()?);
+                }
+                if let Some(index) = self
+                    .named_metadata
+                    .iter()
+                    .position(|(existing, _)| self.name(*existing) == name_text)
+                {
+                    self.named_metadata[index].1.extend(mapped_roots);
+                } else {
+                    let symbol = self.intern(&name_text);
+                    self.named_metadata.push((symbol, mapped_roots));
+                }
+            }
+        }
+        Some((targets.into_iter().collect(), redirects))
+    }
+
+    fn merge_metadata_type(
+        &mut self,
+        src: &Module,
+        ty: TypeId,
+        map: &mut [Option<TypeId>],
+    ) -> Option<TypeId> {
+        if let Some(id) = map.get(ty as usize).copied().flatten() {
+            return Some(id);
+        }
+        let dest = match src.types.get(ty) {
+            Type::Void => self.types.void(),
+            Type::Label => self.types.intern(Type::Label),
+            Type::Token => self.types.token(),
+            Type::Metadata => self.types.intern(Type::Metadata),
+            Type::X86Mmx => self.types.x86_mmx(),
+            Type::Opaque => self.types.intern(Type::Opaque),
+            Type::Int(bits) => self.types.int(*bits),
+            Type::Byte(bits) => self.types.byte(*bits),
+            Type::Float(kind) => self.types.float(*kind),
+            Type::Pointer(addrspace) => self.types.pointer_in(*addrspace),
+            Type::Array { .. }
+            | Type::Vector { .. }
+            | Type::Struct { .. }
+            | Type::Target { .. }
+            | Type::Function { .. } => return None,
+        };
+        map[ty as usize] = Some(dest);
+        Some(dest)
+    }
+
+    fn merge_metadata_constant(
+        &mut self,
+        src: &Module,
+        value: ConstId,
+        type_map: &mut [Option<TypeId>],
+        const_map: &mut [Option<ConstId>],
+    ) -> Option<ConstId> {
+        if let Some(id) = const_map.get(value.index()).copied().flatten() {
+            return Some(id);
+        }
+        let ty = self.merge_metadata_type(src, src.constants[value].ty, type_map)?;
+        let dest = match &src.constants[value].kind {
+            ConstKind::Int(bits) => self.const_int(ty, *bits),
+            ConstKind::Float(bits) => self.const_float_bits(ty, *bits),
+            ConstKind::Float128(bits) => self.const_float128(ty, *bits),
+            ConstKind::Null => self.const_null(ty),
+            ConstKind::Undef => self.const_undef(ty),
+            ConstKind::Poison => self.const_poison(ty),
+            ConstKind::ZeroInitializer => self.const_zero(ty),
+            ConstKind::String(bytes) => {
+                self.add_constant(Constant::new(ty, ConstKind::String(bytes.clone())))
+            }
+            ConstKind::MetadataString(bytes) => {
+                self.add_constant(Constant::new(ty, ConstKind::MetadataString(bytes.clone())))
+            }
+            ConstKind::Aggregate(elements) => {
+                let mut mapped = Vec::with_capacity(elements.len());
+                for element in elements {
+                    mapped.push(self.merge_metadata_constant(src, *element, type_map, const_map)?);
+                }
+                self.const_aggregate(ty, mapped)
+            }
+            ConstKind::Expr(_)
+            | ConstKind::Global(_)
+            | ConstKind::Function(_)
+            | ConstKind::BlockAddress { .. }
+            | ConstKind::InlineAsm(_) => return None,
+        };
+        const_map[value.index()] = Some(dest);
+        Some(dest)
+    }
+
+    pub fn intern_metadata_string(&mut self, bytes: &[u8]) -> MetadataId {
+        if let Some(&id) = self.metadata_strings.get(bytes) {
+            return id;
+        }
+        self.add_metadata_string_rc(Arc::from(bytes))
+    }
+
     /// Fills `id` with a metadata string, reusing an existing identical string.
-    pub fn define_metadata_string(&mut self, id: MetadataId, text: Rc<[u8]>) -> MetadataId {
+    pub fn define_metadata_string(&mut self, id: MetadataId, text: Arc<[u8]>) -> MetadataId {
         if let Some(&existing) = self.metadata_strings.get(text.as_ref()) {
             return existing;
         }
-        self.metadata_strings.insert(Rc::clone(&text), id);
+        self.metadata_strings.insert(Arc::clone(&text), id);
         *self.metadata.get_mut(id) = Metadata::String(text);
         id
     }
@@ -770,11 +1118,11 @@ impl Module {
         }
     }
 
-    fn add_metadata_string_rc(&mut self, text: Rc<[u8]>) -> MetadataId {
+    fn add_metadata_string_rc(&mut self, text: Arc<[u8]>) -> MetadataId {
         if let Some(&id) = self.metadata_strings.get(text.as_ref()) {
             return id;
         }
-        let id = self.metadata.alloc(Metadata::String(Rc::clone(&text)));
+        let id = self.metadata.alloc(Metadata::String(Arc::clone(&text)));
         self.metadata_strings.insert(text, id);
         id
     }
@@ -871,7 +1219,10 @@ impl Module {
             .map(|(id, _)| id)
             .filter(|id| !self.metadata_redirects.contains_key(id))
             .collect();
-        let mut canonical = std::mem::take(&mut self.metadata_redirects);
+        let mut canonical = CanonicalMap::new(
+            self.metadata.len(),
+            std::mem::take(&mut self.metadata_redirects),
+        );
         let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let mut values: FastHashMap<MetadataValueKey, MetadataId> = FastHashMap::default();
         let mut order: FastHashMap<MetadataId, usize> = self
@@ -887,7 +1238,7 @@ impl Module {
         self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
         self.uniquify_debug_metadata(&ids, &mut canonical);
         self.uniquify_generic_debug_metadata(&ids, &mut canonical);
-        if canonical.iter().all(|(id, target)| id == target) {
+        if canonical.all_identity() {
             return;
         }
 
@@ -974,7 +1325,7 @@ impl Module {
     fn uniquify_generic_debug_metadata(
         &mut self,
         ids: &[MetadataId],
-        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+        canonical: &mut CanonicalMap,
     ) {
         let empty = ids.iter().copied().find(|&id| {
             matches!(
@@ -1053,19 +1404,15 @@ impl Module {
     /// Members of an ODR-identified composite type are uniqued without their
     /// file and line, so the same field from another translation unit keeps
     /// one identity.
-    fn odr_member_key(
-        &self,
-        node: &DebugNode,
-        canonical: &FastHashMap<MetadataId, MetadataId>,
-    ) -> Option<DebugKind> {
-        let (scope, mut key) = match &node.kind {
-            kind @ DebugKind::DerivedType { scope, .. } => (scope, kind.clone()),
-            kind @ DebugKind::Subprogram { scope, .. } => (scope, kind.clone()),
+    fn odr_member_key(&self, node: &DebugNode, canonical: &CanonicalMap) -> Option<DebugKind> {
+        let scope = match &node.kind {
+            DebugKind::DerivedType { scope, .. } | DebugKind::Subprogram { scope, .. } => (*scope)?,
             _ => return None,
         };
-        if !self.is_identified_composite(resolved_metadata_id(canonical, (*scope)?)) {
+        if !self.is_identified_composite(resolved_metadata_id(canonical, scope)) {
             return None;
         }
+        let mut key = node.kind.clone();
         match &mut key {
             DebugKind::DerivedType { file, line, .. }
             | DebugKind::Subprogram { file, line, .. } => {
@@ -1082,17 +1429,28 @@ impl Module {
     /// LLVM uniquifies every non-distinct `MDNode`, including the specialized
     /// subclasses. Children are resolved before comparing, and the loop runs to
     /// a fixed point so a merge can expose two newly equal parents.
-    fn uniquify_debug_metadata(
-        &mut self,
-        ids: &[MetadataId],
-        canonical: &mut FastHashMap<MetadataId, MetadataId>,
-    ) {
+    fn uniquify_debug_metadata(&mut self, ids: &[MetadataId], canonical: &mut CanonicalMap) {
+        let mut refs = Vec::new();
+        let mut merged: FastHashSet<MetadataId> = FastHashSet::default();
+        let mut candidates: Vec<MetadataId> = ids.to_vec();
+        let mut next_candidates = Vec::new();
         loop {
-            let mut seen: FastHashMap<crate::debug::DebugKind, MetadataId> = FastHashMap::default();
+            for &id in &candidates {
+                let target = resolved_metadata_id(canonical, id);
+                if target != id {
+                    continue;
+                }
+                if let Metadata::Debug(node) = self.metadata.get_mut(target) {
+                    node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                }
+            }
+            let mut seen: FastHashMap<u64, MetadataId> = FastHashMap::default();
+            let mut chain: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
             let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> =
                 FastHashMap::default();
             let mut changed = false;
-            for &id in ids {
+            merged.clear();
+            for &id in &candidates {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
                 }
@@ -1102,24 +1460,43 @@ impl Module {
                 if node.distinct {
                     continue;
                 }
-                let mut node = node.clone();
-                node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
-                let mut refs = Vec::new();
+                refs.clear();
                 node.push_metadata_refs(&mut refs);
                 if refs.contains(&id) {
                     continue;
                 }
-                if let Some(&existing) = seen.get(&node.kind) {
+                let mut hasher = llvm_rust_support::FastHasher::default();
+                node.kind.hash(&mut hasher);
+                let hash = hasher.finish();
+                let mut equal = None;
+                let mut cursor = seen.get(&hash).copied();
+                while let Some(existing) = cursor {
+                    let Metadata::Debug(existing_node) = self.metadata(existing) else {
+                        break;
+                    };
+                    if existing_node.kind == node.kind {
+                        equal = Some(existing);
+                        break;
+                    }
+                    cursor = chain.get(&existing).copied();
+                }
+                if let Some(existing) = equal {
                     canonical.insert(id, existing);
+                    merged.insert(id);
+                    merged.insert(existing);
                     changed = true;
                     continue;
                 }
-                seen.insert(node.kind.clone(), id);
-                let Some(key) = self.odr_member_key(&node, canonical) else {
+                if let Some(existing) = seen.insert(hash, id) {
+                    chain.insert(id, existing);
+                }
+                let Some(key) = self.odr_member_key(node, canonical) else {
                     continue;
                 };
                 if let Some(&existing) = odr_seen.get(&key) {
                     canonical.insert(id, existing);
+                    merged.insert(id);
+                    merged.insert(existing);
                     changed = true;
                 } else {
                     odr_seen.insert(key, id);
@@ -1128,7 +1505,38 @@ impl Module {
             if !changed {
                 break;
             }
+            self.debug_merge_parents(ids, canonical, &merged, &mut refs, &mut next_candidates);
+            if next_candidates.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut candidates, &mut next_candidates);
         }
+    }
+
+    fn debug_merge_parents(
+        &self,
+        ids: &[MetadataId],
+        canonical: &CanonicalMap,
+        merged: &FastHashSet<MetadataId>,
+        refs: &mut Vec<MetadataId>,
+        parents: &mut Vec<MetadataId>,
+    ) {
+        parents.clear();
+        for &id in ids {
+            if resolved_metadata_id(canonical, id) != id {
+                continue;
+            }
+            let Metadata::Debug(node) = self.metadata(id) else {
+                continue;
+            };
+            refs.clear();
+            node.push_metadata_refs(refs);
+            if refs.iter().any(|child| merged.contains(child)) {
+                parents.push(id);
+            }
+        }
+        parents.sort_unstable();
+        parents.dedup();
     }
 
     /// Merges non-distinct acyclic nodes by their resolved operands.
@@ -1140,7 +1548,7 @@ impl Module {
     fn uniquify_acyclic_metadata_nodes(
         &mut self,
         ids: &[MetadataId],
-        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+        canonical: &mut CanonicalMap,
     ) {
         let has_node_children = ids.iter().any(|&id| {
             let target = resolved_metadata_id(canonical, id);
@@ -1272,11 +1680,9 @@ impl Module {
     /// LLVM makes a tuple distinct as soon as substitution creates a self
     /// reference. Redirects can expose that self reference only after the
     /// first canonicalization pass, so mark it before acyclic sharing runs.
-    fn mark_self_referential_metadata_distinct(
-        &mut self,
-        canonical: &FastHashMap<MetadataId, MetadataId>,
-    ) {
+    fn mark_self_referential_metadata_distinct(&mut self, canonical: &CanonicalMap) {
         let ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
+        let mut refs = Vec::new();
         for id in ids {
             if resolved_metadata_id(canonical, id) != id {
                 continue;
@@ -1290,10 +1696,10 @@ impl Module {
                     )
                 }),
                 Metadata::Debug(node) => {
-                    let mut refs = Vec::new();
+                    refs.clear();
                     node.push_metadata_refs(&mut refs);
-                    refs.into_iter()
-                        .any(|child| resolved_metadata_id(canonical, child) == id)
+                    refs.iter()
+                        .any(|child| resolved_metadata_id(canonical, *child) == id)
                 }
                 _ => false,
             };
@@ -1311,7 +1717,7 @@ impl Module {
         child: MetadataId,
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
-        historical_groups: &FastHashMap<MetadataId, Rc<[MetadataId]>>,
+        historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
         order: &FastHashMap<MetadataId, usize>,
     ) -> MetadataId {
         let key = |id: MetadataId| (order.get(&id).copied().unwrap_or(id.index()), id.index());
@@ -1364,7 +1770,7 @@ impl Module {
         raw: &[MetadataOperand],
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
-        historical_groups: &FastHashMap<MetadataId, Rc<[MetadataId]>>,
+        historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
         order: &FastHashMap<MetadataId, usize>,
     ) -> Vec<MetadataOperand> {
         raw.iter()
@@ -1395,7 +1801,7 @@ impl Module {
     fn canonicalize_metadata(
         &mut self,
         ids: &[MetadataId],
-        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+        canonical: &mut CanonicalMap,
         nodes: &mut FastHashMap<MetadataNodeKey, MetadataId>,
         values: &mut FastHashMap<MetadataValueKey, MetadataId>,
         order: &FastHashMap<MetadataId, usize>,
@@ -1428,14 +1834,14 @@ impl Module {
                 .or_default()
                 .push(id);
         }
-        let mut historical_groups: FastHashMap<MetadataId, Rc<[MetadataId]>> =
+        let mut historical_groups: FastHashMap<MetadataId, Arc<[MetadataId]>> =
             FastHashMap::default();
         for members in groups.values_mut() {
             if members.len() < 2 {
                 continue;
             }
             members.sort_unstable_by_key(|id| order.get(id).copied().unwrap_or(id.index()));
-            let members: Rc<[MetadataId]> = members.clone().into();
+            let members: Arc<[MetadataId]> = members.clone().into();
             for &id in members.iter() {
                 historical_groups.insert(id, members.clone());
             }
@@ -1446,7 +1852,7 @@ impl Module {
         // at the later tuple's creation order.
         let mut redirect_times: FastHashMap<MetadataId, (MetadataId, usize)> = canonical
             .iter()
-            .map(|(&from, &to)| (from, (to, order.get(&from).copied().unwrap_or(usize::MAX))))
+            .map(|(from, to)| (from, (to, order.get(&from).copied().unwrap_or(usize::MAX))))
             .collect();
         let mut distinct_nodes: FastHashSet<MetadataId> = ids
             .iter()
@@ -1459,7 +1865,7 @@ impl Module {
             while let Some(frame) = stack.pop() {
                 match frame {
                     Frame::Enter(id) => {
-                        if canonical.contains_key(&id) {
+                        if canonical.contains_key(id) {
                             continue;
                         }
                         if !matches!(self.metadata(id), Metadata::Node { .. }) {
@@ -1494,9 +1900,9 @@ impl Module {
                         visiting[id.index()] = true;
                         let schedule = |child: MetadataId,
                                         stack: &mut Vec<Frame>,
-                                        canonical: &FastHashMap<MetadataId, MetadataId>,
+                                        canonical: &CanonicalMap,
                                         visiting: &[bool]| {
-                            if !canonical.contains_key(&child) && !visiting[child.index()] {
+                            if !canonical.contains_key(child) && !visiting[child.index()] {
                                 stack.push(Frame::Enter(child));
                             }
                         };
@@ -1696,18 +2102,37 @@ impl Module {
     /// `uniquify_metadata` can leave superseded slots in the append-only
     /// arena; writers use this set to skip them.
     pub fn live_metadata(&self) -> FastHashSet<MetadataId> {
-        self.live_metadata_with_order(self.ordered_metadata())
+        self.ordered_metadata_with_live().1
+    }
+
+    /// Caches the metadata traversal for a verify-then-write pipeline.
+    ///
+    /// The module must not change structurally after this call. The writer
+    /// only moves functions and metadata out temporarily and restores them.
+    pub fn cache_metadata_liveness(&self) {
+        let _ = self.metadata_liveness();
+    }
+
+    fn metadata_liveness(&self) -> &(Vec<MetadataId>, FastHashSet<MetadataId>) {
+        self.metadata_liveness_cache
+            .get_or_init(|| self.ordered_metadata_with_live())
+    }
+
+    pub fn live_metadata_ref(&self) -> &FastHashSet<MetadataId> {
+        &self.metadata_liveness().1
+    }
+
+    pub fn live_metadata_in_order_ref(&self) -> &(Vec<MetadataId>, FastHashSet<MetadataId>) {
+        self.metadata_liveness()
     }
 
     /// Returns the canonical order and the live set from a single traversal.
     pub fn live_metadata_in_order(&self) -> (Vec<MetadataId>, FastHashSet<MetadataId>) {
-        let ordered = self.ordered_metadata();
-        let live = self.live_metadata_with_order(Vec::new());
-        (ordered, live)
+        self.ordered_metadata_with_live()
     }
 
-    fn live_metadata_with_order(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
-        let mut live = FastHashSet::default();
+    fn live_metadata_bitset_all(&self) -> Vec<bool> {
+        let mut stack = Vec::new();
         for (_, roots) in &self.named_metadata {
             stack.extend(roots.iter().copied());
         }
@@ -1759,6 +2184,11 @@ impl Module {
                 }
             }
         }
+        self.live_metadata_bitset(stack)
+    }
+
+    fn live_metadata_from_stack(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
+        let mut live = FastHashSet::default();
         while let Some(id) = stack.pop() {
             if matches!(self.metadata(id), Metadata::LocalValue { .. }) {
                 continue;
@@ -1776,11 +2206,35 @@ impl Module {
                         }
                     }
                 }
-                Metadata::Debug(node) => {
-                    let mut refs = Vec::new();
-                    node.push_metadata_refs(&mut refs);
-                    stack.extend(refs);
+                Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                _ => {}
+            }
+        }
+        live
+    }
+
+    fn live_metadata_bitset(&self, mut stack: Vec<MetadataId>) -> Vec<bool> {
+        let mut live = vec![false; self.metadata.len()];
+        while let Some(id) = stack.pop() {
+            if matches!(self.metadata(id), Metadata::LocalValue { .. }) {
+                continue;
+            }
+            let index = id.index();
+            if live[index] {
+                continue;
+            }
+            live[index] = true;
+            match self.metadata(id) {
+                Metadata::Node { operands, .. } => {
+                    for operand in operands {
+                        if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) =
+                            operand
+                        {
+                            stack.push(*child);
+                        }
+                    }
                 }
+                Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -1814,13 +2268,17 @@ impl Module {
                 }
             }
             Metadata::Debug(node) => {
-                let mut refs = Vec::new();
-                node.push_metadata_refs(&mut refs);
-                for child in refs.into_iter().rev() {
-                    if self.is_printable_metadata(child) {
-                        stack.push(child);
+                let start = stack.len();
+                node.push_metadata_refs(stack);
+                stack[start..].reverse();
+                let mut write = start;
+                for read in start..stack.len() {
+                    if self.is_printable_metadata(stack[read]) {
+                        stack[write] = stack[read];
+                        write += 1;
                     }
                 }
+                stack.truncate(write);
             }
             _ => {}
         }
@@ -1829,13 +2287,22 @@ impl Module {
     /// Metadata nodes in LLVM's printer order: depth-first from named roots,
     /// then remaining definitions in record order.
     pub fn ordered_metadata(&self) -> Vec<MetadataId> {
-        let live = self.live_metadata_with_order(Vec::new());
+        self.ordered_metadata_with_live().0
+    }
+
+    fn ordered_metadata_with_live(&self) -> (Vec<MetadataId>, FastHashSet<MetadataId>) {
+        let mut live_stack = Vec::new();
         let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
-        let mut seen = FastHashSet::default();
+        let mut seen = vec![false; self.metadata.len()];
         let mut stack = Vec::new();
         let mut global_roots = Vec::new();
-        for (_, global) in self.globals.iter() {
-            for attachment in global.metadata() {
+        for id in self
+            .ordered_globals()
+            .into_iter()
+            .chain(self.ordered_ifuncs())
+        {
+            for attachment in self.globals[id].metadata() {
+                live_stack.push(attachment.node);
                 if self.is_printable_metadata(attachment.node) {
                     global_roots.push(attachment.node);
                 }
@@ -1843,88 +2310,144 @@ impl Module {
         }
         stack.extend(global_roots.into_iter().rev());
         while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
+            if seen[id.index()] {
                 continue;
             }
+            seen[id.index()] = true;
             ordered.push(id);
             self.push_printable_metadata_children(id, &mut stack);
         }
         for (_, roots) in &self.named_metadata {
+            live_stack.extend(roots.iter().copied());
             for root in roots.iter().rev() {
                 if self.is_printable_metadata(*root) {
                     stack.push(*root);
                 }
             }
             while let Some(id) = stack.pop() {
-                if !seen.insert(id) {
+                if seen[id.index()] {
                     continue;
                 }
+                seen[id.index()] = true;
                 ordered.push(id);
                 self.push_printable_metadata_children(id, &mut stack);
             }
         }
         let mut function_roots = Vec::new();
-        for (_, function) in self.functions.iter() {
+        let mut refs = Vec::new();
+        let mut attachments = Vec::new();
+        for id in self.ordered_functions() {
+            let function = &self.functions[id];
             for attachment in function.metadata() {
+                live_stack.push(attachment.node);
                 if self.is_printable_metadata(attachment.node) {
                     function_roots.push(attachment.node);
                 }
             }
+            for operand in [
+                function.personality(),
+                function.prefix(),
+                function.prologue(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let OperandKind::Metadata(id) = operand.kind() {
+                    live_stack.push(id);
+                }
+            }
             for (_, inst) in function.insts.iter() {
+                for attachment in inst.metadata() {
+                    live_stack.push(attachment.node);
+                }
                 for record in inst.debug_records() {
-                    let mut refs = Vec::new();
+                    refs.clear();
                     record.push_metadata_refs(&mut refs);
-                    for id in refs {
+                    live_stack.extend(refs.iter().copied());
+                    for &id in &refs {
                         if self.is_printable_metadata(id) {
                             function_roots.push(id);
                         }
                     }
                 }
-                for attachment in inst.metadata() {
+                let call_data = match &inst.kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::Invoke { data, .. }
+                    | InstKind::CallBr { data, .. } => Some(data),
+                    _ => None,
+                };
+                let intrinsic = call_data.is_some_and(|data| {
+                    matches!(
+                        data.callee.kind(),
+                        OperandKind::Function(callee)
+                            if self.name(self.functions[callee].name).starts_with("llvm.")
+                    )
+                });
+                // LLVM numbers intrinsic metadata operands before attachments.
+                if intrinsic && let Some(data) = call_data {
+                    for arg in &data.args {
+                        if let OperandKind::Metadata(id) = arg.kind() {
+                            live_stack.push(id);
+                            if matches!(self.metadata(id), Metadata::Node { .. }) {
+                                function_roots.push(id);
+                            }
+                        }
+                    }
+                }
+                attachments.clear();
+                attachments.extend(inst.metadata().iter());
+                attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
+                for attachment in &attachments {
+                    live_stack.push(attachment.node);
                     if self.is_printable_metadata(attachment.node) {
                         function_roots.push(attachment.node);
                     }
                 }
-                let data = match &inst.kind {
-                    InstKind::Call { data, .. }
-                    | InstKind::Invoke { data, .. }
-                    | InstKind::CallBr { data, .. } => data,
-                    _ => continue,
+                let Some(data) = call_data else {
+                    continue;
                 };
-                for arg in &data.args {
-                    if let OperandKind::Metadata(id) = arg.kind()
-                        && matches!(self.metadata(id), Metadata::Node { .. })
-                    {
-                        function_roots.push(id);
+                if !intrinsic {
+                    for arg in &data.args {
+                        if let OperandKind::Metadata(id) = arg.kind() {
+                            live_stack.push(id);
+                            if matches!(self.metadata(id), Metadata::Node { .. }) {
+                                function_roots.push(id);
+                            }
+                        }
                     }
                 }
                 for bundle in &data.operand_bundles {
                     for input in &bundle.inputs {
-                        if let OperandKind::Metadata(id) = input.kind()
-                            && matches!(self.metadata(id), Metadata::Node { .. })
-                        {
-                            function_roots.push(id);
+                        if let OperandKind::Metadata(id) = input.kind() {
+                            live_stack.push(id);
+                            if matches!(self.metadata(id), Metadata::Node { .. }) {
+                                function_roots.push(id);
+                            }
                         }
                     }
                 }
             }
         }
+        let live = self.live_metadata_from_stack(live_stack);
         stack.extend(function_roots.into_iter().rev());
         while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
+            if seen[id.index()] {
                 continue;
             }
+            seen[id.index()] = true;
             ordered.push(id);
             self.push_printable_metadata_children(id, &mut stack);
         }
         for id in &self.metadata_nodes {
-            if live.contains(id)
-                && seen.insert(*id)
-                && (self.is_printable_metadata(*id)
-                    || matches!(
-                        self.metadata(*id),
-                        Metadata::String(_) | Metadata::Value { .. }
-                    ))
+            if !live.contains(id) || seen[id.index()] {
+                continue;
+            }
+            seen[id.index()] = true;
+            if self.is_printable_metadata(*id)
+                || matches!(
+                    self.metadata(*id),
+                    Metadata::String(_) | Metadata::Value { .. }
+                )
             {
                 ordered.push(*id);
             }
@@ -1946,13 +2469,14 @@ impl Module {
             }
         }
         while let Some(id) = inline.pop() {
-            if !seen.insert(id) {
+            if seen[id.index()] {
                 continue;
             }
+            seen[id.index()] = true;
             ordered.push(id);
             self.push_printable_metadata_children(id, &mut inline);
         }
-        ordered
+        (ordered, live)
     }
 
     /// Adds named metadata, rejecting a duplicate name.
@@ -1968,8 +2492,8 @@ impl Module {
         true
     }
 
-    /// Returns the `"Debug Info Version"` module flag, if present.
-    pub fn debug_info_version(&self) -> Option<u128> {
+    /// Returns the integer value of a `llvm.module.flags` entry.
+    fn module_flag_value(&self, key: &[u8]) -> Option<u128> {
         for (name, roots) in &self.named_metadata {
             if self.name(*name) != "llvm.module.flags" {
                 continue;
@@ -1981,14 +2505,14 @@ impl Module {
                 if operands.len() < 3 {
                     continue;
                 }
-                let key = match operands[1] {
+                let key_id = match operands[1] {
                     MetadataOperand::Inline(key) | MetadataOperand::Node(key) => key,
                     MetadataOperand::Null => continue,
                 };
-                let Metadata::String(key) = self.metadata(key) else {
+                let Metadata::String(flag_key) = self.metadata(key_id) else {
                     continue;
                 };
-                if key.as_ref() != b"Debug Info Version" {
+                if flag_key.as_ref() != key {
                     continue;
                 }
                 let value = match operands[2] {
@@ -2003,6 +2527,47 @@ impl Module {
             }
         }
         None
+    }
+
+    /// Returns the `"Debug Info Version"` module flag, if present.
+    pub fn debug_info_version(&self) -> Option<u128> {
+        self.module_flag_value(b"Debug Info Version")
+    }
+
+    fn semantic_interposition(&self) -> bool {
+        self.module_flag_value(b"SemanticInterposition") == Some(1)
+    }
+
+    fn function_has_attribute(&self, function: &Function, name: &str) -> bool {
+        if function.attrs.iter().any(|attr| attr.0.trim() == name) {
+            return true;
+        }
+        let group_has = |group: u32| {
+            self.attr_group_text(group).is_some_and(|text| {
+                text.split_whitespace()
+                    .any(|token| token.trim_matches(|ch| matches!(ch, '{' | '}' | ',')) == name)
+            })
+        };
+        function.attr_group().is_some_and(group_has)
+            || function.attrs.iter().any(|attr| {
+                attr.0
+                    .trim()
+                    .strip_prefix('#')
+                    .and_then(|id| id.parse().ok())
+                    .is_some_and(group_has)
+            })
+    }
+
+    fn function_is_dso_local(&self, function: &Function) -> bool {
+        function.dso_local
+            || matches!(function.linkage, Linkage::Private | Linkage::Internal)
+            || (function.visibility.implies_dso_local() && function.linkage != Linkage::ExternWeak)
+    }
+
+    fn function_is_interposable(&self, function: &Function, semantic_interposition: bool) -> bool {
+        (!function.is_declaration && self.function_has_attribute(function, "noipa"))
+            || function.linkage.is_interposable()
+            || (!self.function_is_dso_local(function) && semantic_interposition)
     }
 
     /// Inserts the external-linkage GUID that newer `cfi.functions` entries
@@ -2091,7 +2656,12 @@ impl Module {
                 return true;
             }
         }
+        let live = self.live_metadata_bitset_all();
+        let semantic_interposition = self.semantic_interposition();
         for (id, metadata) in self.metadata.iter() {
+            if !live[id.index()] {
+                continue;
+            }
             if let Metadata::Debug(node) = metadata {
                 if matches!(node.kind, crate::debug::DebugKind::CompileUnit { .. })
                     && !debug_cu_roots.contains(&id)
@@ -2149,17 +2719,7 @@ impl Module {
         let is_type = |id: MetadataId| {
             matches!(
                 self.metadata(id),
-                Metadata::Debug(node)
-                    if matches!(
-                        node.kind,
-                        crate::debug::DebugKind::BasicType { .. }
-                            | crate::debug::DebugKind::StringType { .. }
-                            | crate::debug::DebugKind::SubroutineType { .. }
-                            | crate::debug::DebugKind::DerivedType { .. }
-                            | crate::debug::DebugKind::CompositeType { .. }
-                            | crate::debug::DebugKind::FixedPointType { .. }
-                            | crate::debug::DebugKind::SubrangeType { .. }
-                    )
+                Metadata::Debug(node) if node.kind.is_type()
             )
         };
         let is_subrange_bound = |id: MetadataId| {
@@ -2217,7 +2777,12 @@ impl Module {
             _ => 0,
         };
         let scope_subprogram = |mut id: MetadataId| -> Option<MetadataId> {
+            let mut seen = Vec::new();
             loop {
+                if seen.contains(&id) {
+                    return None;
+                }
+                seen.push(id);
                 match self.metadata(id) {
                     Metadata::Debug(node) => match &node.kind {
                         crate::debug::DebugKind::Subprogram { .. } => return Some(id),
@@ -2231,6 +2796,33 @@ impl Module {
                 }
             }
         };
+        let mut location_seen: Vec<MetadataId> = Vec::new();
+        let location_in_function =
+            |id: MetadataId, function_sp: MetadataId, seen: &mut Vec<MetadataId>| -> bool {
+                let mut current = Some(id);
+                seen.clear();
+                while let Some(id) = current {
+                    if seen.contains(&id) {
+                        return false;
+                    }
+                    seen.push(id);
+                    match self.metadata(id) {
+                        Metadata::Debug(node) => match &node.kind {
+                            crate::debug::DebugKind::Location {
+                                scope, inlined_at, ..
+                            } => {
+                                if scope.and_then(scope_subprogram) == Some(function_sp) {
+                                    return true;
+                                }
+                                current = *inlined_at;
+                            }
+                            _ => return false,
+                        },
+                        _ => return false,
+                    }
+                }
+                false
+            };
         for root in &debug_cu_roots {
             if !matches!(
                 self.metadata(*root),
@@ -2240,6 +2832,8 @@ impl Module {
                 return true;
             }
         }
+        let mut attach_stack: Vec<MetadataId> = Vec::new();
+        let mut attach_visited: FastHashSet<MetadataId> = FastHashSet::default();
         for (_, function) in self.functions.iter() {
             let function_sp = function
                 .metadata()
@@ -2281,13 +2875,23 @@ impl Module {
                                     attrs.iter().any(|attr| attr.0.contains("swiftasync"))
                                 })
                         }
+                        Some(Metadata::Value { value, .. }) => matches!(
+                            self.constant(*value).kind,
+                            ConstKind::Undef | ConstKind::Poison
+                        ),
                         _ => false,
                     };
                     if !valid {
                         return true;
                     }
                 }
-                if let crate::inst::InstKind::Call { data, .. } = &inst.kind
+                let call_data = match &inst.kind {
+                    crate::inst::InstKind::Call { data, .. }
+                    | crate::inst::InstKind::Invoke { data, .. }
+                    | crate::inst::InstKind::CallBr { data, .. } => Some(data),
+                    _ => None,
+                };
+                if let Some(data) = call_data
                     && !inst
                         .metadata()
                         .iter()
@@ -2296,10 +2900,7 @@ impl Module {
                 {
                     let callee = &self.functions[callee];
                     if !callee.is_declaration
-                        && !matches!(
-                            callee.linkage,
-                            crate::linkage::Linkage::Weak | crate::linkage::Linkage::WeakOdr
-                        )
+                        && !self.function_is_interposable(callee, semantic_interposition)
                         && callee.metadata().iter().any(|attachment| {
                             attachment.kind == "dbg"
                                 && matches!(
@@ -2335,17 +2936,18 @@ impl Module {
                     {
                         return true;
                     }
-                    let mut stack = vec![attachment.node];
-                    let mut visited = FastHashSet::default();
-                    while let Some(id) = stack.pop() {
-                        if !visited.insert(id) {
+                    attach_stack.clear();
+                    attach_stack.push(attachment.node);
+                    attach_visited.clear();
+                    while let Some(id) = attach_stack.pop() {
+                        if !attach_visited.insert(id) {
                             continue;
                         }
                         match self.metadata(id) {
                             Metadata::Debug(node) => {
-                                if let crate::debug::DebugKind::Location { scope, .. } = &node.kind
+                                if let crate::debug::DebugKind::Location { .. } = &node.kind
                                     && attachment.kind == "dbg"
-                                    && scope.and_then(scope_subprogram) != Some(function_sp)
+                                    && !location_in_function(id, function_sp, &mut location_seen)
                                 {
                                     return true;
                                 }
@@ -2354,7 +2956,7 @@ impl Module {
                                 for operand in operands {
                                     match operand {
                                         MetadataOperand::Inline(child)
-                                        | MetadataOperand::Node(child) => stack.push(*child),
+                                        | MetadataOperand::Node(child) => attach_stack.push(*child),
                                         MetadataOperand::Null => {}
                                     }
                                 }
@@ -2365,7 +2967,10 @@ impl Module {
                 }
             }
         }
-        for (_, metadata) in self.metadata.iter() {
+        for (id, metadata) in self.metadata.iter() {
+            if !live[id.index()] {
+                continue;
+            }
             let Metadata::Debug(node) = metadata else {
                 continue;
             };
@@ -2379,7 +2984,8 @@ impl Module {
             }
             if line_of(&node.kind) != 0
                 && file_of(&node.kind).is_none()
-                && !matches!(node.kind, crate::debug::DebugKind::ImportedEntity { .. })
+                && (node.kind.is_type()
+                    || matches!(node.kind, crate::debug::DebugKind::Subprogram { .. }))
             {
                 return true;
             }
@@ -2417,38 +3023,15 @@ impl Module {
                         }
                     }
                 }
-                crate::debug::DebugKind::LocalVariable { scope, arg, .. } if *arg > 0 => {
-                    let Some(sp) = scope.and_then(scope_subprogram) else {
-                        return true;
-                    };
-                    if let Some((_, function)) = self.functions.iter().find(|(_, function)| {
-                        function
-                            .metadata()
-                            .iter()
-                            .any(|attachment| attachment.kind == "dbg" && attachment.node == sp)
-                    }) && *arg as usize > function.param_count()
-                    {
-                        return true;
-                    }
-                }
-                crate::debug::DebugKind::GlobalVariable { scope, .. } => {
-                    if scope.is_none() {
-                        return true;
-                    }
-                }
-                crate::debug::DebugKind::GlobalVariableExpression {
-                    expression: Some(expression),
-                    ..
+                crate::debug::DebugKind::GlobalVariable {
+                    ty, is_definition, ..
                 } => {
-                    if matches!(
-                        self.metadata(*expression),
-                        Metadata::Debug(node)
-                            if matches!(
-                                &node.kind,
-                                crate::debug::DebugKind::Expression { elements }
-                                    if elements.contains(&0x1000)
-                            )
-                    ) {
+                    if *is_definition && ty.is_none() {
+                        return true;
+                    }
+                    if let Some(ty) = ty
+                        && !is_type(*ty)
+                    {
                         return true;
                     }
                 }
@@ -2503,7 +3086,16 @@ impl Module {
                             return true;
                         }
                         for id in metadata_list(retained_types) {
-                            if !is_type(id) {
+                            let is_retained_subprogram = matches!(
+                                self.metadata(id),
+                                Metadata::Debug(node)
+                                    if matches!(
+                                        node.kind,
+                                        crate::debug::DebugKind::Subprogram { sp_flags, .. }
+                                            if sp_flags & (1 << 3) == 0
+                                    )
+                            );
+                            if !is_type(id) && !is_retained_subprogram {
                                 return true;
                             }
                         }
@@ -2532,6 +3124,7 @@ impl Module {
                     unit,
                     sp_flags,
                     declaration,
+                    containing_type,
                     thrown_types,
                     ..
                 } => {
@@ -2543,6 +3136,9 @@ impl Module {
                         return true;
                     }
                     if !definition && declaration.is_some() {
+                        return true;
+                    }
+                    if containing_type.is_some_and(|id| !is_type(id)) {
                         return true;
                     }
                     let Some(ty) = *ty else {
@@ -2673,36 +3269,9 @@ impl Module {
             let Metadata::Debug(node) = metadata else {
                 continue;
             };
-            let crate::debug::DebugKind::CompileUnit {
-                globals, imports, ..
-            } = &node.kind
-            else {
+            let crate::debug::DebugKind::CompileUnit { imports, .. } = &node.kind else {
                 continue;
             };
-            if let Some(globals) = *globals {
-                for id in metadata_list(globals) {
-                    let Metadata::Debug(node) = self.metadata(id) else {
-                        continue;
-                    };
-                    let crate::debug::DebugKind::GlobalVariableExpression {
-                        variable: Some(variable),
-                        ..
-                    } = node.kind
-                    else {
-                        continue;
-                    };
-                    if matches!(
-                        self.metadata(variable),
-                        Metadata::Debug(node)
-                            if matches!(
-                                node.kind,
-                                crate::debug::DebugKind::GlobalVariable { is_local: true, .. }
-                            )
-                    ) {
-                        return true;
-                    }
-                }
-            }
             if let Some(imports) = *imports {
                 for id in metadata_list(imports) {
                     let Metadata::Debug(node) = self.metadata(id) else {
@@ -2756,10 +3325,88 @@ impl Module {
         }
     }
 
+    fn is_debug_location(&self, id: MetadataId) -> bool {
+        matches!(
+            self.metadata(id),
+            Metadata::Debug(node)
+                if matches!(node.kind, crate::debug::DebugKind::Location { .. })
+        )
+    }
+
+    /// Removes debug locations from one loop-metadata graph.
+    ///
+    /// Returns false when no optimization hint remains and the attachment
+    /// should be dropped, matching `stripDebugLocFromLoopID`.
+    fn strip_loop_debug_locations(
+        &mut self,
+        id: MetadataId,
+        visited: &mut FastHashSet<MetadataId>,
+    ) -> bool {
+        if !visited.insert(id) {
+            return true;
+        }
+        let (distinct, operands) = match self.metadata(id) {
+            Metadata::Node { distinct, operands } => (*distinct, operands.clone()),
+            _ => return false,
+        };
+        let mut kept = Vec::with_capacity(operands.len());
+        let mut has_hint = false;
+        for (index, operand) in operands.iter().enumerate() {
+            let child = match operand {
+                MetadataOperand::Null => {
+                    kept.push(MetadataOperand::Null);
+                    continue;
+                }
+                MetadataOperand::Inline(child) | MetadataOperand::Node(child) => *child,
+            };
+            if index == 0 && child == id {
+                kept.push(operand.clone());
+                continue;
+            }
+            if self.is_debug_location(child) {
+                continue;
+            }
+            if matches!(self.metadata(child), Metadata::Node { .. }) {
+                if self.strip_loop_debug_locations(child, visited) {
+                    kept.push(operand.clone());
+                    has_hint = true;
+                }
+            } else {
+                kept.push(operand.clone());
+                has_hint = true;
+            }
+        }
+        if !has_hint {
+            return false;
+        }
+        *self.metadata.get_mut(id) = Metadata::Node {
+            distinct,
+            operands: kept,
+        };
+        true
+    }
+
+    fn strip_all_loop_debug_locations(&mut self) -> FastHashSet<MetadataId> {
+        let roots: Vec<MetadataId> = self
+            .functions
+            .values()
+            .flat_map(|function| function.insts.values())
+            .flat_map(|inst| inst.metadata())
+            .filter(|attachment| attachment.kind == "llvm.loop")
+            .map(|attachment| attachment.node)
+            .collect();
+        let mut removed = FastHashSet::default();
+        for root in roots {
+            let mut visited = FastHashSet::default();
+            if !self.strip_loop_debug_locations(root, &mut visited) {
+                removed.insert(root);
+            }
+        }
+        removed
+    }
+
     pub fn drop_invalid_debug_info(&mut self, missing_version_is_invalid: bool) {
-        if self.debug_info_version() == Some(3)
-            && (missing_version_is_invalid || !self.debug_info_has_issues())
-        {
+        if self.debug_info_version() == Some(3) && !self.debug_info_has_issues() {
             return;
         }
         let debug_cu = self
@@ -2782,8 +3429,11 @@ impl Module {
             .collect();
         self.named_metadata
             .retain(|(name, _)| !dbg_names.contains(name));
+        let removed_loops = self.strip_all_loop_debug_locations();
         let keep = |attachment: &&MetadataAttachment| {
-            attachment.kind != "dbg" && attachment.kind != "DIAssignID"
+            attachment.kind != "dbg"
+                && attachment.kind != "DIAssignID"
+                && !(attachment.kind == "llvm.loop" && removed_loops.contains(&attachment.node))
         };
         for global in self.globals.values_mut() {
             let attachments = global.metadata().iter().filter(keep).cloned().collect();
@@ -2801,9 +3451,7 @@ impl Module {
         let debug_ids: FastHashSet<MetadataId> = self
             .metadata
             .iter()
-            .filter(|(_, metadata)| {
-                matches!(metadata, Metadata::Debug(_) | Metadata::LocalValue { .. })
-            })
+            .filter(|(_, metadata)| matches!(metadata, Metadata::Debug(_)))
             .map(|(id, _)| id)
             .collect();
         let mut debug_owned = FastHashSet::default();
@@ -2822,11 +3470,7 @@ impl Module {
                         }
                     }
                 }
-                Metadata::Debug(node) => {
-                    let mut refs = Vec::new();
-                    node.push_metadata_refs(&mut refs);
-                    stack.extend(refs);
-                }
+                Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -2858,6 +3502,18 @@ impl Module {
                     })
                     .map(|attachment| attachment.node),
             );
+            for operand in [
+                function.personality(),
+                function.prefix(),
+                function.prologue(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let OperandKind::Metadata(id) = operand.kind() {
+                    protected_stack.push(id);
+                }
+            }
             for inst in function.insts.values() {
                 protected_stack.extend(
                     inst.metadata()
@@ -2867,6 +3523,24 @@ impl Module {
                         })
                         .map(|attachment| attachment.node),
                 );
+                let data = match &inst.kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::Invoke { data, .. }
+                    | InstKind::CallBr { data, .. } => data,
+                    _ => continue,
+                };
+                for arg in &data.args {
+                    if let OperandKind::Metadata(id) = arg.kind() {
+                        protected_stack.push(id);
+                    }
+                }
+                for bundle in &data.operand_bundles {
+                    for input in &bundle.inputs {
+                        if let OperandKind::Metadata(id) = input.kind() {
+                            protected_stack.push(id);
+                        }
+                    }
+                }
             }
         }
         while let Some(id) = protected_stack.pop() {
@@ -2874,7 +3548,10 @@ impl Module {
                 continue;
             }
             match self.metadata(id) {
-                Metadata::Debug(_) => continue,
+                Metadata::Debug(node) => {
+                    protected.insert(id);
+                    node.push_metadata_refs(&mut protected_stack);
+                }
                 Metadata::Node { operands, .. } => {
                     protected.insert(id);
                     for operand in operands {
@@ -2973,7 +3650,7 @@ impl Module {
             let Some(name) = self.types.name(id) else {
                 continue;
             };
-            if !name.starts_with("__unnamed_type_") {
+            if !name.starts_with(crate::ty::UNNAMED_TYPE_PREFIX) {
                 continue;
             }
             self.types.rename_named(id, &next.to_string());
@@ -2986,7 +3663,7 @@ impl Module {
             let Some(name) = self.types.name(id) else {
                 continue;
             };
-            if !name.starts_with("__unnamed_type_") {
+            if !name.starts_with(crate::ty::UNNAMED_TYPE_PREFIX) {
                 continue;
             }
             self.types.rename_named(id, &next.to_string());
@@ -3008,7 +3685,7 @@ impl Module {
     }
 
     /// Resolves a name into a shared allocation reused across lookups.
-    pub fn name_shared(&self, symbol: Symbol) -> Rc<str> {
+    pub fn name_shared(&self, symbol: Symbol) -> Arc<str> {
         self.interner.resolve_shared(symbol)
     }
 
@@ -3846,11 +4523,18 @@ impl Module {
             .collect();
         for phi in phis {
             if let InstKind::Phi { incoming, .. } = &mut self.functions[fid].insts[phi].kind {
-                for (_, pred) in incoming {
-                    if *pred == old {
-                        *pred = new;
+                let mut rewritten = Vec::with_capacity(incoming.len());
+                for (value, pred) in incoming.drain(..) {
+                    let pred = if pred == old { new } else { pred };
+                    // The edge block carries every edge from `old` to `target`,
+                    // so rewritten entries collapse to one. Unsplit predecessors
+                    // keep one entry per edge, matching LLVM's BitcodeReader.
+                    if pred == new && rewritten.iter().any(|(_, seen)| *seen == new) {
+                        continue;
                     }
+                    rewritten.push((value, pred));
                 }
+                *incoming = rewritten;
             }
         }
     }
@@ -6265,13 +6949,60 @@ mod tests {
         assert_eq!(half_bits(-2.0), 0xc000);
         assert_eq!(half_bits(0.0), 0);
     }
+    #[test]
+    fn debug_uniquify_reprocesses_parents_after_child_merge() {
+        let mut module = Module::new();
+        let expression = |module: &mut Module| {
+            module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: crate::debug::DebugKind::Expression {
+                    elements: Vec::new(),
+                },
+            })))
+        };
+        let first_expression = expression(&mut module);
+        let second_expression = expression(&mut module);
+        let location = |module: &mut Module, scope| {
+            module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: crate::debug::DebugKind::Location {
+                    line: 1,
+                    column: 1,
+                    scope: Some(scope),
+                    inlined_at: None,
+                    implicit_code: false,
+                    atom_group: 0,
+                    atom_rank: 0,
+                },
+            })))
+        };
+        let first_location = location(&mut module, first_expression);
+        let second_location = location(&mut module, second_expression);
+        let root = module.add_metadata(Metadata::Node {
+            distinct: false,
+            operands: vec![
+                MetadataOperand::Node(first_location),
+                MetadataOperand::Node(second_location),
+            ],
+        });
+        let name = module.intern("n");
+        module.named_metadata.push((name, vec![root]));
+        module.uniquify_metadata();
+        let Metadata::Node { operands, .. } = module.metadata(root) else {
+            panic!("root metadata changed kind");
+        };
+        assert_eq!(
+            operands[0], operands[1],
+            "parents must share after child merge"
+        );
+    }
 }
 
-fn resolved_metadata_id(
-    canonical: &FastHashMap<MetadataId, MetadataId>,
+fn resolved_metadata_id<M: MetadataLookup + ?Sized>(
+    canonical: &M,
     mut id: MetadataId,
 ) -> MetadataId {
-    while let Some(&next) = canonical.get(&id) {
+    while let Some(next) = canonical.lookup(id) {
         if next == id {
             break;
         }
@@ -6280,7 +7011,7 @@ fn resolved_metadata_id(
     id
 }
 
-fn remap_operand_metadata(operand: &mut Operand, canonical: &FastHashMap<MetadataId, MetadataId>) {
+fn remap_operand_metadata<M: MetadataLookup + ?Sized>(operand: &mut Operand, canonical: &M) {
     if let OperandKind::Metadata(id) = operand.kind() {
         operand.set_kind(OperandKind::Metadata(resolved_metadata_id(canonical, id)));
     }

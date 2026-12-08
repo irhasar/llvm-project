@@ -1,7 +1,6 @@
 //! LLVM bitcode reader for the Track B IR subset.
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use llvm_rust_ir::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
@@ -631,7 +630,7 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     reader.upgrade_cu_variables();
     reader.resolve_legacy_type_refs();
     reader.upgrade_cu_locals();
-    reader.module.drop_invalid_debug_info(false);
+    reader.module.drop_invalid_debug_info(true);
     reader.module.drop_invalid_debug_records();
     reader.module.assign_numeric_type_names();
     reader.module.renumber_unnamed_locals();
@@ -727,7 +726,7 @@ struct PendingTypeInfo {
 struct Reader {
     module: Module,
     strtab: Vec<u8>,
-    sections: Vec<Rc<str>>,
+    sections: Vec<Arc<str>>,
     gc_names: Vec<String>,
     module_version: u64,
     old_pointer_elements: HashMap<usize, TypeId>,
@@ -859,7 +858,7 @@ impl Reader {
                 MODULE_SECTIONNAME => {
                     let name = bytes_to_utf8(&record.operands)
                         .ok_or_else(|| Error::bitcode("section name is not valid UTF-8"))?;
-                    self.sections.push(Rc::from(name));
+                    self.sections.push(Arc::from(name));
                 }
                 MODULE_GCNAME => {
                     let name = bytes_to_utf8(&record.operands)
@@ -1897,7 +1896,7 @@ impl Reader {
                     // non-opaque structs; `assign_numeric_type_names` assigns
                     // the final `%N` spelling.
                     let name = pending_name.take().unwrap_or_else(|| {
-                        let name = format!("__unnamed_type_{unnamed_struct}");
+                        let name = format!("{}{unnamed_struct}", llvm_rust_ir::UNNAMED_TYPE_PREFIX);
                         unnamed_struct += 1;
                         name
                     });
@@ -1925,7 +1924,7 @@ impl Reader {
                         .map(|value| *value as u32)
                         .collect();
                     let id = self.module.types.intern(Type::Target {
-                        name: std::rc::Rc::from(name.as_str()),
+                        name: Arc::from(name.as_str()),
                         types,
                         ints,
                     });
@@ -1933,7 +1932,7 @@ impl Reader {
                 }
                 TYPE_STRUCT_NAMED => {
                     let name = pending_name.take().unwrap_or_else(|| {
-                        let name = format!("__unnamed_type_{unnamed_struct}");
+                        let name = format!("{}{unnamed_struct}", llvm_rust_ir::UNNAMED_TYPE_PREFIX);
                         unnamed_struct += 1;
                         name
                     });
@@ -3097,7 +3096,7 @@ impl Reader {
         let align = decode_align(record.operands.get(4).copied().unwrap_or(0));
         let section = self
             .section_at(record.operands.get(5).copied().unwrap_or(0))
-            .map(|section| Rc::from(canonicalize_section_name(&section).as_ref()));
+            .map(|section| Arc::from(canonicalize_section_name(&section).as_ref()));
         let visibility = decode_visibility(record.operands.get(6).copied().unwrap_or(0));
         let tls_model = ThreadLocal::from_bitcode(record.operands.get(7).copied().unwrap_or(0));
         let unnamed_code = record.operands.get(8).copied().unwrap_or(0);
@@ -3163,7 +3162,7 @@ impl Reader {
         let align = decode_align(record.operands.get(6).copied().unwrap_or(0));
         let section = self
             .section_at(record.operands.get(7).copied().unwrap_or(0))
-            .map(|section| Rc::from(canonicalize_section_name(&section).as_ref()));
+            .map(|section| Arc::from(canonicalize_section_name(&section).as_ref()));
         let visibility = decode_visibility(record.operands.get(8).copied().unwrap_or(0));
         let dll_storage =
             DllStorageClass::from_bitcode(record.operands.get(12).copied().unwrap_or(0));
@@ -3736,7 +3735,7 @@ impl Reader {
                         }
                     });
                     if let Some(section) = implicit_section {
-                        function.set_section(Some(Rc::from(section.as_str())));
+                        function.set_section(Some(Arc::from(section.as_str())));
                     }
                     let attrs = Arc::new(attrs);
                     function.attrs = attrs.clone();
@@ -3902,14 +3901,11 @@ impl Reader {
         Ok(Some(self.module.add_metadata_value(ty, value)))
     }
 
-    fn debug_signed_metadata(&mut self, encoded: u64) -> Result<Option<MetadataId>> {
-        if encoded == 0 {
-            return Ok(None);
-        }
+    fn debug_legacy_signed_metadata(&mut self, encoded: u64) -> Result<MetadataId> {
         let ty = self.module.types.int(64);
-        let value = decode_signed(encoded) as i128 as u128;
+        let value = decode_legacy_signed(encoded) as i128 as u128;
         let value = self.module.const_int(ty, value);
-        Ok(Some(self.module.add_metadata_value(ty, value)))
+        Ok(self.module.add_metadata_value(ty, value))
     }
 
     fn debug_u32(value: u64) -> u32 {
@@ -4388,11 +4384,16 @@ impl Reader {
             return Err(Error::bitcode("invalid DIEnumerator record"));
         }
         let mut limbs = [0u64; 3];
+        let decode = if is_big_int {
+            decode_signed
+        } else {
+            decode_legacy_signed
+        };
         for (index, word) in record.operands[value_index..value_index + word_count]
             .iter()
             .enumerate()
         {
-            limbs[index] = decode_signed(*word) as u64;
+            limbs[index] = decode(*word) as u64;
         }
         let (value, value_high) = debug::mask_wide(
             u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
@@ -4540,7 +4541,7 @@ impl Reader {
             } else {
                 self.debug_metadata_opt(record.operands[1])?
             };
-            let lower_bound = self.debug_signed_metadata(record.operands[2])?;
+            let lower_bound = Some(self.debug_legacy_signed_metadata(record.operands[2])?);
             (count, lower_bound, None, None)
         } else {
             if record.operands.len() < 5 {
@@ -5336,7 +5337,7 @@ impl Reader {
                         .iter()
                         .map(|byte| *byte as u8)
                         .collect::<Vec<_>>();
-                    self.push_metadata(Metadata::String(Rc::from(text)))?;
+                    self.push_metadata(Metadata::String(Arc::from(text)))?;
                 }
                 METADATA_STRINGS => self.read_metadata_strings(record)?,
                 METADATA_KIND => {
@@ -5781,7 +5782,7 @@ impl Reader {
             if end > chars.len() {
                 return Err(Error::bitcode("truncated metadata string"));
             }
-            self.push_metadata(Metadata::String(Rc::from(chars[position..end].to_vec())))?;
+            self.push_metadata(Metadata::String(Arc::from(chars[position..end].to_vec())))?;
             position = end;
         }
         Ok(())
@@ -6083,6 +6084,9 @@ impl Reader {
                 }
             }
         }
+        if moved_by_sp.is_empty() {
+            return;
+        }
         for (sp, moved) in moved_by_sp {
             let mut operands = match self.module.metadata(sp) {
                 Metadata::Debug(debug) => match &debug.kind {
@@ -6304,8 +6308,8 @@ impl Reader {
                 }
             }
         }
-        self.module.uniquify_metadata();
-        self.module.metadata_nodes = self.module.ordered_metadata();
+        // Bitcode writers emit non-distinct metadata nodes already uniqued.
+        // Trusting that invariant avoids a full uniquing pass on every read.
         Ok(())
     }
 
@@ -7278,14 +7282,14 @@ impl Reader {
             .map_err(|_| Error::bitcode("bitcode name is not valid UTF-8"))
     }
 
-    fn section_at(&self, index: u64) -> Option<Rc<str>> {
+    fn section_at(&self, index: u64) -> Option<Arc<str>> {
         if index == 0 {
             return None;
         }
         self.sections.get((index - 1) as usize).cloned()
     }
 
-    fn partition_at(&self, offset: u64, size: u64) -> Result<Option<Rc<str>>> {
+    fn partition_at(&self, offset: u64, size: u64) -> Result<Option<Arc<str>>> {
         if offset == 0 && size == 0 {
             return Ok(None);
         }
@@ -7304,7 +7308,7 @@ impl Reader {
         if start == end {
             return Ok(None);
         }
-        Ok(Some(Rc::from(
+        Ok(Some(Arc::from(
             decode_name_bytes(&self.strtab[start..end]).as_str(),
         )))
     }
@@ -7682,28 +7686,38 @@ impl Reader {
     }
 
     fn read_vst(&mut self, block: &Block, state: &mut FuncState) -> Result<()> {
+        let mut entries = Vec::new();
+        for record in block.records() {
+            if record.code != VST_ENTRY {
+                continue;
+            }
+            let value = record.operands.first().copied().unwrap_or(0) as u32;
+            if value < state.base {
+                continue;
+            }
+            let symbol = if record.operands.len() <= 1 {
+                None
+            } else {
+                Some(self.intern_value_name(&record.operands[1..])?)
+            };
+            entries.push((value, symbol));
+        }
+        // A dropped instruction can leave two value numbers pointing at the
+        // same local. The lower number is the surviving instruction, so apply
+        // names in ascending order and let it win.
+        entries.sort_by_key(|(value, _)| *value);
+        for (value, symbol) in entries {
+            let index = (value - state.base) as usize;
+            if let Some(LocalRef::Local(local)) = state.locals.get(index).copied() {
+                let function = &mut self.module.functions[state.id];
+                if function.local_name(local).is_none() || function.local_name_is_slot(local) {
+                    function.set_local_name(local, symbol);
+                    function.set_local_name_is_slot(local, symbol.is_none());
+                }
+            }
+        }
         for record in block.records() {
             match record.code {
-                VST_ENTRY => {
-                    let value = record.operands.first().copied().unwrap_or(0) as u32;
-                    if value >= state.base {
-                        let index = (value - state.base) as usize;
-                        if let Some(LocalRef::Local(local)) = state.locals.get(index).copied() {
-                            let symbol = if record.operands.len() <= 1 {
-                                None
-                            } else {
-                                Some(self.intern_value_name(&record.operands[1..])?)
-                            };
-                            let function = &mut self.module.functions[state.id];
-                            if function.local_name(local).is_none()
-                                || function.local_name_is_slot(local)
-                            {
-                                function.set_local_name(local, symbol);
-                                function.set_local_name_is_slot(local, symbol.is_none());
-                            }
-                        }
-                    }
-                }
                 VST_BBENTRY => {
                     let index = record.operands.first().copied().unwrap_or(0) as usize;
                     if let Some(block) = state.blocks.get(index).copied() {
@@ -7864,7 +7878,8 @@ impl Reader {
         inst_id: u32,
         state: &mut FuncState,
     ) -> Result<(Option<Operand>, usize)> {
-        let (operand, next) = self.decode_value(record, index, inst_id, state)?;
+        let token = self.module.types.intern(Type::Token);
+        let (operand, next) = self.decode_value_as(record, index, inst_id, state, token)?;
         let is_none = match operand.kind() {
             OperandKind::Const(id) => {
                 let constant = self.module.constant(id);
@@ -7901,6 +7916,13 @@ impl Reader {
         params
             .get(index)
             .is_some_and(|param| matches!(self.module.types.get(*param), Type::Metadata))
+    }
+
+    fn fixed_param_type(&self, fn_ty: TypeId, index: usize) -> Option<TypeId> {
+        let Type::Function { params, .. } = self.module.types.get(fn_ty) else {
+            return None;
+        };
+        params.get(index).copied()
     }
 
     fn decode_metadata_value(
@@ -8430,7 +8452,7 @@ impl Reader {
         match record.code {
             FUNC_INST_BINOP => {
                 let (lhs, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let (rhs, next) = self.decode_value(record, index, inst_id, state)?;
+                let (rhs, next) = self.decode_value_as(record, index, inst_id, state, lhs.ty)?;
                 index = next;
                 let opcode = record.operands[index] as u32;
                 index += 1;
@@ -8478,7 +8500,7 @@ impl Reader {
             }
             FUNC_INST_CMP2 => {
                 let (lhs, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let (rhs, next) = self.decode_value(record, index, inst_id, state)?;
+                let (rhs, next) = self.decode_value_as(record, index, inst_id, state, lhs.ty)?;
                 index = next;
                 let predicate = record.operands[index] as u32;
                 index += 1;
@@ -9280,7 +9302,10 @@ impl Reader {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
-                        self.decode_value(record, index, inst_id, state)?
+                        let expected = self
+                            .fixed_param_type(fn_ty, position)
+                            .unwrap_or(INVALID_TYPE);
+                        self.decode_value_as(record, index, inst_id, state, expected)?
                     };
                     args.push(arg);
                     index = next;
@@ -9418,7 +9443,10 @@ impl Reader {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
-                        self.decode_value(record, index, inst_id, state)?
+                        let expected = self
+                            .fixed_param_type(fn_ty, position)
+                            .unwrap_or(INVALID_TYPE);
+                        self.decode_value_as(record, index, inst_id, state, expected)?
                     };
                     args.push(arg);
                     index = next;
@@ -9579,7 +9607,10 @@ impl Reader {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
-                        self.decode_value(record, index, inst_id, state)?
+                        let expected = self
+                            .fixed_param_type(fn_ty, position)
+                            .unwrap_or(INVALID_TYPE);
+                        self.decode_value_as(record, index, inst_id, state, expected)?
                     };
                     args.push(arg);
                     index = next;
@@ -9718,7 +9749,8 @@ impl Reader {
                 if record.operands.len() != 2 {
                     return Err(Error::bitcode("catchret record must have two operands"));
                 }
-                let (catch_pad, _) = self.decode_value(record, 0, inst_id, state)?;
+                let token = self.module.types.token();
+                let (catch_pad, _) = self.decode_value_as(record, 0, inst_id, state, token)?;
                 let successor = self.block_at(state, record.operands[1] as usize)?;
                 Ok((
                     InstKind::CatchRet {
@@ -9734,7 +9766,8 @@ impl Reader {
                         "cleanupret record must have one or two operands",
                     ));
                 }
-                let (cleanup_pad, _) = self.decode_value(record, 0, inst_id, state)?;
+                let token = self.module.types.token();
+                let (cleanup_pad, _) = self.decode_value_as(record, 0, inst_id, state, token)?;
                 let unwind_dest = if record.operands.len() == 2 {
                     Some(self.block_at(state, record.operands[1] as usize)?)
                 } else {
@@ -9808,7 +9841,13 @@ impl Reader {
                     let block = self.block_at(state, record.operands[index] as usize)?;
                     index += 1;
                     let value = (inst_id as i64 - diff) as u32;
-                    let value = self.resolve_value(state, value)?;
+                    let mut value = self.resolve_value(state, value)?;
+                    if value.ty == INVALID_TYPE {
+                        value.ty = ty;
+                        if let OperandKind::Local(id) = value.kind() {
+                            self.module.functions[state.id].set_local_type(id, ty);
+                        }
+                    }
                     incoming.push((value, block));
                 }
                 let fastmath = if (record.operands.len() - 1) % 2 == 1 {
@@ -9820,7 +9859,8 @@ impl Reader {
             }
             FUNC_INST_VSELECT | FUNC_INST_SELECT_OLD => {
                 let (on_true, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let (on_false, next) = self.decode_value(record, index, inst_id, state)?;
+                let (on_false, next) =
+                    self.decode_value_as(record, index, inst_id, state, on_true.ty)?;
                 index = next;
                 let (cond, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
@@ -9866,7 +9906,8 @@ impl Reader {
                 } else {
                     let then_block = self.block_at(state, record.operands[0] as usize)?;
                     let else_block = self.block_at(state, record.operands[1] as usize)?;
-                    let (cond, _) = self.decode_value(record, 2, inst_id, state)?;
+                    let i1 = self.module.types.int(1);
+                    let (cond, _) = self.decode_value_as(record, 2, inst_id, state, i1)?;
                     Ok((
                         InstKind::CondBr {
                             cond,
@@ -9882,7 +9923,8 @@ impl Reader {
             }
             FUNC_INST_SWITCH => {
                 let value_ty = self.type_at(record.operands[0])?;
-                let (value, mut index) = self.decode_value(record, 1, inst_id, state)?;
+                let (value, mut index) =
+                    self.decode_value_as(record, 1, inst_id, state, value_ty)?;
                 let default = self.block_at(state, record.operands[index] as usize)?;
                 index += 1;
                 let mut cases = Vec::new();
@@ -10456,10 +10498,19 @@ fn upgrade_debug_expression(version: u64, elements: &[u64]) -> Result<Vec<u64>> 
 fn decode_signed(value: u64) -> i64 {
     if value & 1 == 0 {
         (value >> 1) as i64
-    } else if value == 1 || value == u64::MAX {
+    } else if value == 1 {
         i64::MIN
     } else {
         -((value >> 1) as i64)
+    }
+}
+
+/// Legacy debug records complement the magnitude instead of rotating the sign.
+fn decode_legacy_signed(value: u64) -> i64 {
+    if value & 1 == 0 {
+        (value >> 1) as i64
+    } else {
+        !(value >> 1) as i64
     }
 }
 
@@ -11293,10 +11344,10 @@ mod tests {
     fn metadata_call_ids_decode_to_one_based_slots() {
         let mut reader = test_reader(Vec::new());
         let first = reader
-            .push_metadata(Metadata::String(Rc::from(&b"a"[..])))
+            .push_metadata(Metadata::String(Arc::from(&b"a"[..])))
             .expect("first metadata");
         let second = reader
-            .push_metadata(Metadata::String(Rc::from(&b"b"[..])))
+            .push_metadata(Metadata::String(Arc::from(&b"b"[..])))
             .expect("second metadata");
 
         let mut operands = crate::bitstream::Operands::new();
@@ -11330,13 +11381,13 @@ mod tests {
     fn function_metadata_ids_restart_after_each_body() {
         let mut reader = test_reader(Vec::new());
         let first = reader
-            .push_metadata(Metadata::String(Rc::from(b"type_a".as_slice())))
+            .push_metadata(Metadata::String(Arc::from(b"type_a".as_slice())))
             .expect("first function metadata");
         assert_eq!(reader.metadata_slot(1).expect("first slot"), first);
         reader.reset_function_metadata(0);
         assert!(reader.metadata_ids.is_empty());
         let second = reader
-            .push_metadata(Metadata::String(Rc::from(b"type_b".as_slice())))
+            .push_metadata(Metadata::String(Arc::from(b"type_b".as_slice())))
             .expect("second function metadata");
         assert_ne!(first, second);
         assert_eq!(reader.metadata_slot(1).expect("second slot"), second);
@@ -11412,5 +11463,102 @@ mod tests {
         let decoded = read_bitcode_with_release(&bytes, |_| calls += 1).expect("decode");
         assert!(calls > 0);
         assert_eq!(decoded.functions.len(), 1);
+    }
+
+    #[test]
+    fn legacy_debug_signed_encodings_complement_the_magnitude() {
+        assert_eq!(decode_legacy_signed(0), 0);
+        assert_eq!(decode_legacy_signed(1), -1);
+        assert_eq!(decode_legacy_signed(2), 1);
+        assert_eq!(decode_legacy_signed(u64::MAX), i64::MIN);
+    }
+
+    #[test]
+    fn legacy_subrange_and_enumerator_values_use_legacy_encoding() {
+        let mut reader = test_reader(Vec::new());
+        for (word, expected) in [(u64::MAX, i64::MIN), (1, -1), (0, 0)] {
+            let id = reader
+                .debug_legacy_signed_metadata(word)
+                .expect("decode legacy lower bound");
+            let Metadata::Value { value, .. } = reader.module.metadata(id) else {
+                panic!("legacy lower bound is not a value");
+            };
+            let value = match &reader.module.constant(*value).kind {
+                ConstKind::Int(value) => *value,
+                _ => panic!("legacy lower bound is not an integer"),
+            };
+            assert_eq!(value as i64, expected);
+        }
+
+        for (word, expected) in [(u64::MAX, i64::MIN), (1, -1)] {
+            let mut operands = crate::bitstream::Operands::new();
+            operands.push(0);
+            operands.push(word);
+            operands.push(0);
+            let record = Record {
+                code: METADATA_ENUMERATOR,
+                operands,
+                blob: None,
+            };
+            reader
+                .read_debug_enumerator(&record)
+                .expect("read legacy enumerator");
+            let value = reader
+                .module
+                .metadata
+                .iter()
+                .filter_map(|(_, metadata)| {
+                    let Metadata::Debug(node) = metadata else {
+                        return None;
+                    };
+                    let DebugKind::Enumerator { value, .. } = &node.kind else {
+                        return None;
+                    };
+                    Some(*value as i64)
+                })
+                .last()
+                .expect("legacy enumerator metadata");
+            assert_eq!(value, expected);
+        }
+    }
+    #[test]
+    fn legacy_subrange_zero_lower_bound_is_explicit() {
+        let mut reader = test_reader(Vec::new());
+        let mut operands = crate::bitstream::Operands::new();
+        operands.push(0);
+        operands.push(4);
+        operands.push(0);
+        let record = Record {
+            code: METADATA_SUBRANGE,
+            operands,
+            blob: None,
+        };
+        reader
+            .read_debug_subrange(&record, false)
+            .expect("read legacy subrange");
+        let (lower_bound, is_zero) = reader
+            .module
+            .metadata
+            .iter()
+            .filter_map(|(_, metadata)| {
+                let Metadata::Debug(node) = metadata else {
+                    return None;
+                };
+                let DebugKind::Subrange { lower_bound, .. } = &node.kind else {
+                    return None;
+                };
+                let lower_bound = (*lower_bound)?;
+                let Metadata::Value { value, .. } = reader.module.metadata(lower_bound) else {
+                    return None;
+                };
+                let value = match &reader.module.constant(*value).kind {
+                    ConstKind::Int(value) => *value,
+                    _ => return None,
+                };
+                Some((true, value == 0))
+            })
+            .last()
+            .expect("legacy subrange metadata");
+        assert!(lower_bound && is_zero);
     }
 }
